@@ -384,7 +384,6 @@ class BambuThreeMfExporter {
       final extIdx = extruderFor(filamentColor);
       final usableMin = options.edgeMarginMm;
       final usableMax = bedSize - options.edgeMarginMm;
-      final usableSpan = math.max(60.0, usableMax - usableMin);
       final gap = options.partSpacingMm;
 
       // Sort largest-footprint first
@@ -422,8 +421,8 @@ class BambuThreeMfExporter {
 
       for (final item in sorted) {
         final mesh = meshes[item.meshKey]!;
-        var w = math.min(mesh.widthMm, usableSpan);
-        var d = math.min(mesh.depthMm, usableSpan);
+        var w = mesh.widthMm;
+        var d = mesh.depthMm;
         var rotZ = 0.0;
 
         // If rotating 90° lets the piece fit on the current shelf, rotate it!
@@ -841,13 +840,17 @@ class BambuThreeMfExporter {
     _addUtf8File(archive, '_rels/.rels', _buildRootRelsXml());
 
     // 3D/_rels/3dmodel.model.rels (links to 3D/Objects/*.model)
+    // CRITICAL (Bambu Studio bbs_3mf.cpp _generate_volumes_new):
+    // Each unique mesh MUST have a package-wide unique numeric object id (1..M),
+    // because Bambu's shared-mesh cache keys by numeric subobject ID alone!
     final meshKeyToObjPath = <String, String>{};
+    final meshKeyToObjId = <String, int>{};
     final usedMeshKeys = <String>{
       for (final plate in plates)
         for (final item in plate.items) item.meshKey,
     };
 
-    var objFileIdx = 1;
+    var meshId = 1;
     final modelRelsSb = StringBuffer()
       ..writeln('<?xml version="1.0" encoding="UTF-8"?>')
       ..writeln(
@@ -855,28 +858,29 @@ class BambuThreeMfExporter {
       );
     for (final meshKey in usedMeshKeys) {
       final mesh = meshes[meshKey]!;
-      final relPath = '/3D/Objects/object_$objFileIdx.model';
+      final relPath = '/3D/Objects/object_$meshId.model';
       meshKeyToObjPath[meshKey] = relPath;
+      meshKeyToObjId[meshKey] = meshId;
       _addUtf8File(
         archive,
-        '3D/Objects/object_$objFileIdx.model',
-        _buildObjectModelXml(mesh),
+        '3D/Objects/object_$meshId.model',
+        _buildObjectModelXml(mesh, objectId: meshId),
       );
       modelRelsSb.writeln(
-        '  <Relationship Target="$relPath" Id="rel-$objFileIdx" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>',
+        '  <Relationship Target="$relPath" Id="rel-$meshId" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>',
       );
-      objFileIdx++;
+      meshId++;
     }
     modelRelsSb.writeln('</Relationships>');
     _addUtf8File(archive, '3D/_rels/3dmodel.model.rels', modelRelsSb.toString());
 
-    // Assign sequential 3MF resource IDs to each plate instance
-    // Each placed item becomes a component object in 3D/3dmodel.model so it can
-    // have its own object_id, extruder, name, and print overrides in Bambu Studio!
+    // Start wrapper object IDs strictly after all mesh IDs (M + 1)
     final modelRes = _buildMainModelAndConfig(
       project: project,
       plates: plates,
       meshKeyToObjPath: meshKeyToObjPath,
+      meshKeyToObjId: meshKeyToObjId,
+      firstWrapperObjId: meshId,
       bedSize: bedSize,
     );
 
@@ -1013,49 +1017,205 @@ class BambuThreeMfExporter {
     final baseConfigDoc =
         XmlDocument.parse(utf8.decode(baseConfigFile.content as List<int>));
 
+    // Scan ALL .model files (root + 3D/Objects/*.model) for max existing object ID,
+    // and scan model_settings.config for max plater_id and identify_id.
     var maxObjId = 100;
-    for (final el in baseModelDoc.findAllElements('object')) {
-      final id = int.tryParse(el.getAttribute('id') ?? '') ?? 0;
-      if (id > maxObjId) maxObjId = id;
+    for (final f in baseArchive.files) {
+      if (f.name.endsWith('.model')) {
+        try {
+          final doc = XmlDocument.parse(utf8.decode(f.content as List<int>));
+          for (final el in doc.findAllElements('object')) {
+            final id = int.tryParse(el.getAttribute('id') ?? '') ?? 0;
+            if (id > maxObjId) maxObjId = id;
+          }
+        } catch (_) {}
+      }
     }
     var maxPlateId = 0;
+    var maxIdentifyId = 100;
+    final baseObjToPlate = <int, int>{};
     for (final plate in baseConfigDoc.findAllElements('plate')) {
+      var pid = 0;
       for (final meta in plate.findElements('metadata')) {
         if (meta.getAttribute('key') == 'plater_id') {
-          final pid = int.tryParse(meta.getAttribute('value') ?? '') ?? 0;
+          pid = int.tryParse(meta.getAttribute('value') ?? '') ?? 0;
           if (pid > maxPlateId) maxPlateId = pid;
         }
+      }
+      for (final inst in plate.findElements('model_instance')) {
+        int? oid;
+        for (final meta in inst.findElements('metadata')) {
+          if (meta.getAttribute('key') == 'object_id') {
+            oid = int.tryParse(meta.getAttribute('value') ?? '');
+          } else if (meta.getAttribute('key') == 'identify_id') {
+            final iid = int.tryParse(meta.getAttribute('value') ?? '') ?? 0;
+            if (iid > maxIdentifyId) maxIdentifyId = iid;
+          }
+        }
+        if (oid != null && pid > 0) baseObjToPlate[oid] = pid;
       }
     }
 
     final idOffset = maxObjId + 50;
+    final identifyOffset = maxIdentifyId + 50;
 
-    // Copy insert object mesh files with prefixed filenames to avoid collisions
+    // Determine physical bed size from base project_settings.config (fallback to project config)
+    var mergeBedSize = project.config.effectiveBedSizeMm.roundToDouble();
+    var extruderOffset = 0;
+    Map<String, dynamic>? mergedProjectSettings;
+    final baseProjFile = baseArchive.findFile('Metadata/project_settings.config');
+    final insProjFile = insArchive.findFile('Metadata/project_settings.config');
+    if (baseProjFile != null) {
+      try {
+        final baseMap = jsonDecode(
+          utf8.decode(baseProjFile.content as List<int>),
+        ) as Map<String, dynamic>;
+        final area = baseMap['printable_area'] as List<dynamic>?;
+        if (area != null && area.length >= 3) {
+          final parts = area[2].toString().split('x');
+          final bx = double.tryParse(parts.first);
+          if (bx != null && bx > 50) mergeBedSize = bx;
+        }
+        final baseColors =
+            List<dynamic>.from(baseMap['filament_colour'] as List? ?? const []);
+        extruderOffset = baseColors.length;
+        if (insProjFile != null) {
+          final insMap = jsonDecode(
+            utf8.decode(insProjFile.content as List<int>),
+          ) as Map<String, dynamic>;
+          for (final key in const [
+            'filament_colour',
+            'filament_type',
+            'filament_vendor',
+            'filament_settings_id',
+          ]) {
+            final bList = List<dynamic>.from(baseMap[key] as List? ?? const []);
+            final iList = List<dynamic>.from(insMap[key] as List? ?? const []);
+            if (iList.isNotEmpty) {
+              baseMap[key] = [...bList, ...iList];
+            }
+          }
+        }
+        mergedProjectSettings = baseMap;
+      } catch (_) {}
+    }
+
+    final insPlateCount = insertsRes.plates.length;
+    final totalCombinedPlates = maxPlateId + insPlateCount;
+
+    // Shift existing base build items if the grid column count changed!
+    for (final item in baseModelDoc.findAllElements('item')) {
+      final oid = int.tryParse(item.getAttribute('objectid') ?? '');
+      final pid = oid != null ? baseObjToPlate[oid] : null;
+      if (pid != null && maxPlateId > 0) {
+        final oldO = plateOriginMm(
+          plateIndex0: pid - 1,
+          totalPlates: maxPlateId,
+          bedSizeMm: mergeBedSize,
+        );
+        final newO = plateOriginMm(
+          plateIndex0: pid - 1,
+          totalPlates: totalCombinedPlates,
+          bedSizeMm: mergeBedSize,
+        );
+        final dx = newO.x - oldO.x;
+        final dy = newO.y - oldO.y;
+        if (dx.abs() > 1e-4 || dy.abs() > 1e-4) {
+          final tr = item.getAttribute('transform');
+          if (tr != null) {
+            item.setAttribute('transform', _shiftTransform(tr, dx, dy));
+          }
+        }
+      }
+    }
+
+    // Copy base archive files (except ones we rewrite cleanly)
     final mergedArchive = Archive();
     for (final f in baseArchive.files) {
       if (f.name == '3D/3dmodel.model' ||
-          f.name == 'Metadata/model_settings.config') {
+          f.name == '3D/_rels/3dmodel.model.rels' ||
+          f.name == 'Metadata/model_settings.config' ||
+          (f.name == 'Metadata/project_settings.config' &&
+              mergedProjectSettings != null)) {
         continue;
       }
       mergedArchive.addFile(f);
     }
+
+    // Copy insert sub-model files with remapped unique object IDs inside each file
+    final addedRelTargets = <String>[];
     for (final f in insArchive.files) {
-      if (f.name.startsWith('3D/Objects/')) {
+      if (f.name.startsWith('3D/Objects/') && f.name.endsWith('.model')) {
         final newName = f.name.replaceFirst('3D/Objects/', '3D/Objects/kmk_');
-        mergedArchive.addFile(
-          ArchiveFile(newName, f.size, f.content),
-        );
+        final doc = XmlDocument.parse(utf8.decode(f.content as List<int>));
+        for (final obj in doc.findAllElements('object')) {
+          final oldId = int.parse(obj.getAttribute('id')!);
+          obj.setAttribute('id', '${oldId + idOffset}');
+        }
+        _addUtf8File(mergedArchive, newName, doc.toXmlString(pretty: false));
+        addedRelTargets.add('/$newName');
       } else if (f.name == 'Metadata/kumiko_bom.json') {
         mergedArchive.addFile(f);
       }
     }
 
-    // Append insert objects & build items into base 3dmodel.model
+    // Merge 3D/_rels/3dmodel.model.rels so Bambu Studio discovers all kmk_*.model submodels!
+    final baseRelsFile = baseArchive.findFile('3D/_rels/3dmodel.model.rels');
+    final relsDoc = baseRelsFile != null
+        ? XmlDocument.parse(utf8.decode(baseRelsFile.content as List<int>))
+        : XmlDocument.parse(
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>',
+          );
+    var relCounter = relsDoc.rootElement.findElements('Relationship').length + 1;
+    for (final target in addedRelTargets) {
+      relsDoc.rootElement.children.add(
+        XmlElement(XmlName.parts('Relationship'), [
+          XmlAttribute(XmlName.parts('Target'), target),
+          XmlAttribute(XmlName.parts('Id'), 'rel-kmk-${relCounter++}'),
+          XmlAttribute(
+            XmlName.parts('Type'),
+            'http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel',
+          ),
+        ]),
+      );
+    }
+    _addUtf8File(
+      mergedArchive,
+      '3D/_rels/3dmodel.model.rels',
+      relsDoc.toXmlString(pretty: true),
+    );
+
+    // Map each insert wrapper object ID to its original 1-based plate index so we can
+    // translate it from the insert-only plate grid to the combined plate grid!
+    final insConfigFile = insArchive.findFile('Metadata/model_settings.config')!;
+    final insConfigDoc =
+        XmlDocument.parse(utf8.decode(insConfigFile.content as List<int>));
+    final insObjToOldPlate = <int, int>{};
+    for (final plate in insConfigDoc.rootElement.findElements('plate')) {
+      var pid = 0;
+      for (final meta in plate.findElements('metadata')) {
+        if (meta.getAttribute('key') == 'plater_id') {
+          pid = int.tryParse(meta.getAttribute('value') ?? '') ?? 0;
+        }
+      }
+      for (final inst in plate.findElements('model_instance')) {
+        for (final meta in inst.findElements('metadata')) {
+          if (meta.getAttribute('key') == 'object_id') {
+            final oid = int.tryParse(meta.getAttribute('value') ?? '');
+            if (oid != null && pid > 0) insObjToOldPlate[oid] = pid;
+          }
+        }
+      }
+    }
+
+    // Append insert wrapper objects & build items into base 3dmodel.model
     final insModelFile = insArchive.findFile('3D/3dmodel.model')!;
     final insModelDoc =
         XmlDocument.parse(utf8.decode(insModelFile.content as List<int>));
     final baseResources = baseModelDoc.findAllElements('resources').first;
     final baseBuild = baseModelDoc.findAllElements('build').first;
+    final insBedSize = project.config.effectiveBedSizeMm.roundToDouble();
 
     for (final obj in insModelDoc.findAllElements('object')) {
       final copy = obj.copy();
@@ -1069,6 +1229,10 @@ class BambuThreeMfExporter {
             p.replaceFirst('/3D/Objects/', '/3D/Objects/kmk_'),
           );
         }
+        final cid = int.tryParse(comp.getAttribute('objectid') ?? '');
+        if (cid != null) {
+          comp.setAttribute('objectid', '${cid + idOffset}');
+        }
       }
       baseResources.children.add(copy);
     }
@@ -1076,13 +1240,28 @@ class BambuThreeMfExporter {
       final copy = item.copy();
       final oldId = int.parse(copy.getAttribute('objectid')!);
       copy.setAttribute('objectid', '${oldId + idOffset}');
+      final oldPid = insObjToOldPlate[oldId] ?? 1;
+      final oldO = plateOriginMm(
+        plateIndex0: oldPid - 1,
+        totalPlates: insPlateCount,
+        bedSizeMm: insBedSize,
+      );
+      final newO = plateOriginMm(
+        plateIndex0: (maxPlateId + oldPid) - 1,
+        totalPlates: totalCombinedPlates,
+        bedSizeMm: mergeBedSize,
+      );
+      final tr = copy.getAttribute('transform');
+      if (tr != null) {
+        copy.setAttribute(
+          'transform',
+          _shiftTransform(tr, newO.x - oldO.x, newO.y - oldO.y),
+        );
+      }
       baseBuild.children.add(copy);
     }
 
     // Append insert config objects, plates & assemble items into base model_settings.config
-    final insConfigFile = insArchive.findFile('Metadata/model_settings.config')!;
-    final insConfigDoc =
-        XmlDocument.parse(utf8.decode(insConfigFile.content as List<int>));
     final configRoot = baseConfigDoc.rootElement;
     final baseAssemble = configRoot.findElements('assemble').firstOrNull;
 
@@ -1090,6 +1269,16 @@ class BambuThreeMfExporter {
       final copy = obj.copy();
       final oldId = int.parse(copy.getAttribute('id')!);
       copy.setAttribute('id', '${oldId + idOffset}');
+      for (final meta in copy.findElements('metadata')) {
+        if (meta.getAttribute('key') == 'extruder' && extruderOffset > 0) {
+          final ex = int.tryParse(meta.getAttribute('value') ?? '') ?? 1;
+          meta.setAttribute('value', '${ex + extruderOffset}');
+        }
+      }
+      for (final part in copy.findElements('part')) {
+        final pid = int.tryParse(part.getAttribute('id') ?? '');
+        if (pid != null) part.setAttribute('id', '${pid + idOffset}');
+      }
       configRoot.children.add(copy);
     }
     for (final plate in insConfigDoc.rootElement.findElements('plate')) {
@@ -1105,6 +1294,9 @@ class BambuThreeMfExporter {
           if (meta.getAttribute('key') == 'object_id') {
             final oldId = int.parse(meta.getAttribute('value')!);
             meta.setAttribute('value', '${oldId + idOffset}');
+          } else if (meta.getAttribute('key') == 'identify_id') {
+            final oldIid = int.parse(meta.getAttribute('value')!);
+            meta.setAttribute('value', '${oldIid + identifyOffset}');
           }
         }
       }
@@ -1117,6 +1309,24 @@ class BambuThreeMfExporter {
         final copy = ai.copy();
         final oldId = int.parse(copy.getAttribute('object_id')!);
         copy.setAttribute('object_id', '${oldId + idOffset}');
+        final oldPid = insObjToOldPlate[oldId] ?? 1;
+        final oldO = plateOriginMm(
+          plateIndex0: oldPid - 1,
+          totalPlates: insPlateCount,
+          bedSizeMm: insBedSize,
+        );
+        final newO = plateOriginMm(
+          plateIndex0: (maxPlateId + oldPid) - 1,
+          totalPlates: totalCombinedPlates,
+          bedSizeMm: mergeBedSize,
+        );
+        final tr = copy.getAttribute('transform');
+        if (tr != null) {
+          copy.setAttribute(
+            'transform',
+            _shiftTransform(tr, newO.x - oldO.x, newO.y - oldO.y),
+          );
+        }
         baseAssemble.children.add(copy);
       }
     }
@@ -1131,6 +1341,13 @@ class BambuThreeMfExporter {
       'Metadata/model_settings.config',
       baseConfigDoc.toXmlString(pretty: true),
     );
+    if (mergedProjectSettings != null) {
+      _addUtf8File(
+        mergedArchive,
+        'Metadata/project_settings.config',
+        const JsonEncoder.withIndent('  ').convert(mergedProjectSettings),
+      );
+    }
 
     final encoded = ZipEncoder().encode(mergedArchive);
     return ThreeMfExportResult(
@@ -1162,14 +1379,42 @@ class BambuThreeMfExporter {
   <Relationship Target="/3D/3dmodel.model" Id="rel-1" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
 </Relationships>''';
 
-  static String _buildObjectModelXml(Mesh3D mesh) {
+  /// Exact Bambu Studio multi-plate world origin formula (PartPlate.cpp / PartPlate.hpp):
+  /// - `cols = ceil(sqrt(totalPlates))`
+  /// - `stride = bedSizeMm * 1.2` (20% gap between plates)
+  /// - `originX = (plateIndex0 % cols) * stride`
+  /// - `originY = -(plateIndex0 ~/ cols) * stride`
+  static ({double x, double y}) plateOriginMm({
+    required int plateIndex0,
+    required int totalPlates,
+    required double bedSizeMm,
+  }) {
+    final cols = math.max(1, math.sqrt(math.max(1, totalPlates)).ceil());
+    final stride = bedSizeMm * 1.2;
+    return (
+      x: (plateIndex0 % cols) * stride,
+      y: -(plateIndex0 ~/ cols) * stride,
+    );
+  }
+
+  static String _shiftTransform(String transform, double dx, double dy) {
+    final parts = transform.trim().split(RegExp(r'\s+'));
+    if (parts.length != 12) return transform;
+    final tx = (double.tryParse(parts[9]) ?? 0.0) + dx;
+    final ty = (double.tryParse(parts[10]) ?? 0.0) + dy;
+    parts[9] = tx.toStringAsFixed(3);
+    parts[10] = ty.toStringAsFixed(3);
+    return parts.join(' ');
+  }
+
+  static String _buildObjectModelXml(Mesh3D mesh, {required int objectId}) {
     final sb = StringBuffer()
       ..writeln('<?xml version="1.0" encoding="UTF-8"?>')
       ..writeln(
         '<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06">',
       )
       ..writeln('  <resources>')
-      ..writeln('    <object id="1" type="model">')
+      ..writeln('    <object id="$objectId" type="model">')
       ..writeln('      <mesh>')
       ..writeln('        <vertices>');
     for (final v in mesh.vertices) {
@@ -1199,6 +1444,8 @@ class BambuThreeMfExporter {
     required KumikoProject project,
     required List<BuildPlatePlan> plates,
     required Map<String, String> meshKeyToObjPath,
+    required Map<String, int> meshKeyToObjId,
+    required int firstWrapperObjId,
     required double bedSize,
   }) {
     final modelSb = StringBuffer()
@@ -1207,6 +1454,7 @@ class BambuThreeMfExporter {
         '<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" xmlns:BambuStudio="http://schemas.bambulab.com/package/2021">',
       )
       ..writeln('  <metadata name="Application">BambuStudio-01.10.01.50</metadata>')
+      ..writeln('  <metadata name="BambuStudio:3mfVersion">1</metadata>')
       ..writeln('  <metadata name="Title">${_xmlEsc(project.name)}</metadata>')
       ..writeln('  <metadata name="Designer">Kumiko Designer Flutter (artflutter/kmk)</metadata>')
       ..writeln('  <resources>');
@@ -1220,10 +1468,17 @@ class BambuThreeMfExporter {
     final platesSb = StringBuffer();
     final assembleSb = StringBuffer()..writeln('  <assemble>');
 
-    var nextObjId = 2;
+    final bedRounded = bedSize.roundToDouble();
+    var nextObjId = firstWrapperObjId;
     var nextIdentifyId = 100;
 
     for (final plate in plates) {
+      final origin = plateOriginMm(
+        plateIndex0: plate.plateId - 1,
+        totalPlates: plates.length,
+        bedSizeMm: bedRounded,
+      );
+
       platesSb
         ..writeln('  <plate>')
         ..writeln('    <metadata key="plater_id" value="${plate.plateId}"/>')
@@ -1236,20 +1491,23 @@ class BambuThreeMfExporter {
         final objId = nextObjId++;
         final identifyId = nextIdentifyId++;
         final objPath = meshKeyToObjPath[item.meshKey]!;
+        final meshObjId = meshKeyToObjId[item.meshKey]!;
         final s = item.settings;
 
         final rad = item.rotZDeg * math.pi / 180.0;
         final c = math.cos(rad);
         final sn = math.sin(rad);
+        final tx = origin.x + item.xMm;
+        final ty = origin.y + item.yMm;
         final transform =
-            '${c.toStringAsFixed(4)} ${sn.toStringAsFixed(4)} 0 ${(-sn).toStringAsFixed(4)} ${c.toStringAsFixed(4)} 0 0 0 1 ${item.xMm.toStringAsFixed(3)} ${item.yMm.toStringAsFixed(3)} 0';
+            '${c.toStringAsFixed(4)} ${sn.toStringAsFixed(4)} 0 ${(-sn).toStringAsFixed(4)} ${c.toStringAsFixed(4)} 0 0 0 1 ${tx.toStringAsFixed(3)} ${ty.toStringAsFixed(3)} 0';
 
         // 3D/3dmodel.model component wrapper + build item
         modelSb
           ..writeln('    <object id="$objId" type="model">')
           ..writeln('      <components>')
           ..writeln(
-            '        <component p:path="$objPath" objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>',
+            '        <component p:path="$objPath" objectid="$meshObjId" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>',
           )
           ..writeln('      </components>')
           ..writeln('    </object>');
@@ -1278,7 +1536,7 @@ class BambuThreeMfExporter {
             '    <metadata key="bottom_shell_layers" value="${s.bottomShellLayers}"/>',
           )
           ..writeln('    <metadata key="layer_height" value="${s.layerHeight}"/>')
-          ..writeln('    <part id="1" subtype="normal_part">')
+          ..writeln('    <part id="$meshObjId" subtype="normal_part">')
           ..writeln(
             '      <metadata key="name" value="${_xmlEsc(item.displayName)}"/>',
           )

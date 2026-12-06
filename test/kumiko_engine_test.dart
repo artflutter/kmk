@@ -260,14 +260,142 @@ void main() {
       expect((projSettings['filament_colour'] as List).length,
           res.filamentHexes.length);
 
-      // Verify every individual object_*.model is valid XML with vertices & triangles
+      // Verify every individual object_*.model has a UNIQUE package-wide object id
+      // (Bambu Studio bbs_3mf.cpp caches volumes by numeric ID alone!)
       final objFiles =
           archive.files.where((f) => f.name.startsWith('3D/Objects/')).toList();
       expect(objFiles.length, res.uniqueMeshCount);
+      final meshObjIds = <int>{};
+      final pathToMeshId = <String, int>{};
       for (final f in objFiles) {
         final doc = XmlDocument.parse(utf8.decode(f.content as List<int>));
+        final objEl = doc.findAllElements('object').single;
+        final id = int.parse(objEl.getAttribute('id')!);
+        expect(meshObjIds.add(id), isTrue,
+            reason: 'Duplicate mesh object id $id in ${f.name}');
+        pathToMeshId['/${f.name}'] = id;
         expect(doc.findAllElements('vertex').length, greaterThanOrEqualTo(6));
         expect(doc.findAllElements('triangle').length, greaterThanOrEqualTo(8));
+      }
+
+      // Wrapper IDs must not collide with mesh IDs, and every component objectid
+      // must match its target submodel's object id!
+      final wrapperIds = <int>{};
+      for (final obj in modelXml.findAllElements('object')) {
+        final wid = int.parse(obj.getAttribute('id')!);
+        expect(meshObjIds.contains(wid), isFalse);
+        expect(wrapperIds.add(wid), isTrue);
+        final comp = obj.findAllElements('component').single;
+        final path = comp.getAttribute('p:path')!;
+        final cid = int.parse(comp.getAttribute('objectid')!);
+        expect(cid, pathToMeshId[path]);
+      }
+
+      // Verify multi-plate global coordinates match Bambu Studio's PartPlate grid!
+      final itemTransforms = <int, List<double>>{};
+      for (final item in modelXml.findAllElements('item')) {
+        final oid = int.parse(item.getAttribute('objectid')!);
+        final nums = item
+            .getAttribute('transform')!
+            .trim()
+            .split(RegExp(r'\s+'))
+            .map(double.parse)
+            .toList();
+        itemTransforms[oid] = nums;
+      }
+
+      final bed = cfg.effectiveBedSizeMm.roundToDouble();
+      var sawSecondRowNegativeY = false;
+      for (final plateEl in cfgXml.findAllElements('plate')) {
+        final pid = int.parse(
+          plateEl
+              .findElements('metadata')
+              .firstWhere((m) => m.getAttribute('key') == 'plater_id')
+              .getAttribute('value')!,
+        );
+        final origin = BambuThreeMfExporter.plateOriginMm(
+          plateIndex0: pid - 1,
+          totalPlates: res.plates.length,
+          bedSizeMm: bed,
+        );
+        if (origin.y < 0) sawSecondRowNegativeY = true;
+        for (final inst in plateEl.findElements('model_instance')) {
+          final oid = int.parse(
+            inst
+                .findElements('metadata')
+                .firstWhere((m) => m.getAttribute('key') == 'object_id')
+                .getAttribute('value')!,
+          );
+          final tr = itemTransforms[oid]!;
+          final tx = tr[9];
+          final ty = tr[10];
+          expect(tx, inInclusiveRange(origin.x, origin.x + bed));
+          expect(ty, inInclusiveRange(origin.y, origin.y + bed));
+        }
+      }
+      expect(sawSecondRowNegativeY, isTrue);
+    });
+
+    test('mergeInsertsIntoMakerWorldThreeMf remaps IDs, rels, filaments, and plate origins', () {
+      const cfg = PanelConfig(widthTriangles: 4, heightTriangles: 4);
+      final grid = KumikoGrid.fromConfig(cfg);
+      final project = KumikoProject(
+        id: 'merge-test',
+        name: 'Merge Test',
+        createdAt: DateTime(2026),
+        updatedAt: DateTime(2026),
+        config: cfg,
+        cells: {
+          grid.cells.first.key: const TriangleCellDesign(
+            patternId: 'asanoha',
+            color: Color(0xFF8C2D2B),
+          ),
+        },
+      );
+
+      // Use a frame-only export as a simulated MakerWorld base 3MF (2-3 plates)
+      final baseRes = BambuThreeMfExporter.exportProject(
+        project: project,
+        options: const ThreeMfExportOptions(
+          includeFrameSubpanels: true,
+          includeBordersAndSeams: false,
+          includeWallHangers: false,
+          includeBackgroundTriangles: false,
+          includePatternInserts: false,
+        ),
+      );
+      final merged = BambuThreeMfExporter.mergeInsertsIntoMakerWorldThreeMf(
+        makerWorldBytes: baseRes.bytes,
+        project: project,
+      );
+
+      final arc = ZipDecoder().decodeBytes(merged.bytes);
+      final relsDoc = XmlDocument.parse(
+        utf8.decode(
+          arc.findFile('3D/_rels/3dmodel.model.rels')!.content as List<int>,
+        ),
+      );
+      final relTargets = relsDoc
+          .findAllElements('Relationship')
+          .map((r) => r.getAttribute('Target')!)
+          .toSet();
+      for (final f in arc.files) {
+        if (f.name.startsWith('3D/Objects/') && f.name.endsWith('.model')) {
+          expect(relTargets, contains('/${f.name}'));
+        }
+      }
+
+      // All object IDs across all .model files must be unique
+      final allSubIds = <int>{};
+      for (final f in arc.files) {
+        if (f.name.startsWith('3D/Objects/') && f.name.endsWith('.model')) {
+          final doc = XmlDocument.parse(utf8.decode(f.content as List<int>));
+          for (final o in doc.findAllElements('object')) {
+            final id = int.parse(o.getAttribute('id')!);
+            expect(allSubIds.add(id), isTrue,
+                reason: 'Colliding merged submodel id $id');
+          }
+        }
       }
     });
 

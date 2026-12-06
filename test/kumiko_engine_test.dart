@@ -270,5 +270,45 @@ void main() {
         expect(doc.findAllElements('triangle').length, greaterThanOrEqualTo(8));
       }
     });
+
+    test('180x180 bed nests triangles interleaved, pairs corner borders, and fits hangers on 1 plate', () {
+      const cfg = PanelConfig(
+        widthTriangles: 5,
+        heightTriangles: 5,
+        bedPreset: PrinterBedPreset.small180,
+      );
+      final project = KumikoProject(
+        id: 'test-180',
+        name: 'Small Bed Check',
+        createdAt: DateTime(2026),
+        updatedAt: DateTime(2026),
+        config: cfg,
+      );
+      final res = BambuThreeMfExporter.exportProject(project: project);
+
+      final hangerPlates =
+          res.plates.where((p) => p.category == 'Wall Hangers').toList();
+      expect(hangerPlates.length, 1);
+      expect(hangerPlates.first.items.length, 2);
+
+      final borderPlates =
+          res.plates.where((p) => p.category == 'Borders').toList();
+      expect(borderPlates.length, lessThanOrEqualTo(2));
+
+      final bgPlates =
+          res.plates.where((p) => p.category.contains('BG Triangles')).toList();
+      expect(bgPlates.first.items.length, greaterThanOrEqualTo(14));
+
+      // Verify every single placed item sits within [0, 180] bed bounds
+      for (final plate in res.plates) {
+        for (final item in plate.items) {
+          final mesh = res.meshes[item.meshKey]!;
+          expect(item.xMm, inInclusiveRange(0.0, 180.0));
+          expect(item.yMm, inInclusiveRange(0.0, 180.0));
+          expect(mesh.widthMm, lessThanOrEqualTo(180.0));
+          expect(mesh.depthMm, lessThanOrEqualTo(180.0));
+        }
+      }
+    });
   });
 }

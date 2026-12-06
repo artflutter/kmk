@@ -486,7 +486,7 @@ class KumikoMeshBuilder {
       if (c == triCols && !isOuterRight) continue;
 
       final yStart = (c % 2 == 0) ? 0.0 : p * 0.5;
-      final yEnd = triRows * p + ((c % 2 == 0) ? 0.0 : p * 0.5);
+      final yEnd = (c % 2 == 0) ? triRows * p : (triRows - 0.5) * p;
       final barY0 = (type == SubpanelType.tl || type == SubpanelType.tr)
           ? 0.0
           : yStart;
@@ -500,7 +500,7 @@ class KumikoMeshBuilder {
         t,
         0.0,
         depth,
-        extendEnds: t * 0.35,
+        extendEnds: t * 0.2,
       );
 
       // Add small interlocking dovetail tabs on left/right edges for outer frame
@@ -583,9 +583,9 @@ class KumikoMeshBuilder {
         mesh.addDovetailTab(
           baseCenter: Offset((c + 0.5) * dx, -t * 0.45),
           dir: const Offset(0, -1),
-          neckWidth: t * 1.4,
-          tipWidth: t * 2.4,
-          length: t * 1.4,
+          neckWidth: t * 1.3,
+          tipWidth: t * 2.1,
+          length: t * 0.95,
           z0: 0.0,
           z1: depth,
         );
@@ -605,9 +605,9 @@ class KumikoMeshBuilder {
         mesh.addDovetailTab(
           baseCenter: Offset((c + 0.5) * dx, yBot + t * 0.45),
           dir: const Offset(0, 1),
-          neckWidth: t * 1.4,
-          tipWidth: t * 2.4,
-          length: t * 1.4,
+          neckWidth: t * 1.3,
+          tipWidth: t * 2.1,
+          length: t * 0.95,
           z0: 0.0,
           z1: depth,
         );
@@ -743,41 +743,41 @@ class KumikoMeshBuilder {
   }) {
     final mesh = _MutableMesh();
     const cleatThickness = 3.6; // Thickened per Sep 14 doc fix!
-    final length = math.min(config.effectiveBedSizeMm - 40.0, 140.0);
-    const width = 26.0;
+    final length = math.min(config.effectiveBedSizeMm - 44.0, 130.0);
+    const width = 20.0;
 
     // 1. Panel-side French cleat with 4 interlocking rungs
     mesh.addBox(0, 0, width, length, 0, cleatThickness);
     for (var i = 0; i < 4; i++) {
       final y = 14.0 + i * ((length - 28.0) / 3.0);
       mesh.addBox(
-        4.0,
-        y - 5.0,
-        width - 4.0,
-        y + 5.0,
+        3.0,
+        y - 4.5,
+        width - 3.0,
+        y + 4.5,
         cleatThickness,
-        cleatThickness + 5.0,
+        cleatThickness + 4.8,
       );
     }
 
-    // 2. Matching wall-side cleat spaced 36mm to the right
-    const wx0 = 36.0;
+    // 2. Matching wall-side cleat spaced cleanly to the right
+    const wx0 = 24.0;
     mesh.addBox(wx0, 0, wx0 + width, length, 0, cleatThickness);
     for (var i = 0; i < 4; i++) {
       final y = 14.0 + i * ((length - 28.0) / 3.0);
       mesh.addBox(
-        wx0 + 4.0,
-        y - 4.5,
-        wx0 + width - 4.0,
-        y + 4.5,
+        wx0 + 3.0,
+        y - 4.0,
+        wx0 + width - 3.0,
+        y + 4.0,
         cleatThickness,
-        cleatThickness + 4.5,
+        cleatThickness + 4.3,
       );
     }
 
-    // 3. Hole-marking drill template bar spaced 72mm to the right
-    const tx0 = 72.0;
-    mesh.addBox(tx0, 0, tx0 + 18.0, length, 0, 2.0);
+    // 3. Hole-marking drill template bar spaced cleanly to the right
+    const tx0 = 48.0;
+    mesh.addBox(tx0, 0, tx0 + 14.0, length, 0, 2.0);
 
     return mesh.buildCentered('wall_hanger_$variantName');
   }

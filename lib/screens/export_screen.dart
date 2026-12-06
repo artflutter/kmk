@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import '../engine/mesh_builder.dart';
 import '../engine/threemf_exporter.dart';
 import '../state/kumiko_controller.dart';
 
@@ -437,8 +438,15 @@ class _ExportScreenState extends State<ExportScreen> {
                     final plate = previewResult.plates[idx];
                     return _BuildPlateCard(
                       plate: plate,
+                      meshes: previewResult.meshes,
                       bedSizeMm: cfg.effectiveBedSizeMm,
                       edgeMarginMm: _edgeMarginMm,
+                      onTap: () => _showPlateInspector(
+                        context,
+                        plate,
+                        previewResult.meshes,
+                        cfg.effectiveBedSizeMm,
+                      ),
                     );
                   },
                 ),
@@ -478,126 +486,220 @@ class _ExportScreenState extends State<ExportScreen> {
       ],
     );
   }
-}
 
-class _BuildPlateCard extends StatelessWidget {
-  final BuildPlatePlan plate;
-  final double bedSizeMm;
-  final double edgeMarginMm;
-
-  const _BuildPlateCard({
-    required this.plate,
-    required this.bedSizeMm,
-    required this.edgeMarginMm,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      decoration: BoxDecoration(
-        color: const Color(0xFF211E1C),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFF332D29)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
-            child: Row(
-              children: [
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF3A2D23),
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                  child: Text(
-                    'P${plate.plateId}',
-                    style: const TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w800,
-                      color: Color(0xFFD99B5E),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    plate.name,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          Expanded(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-              child: AspectRatio(
-                aspectRatio: 1,
-                child: CustomPaint(
-                  painter: _PlateMiniMapPainter(
-                    plate: plate,
-                    bedSizeMm: bedSizeMm,
-                    edgeMarginMm: edgeMarginMm,
-                  ),
-                ),
-              ),
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 6, 12, 10),
+  void _showPlateInspector(
+    BuildContext context,
+    BuildPlatePlan plate,
+    Map<String, Mesh3D> meshes,
+    double bedSizeMm,
+  ) {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: const Color(0xFF1F1C1A),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 620, maxHeight: 700),
+          child: Padding(
+            padding: const EdgeInsets.all(20),
             child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Row(
                   children: [
                     Container(
-                      width: 10,
-                      height: 10,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
                       decoration: BoxDecoration(
-                        color: plate.filamentColor,
-                        shape: BoxShape.circle,
-                        border: Border.all(color: Colors.white38),
+                        color: const Color(0xFF3A2D23),
+                        borderRadius: BorderRadius.circular(5),
+                      ),
+                      child: Text(
+                        'Plate ${plate.plateId}',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w800,
+                          color: Color(0xFFD99B5E),
+                        ),
                       ),
                     ),
-                    const SizedBox(width: 6),
+                    const SizedBox(width: 10),
                     Expanded(
                       child: Text(
-                        plate.filamentName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 11),
+                        plate.name,
+                        style: const TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700,
+                        ),
                       ),
                     ),
-                    Text(
-                      '${plate.items.length} pcs',
-                      style: const TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
-                      ),
+                    IconButton(
+                      icon: const Icon(Icons.close),
+                      onPressed: () => Navigator.of(ctx).pop(),
                     ),
                   ],
                 ),
-                const SizedBox(height: 3),
-                Text(
-                  '${plate.settings.layerHeight}mm • ${plate.settings.wallGenerator} • ${plate.settings.infillDensity} ${plate.settings.infillPattern}',
-                  style: TextStyle(
-                    fontSize: 10,
-                    color: Colors.white.withValues(alpha: 0.55),
+                const SizedBox(height: 12),
+                Expanded(
+                  child: Center(
+                    child: AspectRatio(
+                      aspectRatio: 1,
+                      child: CustomPaint(
+                        painter: _PlateMiniMapPainter(
+                          plate: plate,
+                          meshes: meshes,
+                          bedSizeMm: bedSizeMm,
+                          edgeMarginMm: _edgeMarginMm,
+                        ),
+                      ),
+                    ),
                   ),
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  'Filament: ${plate.filamentName} • ${plate.items.length} parts • '
+                  'Layer ${plate.settings.layerHeight}mm • ${plate.settings.wallGenerator} walls (${plate.settings.wallLoops}) • '
+                  '${plate.settings.infillDensity} ${plate.settings.infillPattern} infill',
+                  style: const TextStyle(fontSize: 12, color: Colors.white70),
+                  textAlign: TextAlign.center,
                 ),
               ],
             ),
           ),
-        ],
+        ),
+      ),
+    );
+  }
+}
+
+class _BuildPlateCard extends StatelessWidget {
+  final BuildPlatePlan plate;
+  final Map<String, Mesh3D> meshes;
+  final double bedSizeMm;
+  final double edgeMarginMm;
+  final VoidCallback onTap;
+
+  const _BuildPlateCard({
+    required this.plate,
+    required this.meshes,
+    required this.bedSizeMm,
+    required this.edgeMarginMm,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(12),
+      child: Container(
+        decoration: BoxDecoration(
+          color: const Color(0xFF211E1C),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: const Color(0xFF332D29)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+              child: Row(
+                children: [
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF3A2D23),
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: Text(
+                      'P${plate.plateId}',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w800,
+                        color: Color(0xFFD99B5E),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      plate.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                child: AspectRatio(
+                  aspectRatio: 1,
+                  child: CustomPaint(
+                    painter: _PlateMiniMapPainter(
+                      plate: plate,
+                      meshes: meshes,
+                      bedSizeMm: bedSizeMm,
+                      edgeMarginMm: edgeMarginMm,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 6, 12, 10),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        width: 10,
+                        height: 10,
+                        decoration: BoxDecoration(
+                          color: plate.filamentColor,
+                          shape: BoxShape.circle,
+                          border: Border.all(color: Colors.white38),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          plate.filamentName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 11),
+                        ),
+                      ),
+                      Text(
+                        '${plate.items.length} pcs',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    '${plate.settings.layerHeight}mm • ${plate.settings.wallGenerator} • ${plate.settings.infillDensity} ${plate.settings.infillPattern}',
+                    style: TextStyle(
+                      fontSize: 10,
+                      color: Colors.white.withValues(alpha: 0.55),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -605,11 +707,13 @@ class _BuildPlateCard extends StatelessWidget {
 
 class _PlateMiniMapPainter extends CustomPainter {
   final BuildPlatePlan plate;
+  final Map<String, Mesh3D> meshes;
   final double bedSizeMm;
   final double edgeMarginMm;
 
   _PlateMiniMapPainter({
     required this.plate,
+    required this.meshes,
     required this.bedSizeMm,
     required this.edgeMarginMm,
   });
@@ -623,10 +727,11 @@ class _PlateMiniMapPainter extends CustomPainter {
 
     // PEI Build plate background
     final bedRect = Rect.fromLTWH(ox, oy, side, side);
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(bedRect, const Radius.circular(6)),
-      Paint()..color = const Color(0xFF171615),
-    );
+    final bedRRect = RRect.fromRectAndRadius(bedRect, const Radius.circular(6));
+    canvas.drawRRect(bedRRect, Paint()..color = const Color(0xFF171615));
+
+    canvas.save();
+    canvas.clipRRect(bedRRect);
 
     // 25mm grid lines
     final gridPaint = Paint()
@@ -653,46 +758,67 @@ class _PlateMiniMapPainter extends CustomPainter {
         ..strokeWidth = 1.0,
     );
 
-    // Draw packed parts
-    final partFill = Paint()..color = plate.filamentColor.withValues(alpha: 0.85);
-    final partStroke = Paint()
-      ..color = Colors.white.withValues(alpha: 0.35)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 0.7;
+    // Render ACTUAL top-down 3D mesh geometry for every placed item on this plate!
+    final baseCol = plate.filamentColor;
+    final lum = baseCol.computeLuminance();
+    final drawCol = lum < 0.04
+        ? Color.lerp(baseCol, const Color(0xFF5A5A62), 0.55)!
+        : baseCol;
 
-    final isTrianglePart = plate.category.contains('Insert') ||
-        plate.category.contains('BG Triangles');
+    final fillPaint = Paint()
+      ..color = drawCol.withValues(alpha: 0.92)
+      ..style = PaintingStyle.fill
+      ..isAntiAlias = true;
+    final edgePaint = Paint()
+      ..color = Colors.white.withValues(alpha: lum < 0.08 ? 0.25 : 0.12)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 0.45
+      ..isAntiAlias = true;
 
     for (final item in plate.items) {
-      final px = ox + item.xMm * scale;
-      final py = oy + item.yMm * scale;
-      if (isTrianglePart) {
-        final r = math.max(4.0, (bedSizeMm * 0.085) * scale);
-        final path = Path()
-          ..moveTo(px - r, py - r * 0.7)
-          ..lineTo(px + r, py - r * 0.7)
-          ..lineTo(px, py + r * 0.9)
+      final mesh = meshes[item.meshKey];
+      if (mesh == null || mesh.isEmpty) continue;
+
+      final rad = item.rotZDeg * math.pi / 180.0;
+      final cosA = math.cos(rad);
+      final sinA = math.sin(rad);
+
+      final path = Path();
+      final verts = mesh.vertices;
+      for (final tri in mesh.triangles) {
+        final a = verts[tri.v1];
+        final b = verts[tri.v2];
+        final c = verts[tri.v3];
+        if (a.z < 0.01 ||
+            (a.z - b.z).abs() > 1e-3 ||
+            (a.z - c.z).abs() > 1e-3) {
+          continue;
+        }
+        final cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        if (cross <= 0) continue;
+
+        final ax = ox + (item.xMm + a.x * cosA - a.y * sinA) * scale;
+        final ay = oy + (item.yMm + a.x * sinA + a.y * cosA) * scale;
+        final bx = ox + (item.xMm + b.x * cosA - b.y * sinA) * scale;
+        final by = oy + (item.yMm + b.x * sinA + b.y * cosA) * scale;
+        final cx = ox + (item.xMm + c.x * cosA - c.y * sinA) * scale;
+        final cy = oy + (item.yMm + c.x * sinA + c.y * cosA) * scale;
+
+        path
+          ..moveTo(ax, ay)
+          ..lineTo(bx, by)
+          ..lineTo(cx, cy)
           ..close();
-        canvas.drawPath(path, partFill);
-        canvas.drawPath(path, partStroke);
-      } else {
-        final rw = plate.items.length == 1 ? side * 0.68 : side * 0.24;
-        final rh = plate.items.length == 1 ? side * 0.68 : side * 0.24;
-        final rect = Rect.fromCenter(center: Offset(px, py), width: rw, height: rh);
-        canvas.drawRRect(
-          RRect.fromRectAndRadius(rect, const Radius.circular(3)),
-          partFill,
-        );
-        canvas.drawRRect(
-          RRect.fromRectAndRadius(rect, const Radius.circular(3)),
-          partStroke,
-        );
       }
+      canvas.drawPath(path, fillPaint);
+      canvas.drawPath(path, edgePaint);
     }
+
+    canvas.restore();
 
     // Outer plate border
     canvas.drawRRect(
-      RRect.fromRectAndRadius(bedRect, const Radius.circular(6)),
+      bedRRect,
       Paint()
         ..color = Colors.white24
         ..style = PaintingStyle.stroke

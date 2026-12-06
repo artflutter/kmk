@@ -151,6 +151,7 @@ class ThreeMfExportOptions {
 class ThreeMfExportResult {
   final Uint8List bytes;
   final List<BuildPlatePlan> plates;
+  final Map<String, Mesh3D> meshes;
   final List<String> filamentHexes;
   final int totalObjectInstances;
   final int uniqueMeshCount;
@@ -158,6 +159,7 @@ class ThreeMfExportResult {
   const ThreeMfExportResult({
     required this.bytes,
     required this.plates,
+    required this.meshes,
     required this.filamentHexes,
     required this.totalObjectInstances,
     required this.uniqueMeshCount,
@@ -208,8 +210,169 @@ class BambuThreeMfExporter {
 
     final plates = <BuildPlatePlan>[];
 
-    // Helper: pack a list of identical or mixed items of ONE filament & print setting
-    // onto one or more plates using 2D shelf bin-packing with edge keepout margin!
+    // Helper: centers a batch of placed items symmetrically on the build plate
+    List<PlacedPlateItem> centerOnBed(List<PlacedPlateItem> items) {
+      if (items.isEmpty) return items;
+      var minX = double.infinity;
+      var maxX = -double.infinity;
+      var minY = double.infinity;
+      var maxY = -double.infinity;
+      for (final it in items) {
+        final m = meshes[it.meshKey]!;
+        final rot90 = (it.rotZDeg.round() % 180).abs() == 90;
+        final hw = (rot90 ? m.depthMm : m.widthMm) * 0.5;
+        final hd = (rot90 ? m.widthMm : m.depthMm) * 0.5;
+        if (it.xMm - hw < minX) minX = it.xMm - hw;
+        if (it.xMm + hw > maxX) maxX = it.xMm + hw;
+        if (it.yMm - hd < minY) minY = it.yMm - hd;
+        if (it.yMm + hd > maxY) maxY = it.yMm + hd;
+      }
+      final dx = (bedSize * 0.5) - ((minX + maxX) * 0.5);
+      final dy = (bedSize * 0.5) - ((minY + maxY) * 0.5);
+      return [
+        for (final it in items)
+          PlacedPlateItem(
+            meshKey: it.meshKey,
+            displayName: it.displayName,
+            xMm: (it.xMm + dx).clamp(options.edgeMarginMm, bedSize - options.edgeMarginMm),
+            yMm: (it.yMm + dy).clamp(options.edgeMarginMm, bedSize - options.edgeMarginMm),
+            rotZDeg: it.rotZDeg,
+            extruderIndex: it.extruderIndex,
+            settings: it.settings,
+          ),
+      ];
+    }
+
+    // Helper: interleaved 0°/180° triangle nesting for equilateral triangles!
+    // Doubles plate density compared to naive bounding-box packing!
+    void packTrianglesInterleaved({
+      required String baseName,
+      required String category,
+      required Color filamentColor,
+      required ThreeMfPrintSettings settings,
+      required List<({String meshKey, String displayName, bool isFullTriangle})>
+          itemsToPlace,
+    }) {
+      if (itemsToPlace.isEmpty) return;
+      final extIdx = extruderFor(filamentColor);
+      final usableMin = options.edgeMarginMm;
+      final usableMax = bedSize - options.edgeMarginMm;
+      final gap = options.partSpacingMm;
+
+      final fulls = itemsToPlace.where((e) => e.isFullTriangle).toList();
+      final halves = itemsToPlace.where((e) => !e.isFullTriangle).toList();
+      final ordered = [...fulls, ...halves];
+
+      var currentPlaced = <PlacedPlateItem>[];
+      var cursorX = usableMin;
+      var cursorY = usableMin;
+      var rowHeight = 0.0;
+      var rowParity = 0;
+      var prevWasFull = false;
+      var pageNum = 1;
+
+      void flushPlate() {
+        if (currentPlaced.isEmpty) return;
+        final suffix = pageNum > 1 ? ' (Plate $pageNum)' : '';
+        plates.add(BuildPlatePlan(
+          plateId: plates.length + 1,
+          name: '$baseName$suffix',
+          category: category,
+          filamentColor: filamentColor,
+          filamentName: nearestFilamentName(filamentColor),
+          settings: settings,
+          items: List.unmodifiable(centerOnBed(currentPlaced)),
+        ));
+        currentPlaced = <PlacedPlateItem>[];
+        cursorX = usableMin;
+        cursorY = usableMin;
+        rowHeight = 0.0;
+        rowParity = 0;
+        prevWasFull = false;
+        pageNum++;
+      }
+
+      for (final item in ordered) {
+        final mesh = meshes[item.meshKey]!;
+        final w = mesh.widthMm;
+        final d = mesh.depthMm;
+
+        if (item.isFullTriangle) {
+          // Alternating 0° / 180° nesting: step horizontally by w*0.5 + gap!
+          final stepX = w * 0.54 + gap;
+          final placeX = prevWasFull ? cursorX + stepX : cursorX + w * 0.5;
+          final rightEdge = placeX + w * 0.5;
+
+          if (rightEdge > usableMax && currentPlaced.isNotEmpty) {
+            cursorX = usableMin;
+            cursorY += rowHeight + gap;
+            rowHeight = 0.0;
+            rowParity = 0;
+            prevWasFull = false;
+          }
+          if (cursorY + d > usableMax && currentPlaced.isNotEmpty) {
+            flushPlate();
+          }
+
+          final actualX = prevWasFull ? cursorX + stepX : cursorX + w * 0.5;
+          final rot = (rowParity % 2 == 1) ? 180.0 : 0.0;
+          currentPlaced.add(PlacedPlateItem(
+            meshKey: item.meshKey,
+            displayName: item.displayName,
+            xMm: actualX,
+            yMm: cursorY + d * 0.5,
+            rotZDeg: rot,
+            extruderIndex: extIdx,
+            settings: settings,
+          ));
+          cursorX = actualX;
+          if (d > rowHeight) rowHeight = d;
+          rowParity++;
+          prevWasFull = true;
+        } else {
+          // Half triangles: transition cleanly onto shelf spacing
+          if (prevWasFull) {
+            cursorX += w + gap;
+            prevWasFull = false;
+          }
+          if (cursorX + w > usableMax && currentPlaced.isNotEmpty) {
+            cursorX = usableMin;
+            cursorY += rowHeight + gap;
+            rowHeight = 0.0;
+          }
+          if (cursorY + d > usableMax && currentPlaced.isNotEmpty) {
+            flushPlate();
+          }
+          currentPlaced.add(PlacedPlateItem(
+            meshKey: item.meshKey,
+            displayName: item.displayName,
+            xMm: cursorX + w * 0.5,
+            yMm: cursorY + d * 0.5,
+            rotZDeg: 0.0,
+            extruderIndex: extIdx,
+            settings: settings,
+          ));
+          cursorX += w + gap;
+          if (d > rowHeight) rowHeight = d;
+        }
+      }
+      flushPlate();
+      if (pageNum > 2) {
+        final firstIdx = plates.length - (pageNum - 1);
+        final first = plates[firstIdx];
+        plates[firstIdx] = BuildPlatePlan(
+          plateId: first.plateId,
+          name: '$baseName (Plate 1)',
+          category: first.category,
+          filamentColor: first.filamentColor,
+          filamentName: first.filamentName,
+          settings: first.settings,
+          items: first.items,
+        );
+      }
+    }
+
+    // Helper: pack general frame items onto plates with 90° fit optimization & centering
     void packIntoPlates({
       required String baseName,
       required String category,
@@ -224,12 +387,12 @@ class BambuThreeMfExporter {
       final usableSpan = math.max(60.0, usableMax - usableMin);
       final gap = options.partSpacingMm;
 
-      // Sort tallest-first for efficient shelf packing
+      // Sort largest-footprint first
       final sorted = List.of(itemsToPlace)
         ..sort((a, b) {
           final ma = meshes[a.meshKey]!;
           final mb = meshes[b.meshKey]!;
-          return mb.depthMm.compareTo(ma.depthMm);
+          return (mb.widthMm * mb.depthMm).compareTo(ma.widthMm * ma.depthMm);
         });
 
       var currentPlaced = <PlacedPlateItem>[];
@@ -248,7 +411,7 @@ class BambuThreeMfExporter {
           filamentColor: filamentColor,
           filamentName: nearestFilamentName(filamentColor),
           settings: settings,
-          items: List.unmodifiable(currentPlaced),
+          items: List.unmodifiable(centerOnBed(currentPlaced)),
         ));
         currentPlaced = <PlacedPlateItem>[];
         cursorX = usableMin;
@@ -259,8 +422,19 @@ class BambuThreeMfExporter {
 
       for (final item in sorted) {
         final mesh = meshes[item.meshKey]!;
-        final w = math.min(mesh.widthMm, usableSpan);
-        final d = math.min(mesh.depthMm, usableSpan);
+        var w = math.min(mesh.widthMm, usableSpan);
+        var d = math.min(mesh.depthMm, usableSpan);
+        var rotZ = 0.0;
+
+        // If rotating 90° lets the piece fit on the current shelf, rotate it!
+        if (cursorX + w > usableMax &&
+            cursorX + d <= usableMax &&
+            cursorY + w <= usableMax) {
+          final tmp = w;
+          w = d;
+          d = tmp;
+          rotZ = 90.0;
+        }
 
         if (cursorX + w > usableMax && currentPlaced.isNotEmpty) {
           cursorX = usableMin;
@@ -275,6 +449,7 @@ class BambuThreeMfExporter {
           displayName: item.displayName,
           xMm: cursorX + w * 0.5,
           yMm: cursorY + d * 0.5,
+          rotZDeg: rotZ,
           extruderIndex: extIdx,
           settings: settings,
         ));
@@ -282,7 +457,6 @@ class BambuThreeMfExporter {
         if (d > shelfHeight) shelfHeight = d;
       }
       flushPlate();
-      // Rename first plate if split across multiple pages
       if (pageNum > 2) {
         final firstIdx = plates.length - (pageNum - 1);
         final first = plates[firstIdx];
@@ -394,12 +568,69 @@ class BambuThreeMfExporter {
         }
       }
 
+      // Nest the 4 L-shaped Corner Borders in 2 tight 180°-rotated pairs (instead of 4 separate plates!)
+      final extBorder = extruderFor(config.borderColor);
+      final pairOffset = math.max(config.effectiveBorderWidthMm, config.effectiveBorderHeightMm) + 6.0;
+      for (final pair in const [
+        ('TL', 'BR'),
+        ('TR', 'BL'),
+      ]) {
+        final k1 = 'border_${pair.$1}';
+        final k2 = 'border_${pair.$2}';
+        final m1 = meshes[k1]!;
+        // Nesting two L-borders rotated 180° forms a clean compact rectangle!
+        final nested = centerOnBed([
+          PlacedPlateItem(
+            meshKey: k1,
+            displayName: 'Border_${pair.$1}',
+            xMm: bedSize * 0.5 - pairOffset * 0.5,
+            yMm: bedSize * 0.5 - pairOffset * 0.5,
+            rotZDeg: 0.0,
+            extruderIndex: extBorder,
+            settings: ThreeMfPrintSettings.border,
+          ),
+          PlacedPlateItem(
+            meshKey: k2,
+            displayName: 'Border_${pair.$2}',
+            xMm: bedSize * 0.5 + pairOffset * 0.5,
+            yMm: bedSize * 0.5 + pairOffset * 0.5,
+            rotZDeg: 180.0,
+            extruderIndex: extBorder,
+            settings: ThreeMfPrintSettings.border,
+          ),
+        ]);
+        if (m1.widthMm + pairOffset <= bedSize - options.edgeMarginMm * 2 &&
+            m1.depthMm + pairOffset <= bedSize - options.edgeMarginMm * 2) {
+          plates.add(BuildPlatePlan(
+            plateId: plates.length + 1,
+            name: 'Corner Borders (${pair.$1} + ${pair.$2})',
+            category: 'Borders',
+            filamentColor: config.borderColor,
+            filamentName: nearestFilamentName(config.borderColor),
+            settings: ThreeMfPrintSettings.border,
+            items: List.unmodifiable(nested),
+          ));
+        } else {
+          packIntoPlates(
+            baseName: 'Corner Borders (${pair.$1}, ${pair.$2})',
+            category: 'Borders',
+            filamentColor: config.borderColor,
+            settings: ThreeMfPrintSettings.border,
+            itemsToPlace: [
+              (meshKey: k1, displayName: 'Border_${pair.$1}'),
+              (meshKey: k2, displayName: 'Border_${pair.$2}'),
+            ],
+          );
+        }
+      }
+      // Pack remaining straight borders if any
+      final straightBorders = borderItems.skip(4).toList();
       packIntoPlates(
-        baseName: 'Outer Borders (${borderItems.length} pcs)',
+        baseName: 'Straight Borders (${straightBorders.length} pcs)',
         category: 'Borders',
         filamentColor: config.borderColor,
         settings: ThreeMfPrintSettings.border,
-        itemsToPlace: borderItems,
+        itemsToPlace: straightBorders,
       );
 
       // Internal Seams
@@ -440,7 +671,7 @@ class BambuThreeMfExporter {
 
       // Border Background LED Standoff Rails
       const bbKey = 'border_bg_rail';
-      final railLen = math.min(bedSize - 32.0, 160.0);
+      final railLen = math.min(bedSize - 32.0, 150.0);
       meshes[bbKey] = KumikoMeshBuilder.buildBorderBackgroundRail(
         config: config,
         name: bbKey,
@@ -504,14 +735,23 @@ class BambuThreeMfExporter {
 
       for (final entry in calc.bgColorCounts.entries) {
         final bgInfo = entry.value;
-        final items = <({String meshKey, String displayName})>[
+        final items =
+            <({String meshKey, String displayName, bool isFullTriangle})>[
           for (var i = 0; i < bgInfo.fullCount; i++)
-            (meshKey: bgFullKey, displayName: 'BG_Full_${i + 1}'),
+            (
+              meshKey: bgFullKey,
+              displayName: 'BG_Full_${i + 1}',
+              isFullTriangle: true,
+            ),
           for (var i = 0; i < bgInfo.halfCount; i++)
-            (meshKey: bgHalfKey, displayName: 'BG_Half_${i + 1}'),
+            (
+              meshKey: bgHalfKey,
+              displayName: 'BG_Half_${i + 1}',
+              isFullTriangle: false,
+            ),
         ];
         final colName = nearestFilamentName(bgInfo.color);
-        packIntoPlates(
+        packTrianglesInterleaved(
           baseName:
               'BG Triangles — $colName (${bgInfo.fullCount} Full, ${bgInfo.halfCount} Half)',
           category: 'BG Triangles (0.1mm)',
@@ -526,9 +766,11 @@ class BambuThreeMfExporter {
     // 5. DESIGNED PATTERN INSERTS — GROUPED BY FILAMENT COLOR (SINGLE MATERIAL!)
     // -------------------------------------------------------------------------
     if (options.includePatternInserts) {
-      // Group by filament color hex -> list of (meshKey, displayName)
-      final byColor = <String,
-          ({Color color, List<({String meshKey, String displayName})> items})>{};
+      // Group by filament color hex -> list of (meshKey, displayName, isFullTriangle)
+      final byColor = <String, ({
+        Color color,
+        List<({String meshKey, String displayName, bool isFullTriangle})> items,
+      })>{};
 
       for (final cell in grid.cells) {
         final design = project.cells[cell.key];
@@ -536,9 +778,6 @@ class BambuThreeMfExporter {
         final pat = kKumikoPatternById[design.patternId];
         if (pat == null || pat.isEmpty) continue;
 
-        // For full triangles, rotation/mirror happens at assembly time, so all
-        // identical full patterns share ONE mesh!
-        // For half triangles, rotation + mirror + halfKind determines the exact cut!
         final effectiveRot = cell.isHalf ? design.rotationSteps : 0;
         final effectiveMir = cell.isHalf ? design.mirrored : false;
         final meshKey =
@@ -568,12 +807,13 @@ class BambuThreeMfExporter {
           meshKey: meshKey,
           displayName:
               'Insert_${pat.makerWorldNumber}_${pat.id}${halfTag}_${cell.key}',
+          isFullTriangle: !cell.isHalf,
         ));
       }
 
       for (final entry in byColor.entries) {
         final colName = nearestFilamentName(entry.value.color);
-        packIntoPlates(
+        packTrianglesInterleaved(
           baseName:
               'Pattern Inserts — $colName (${entry.value.items.length} pcs)',
           category: 'Pattern Inserts',
@@ -697,6 +937,7 @@ class BambuThreeMfExporter {
     return ThreeMfExportResult(
       bytes: Uint8List.fromList(encoded),
       plates: plates,
+      meshes: Map<String, Mesh3D>.unmodifiable(meshes),
       filamentHexes: filamentHexes,
       totalObjectInstances: totalInstances,
       uniqueMeshCount: usedMeshKeys.length,
@@ -895,6 +1136,7 @@ class BambuThreeMfExporter {
     return ThreeMfExportResult(
       bytes: Uint8List.fromList(encoded),
       plates: insertsRes.plates,
+      meshes: insertsRes.meshes,
       filamentHexes: insertsRes.filamentHexes,
       totalObjectInstances: insertsRes.totalObjectInstances,
       uniqueMeshCount: insertsRes.uniqueMeshCount,

@@ -319,11 +319,14 @@ class _KumikoHomeShellState extends State<KumikoHomeShell> {
                     children: [
                       Icon(Icons.hexagon, color: Color(0xFFD99B5E)),
                       SizedBox(width: 8),
-                      Text(
-                        'Kumiko Projects',
-                        style: TextStyle(
-                          fontSize: 17,
-                          fontWeight: FontWeight.w800,
+                      Expanded(
+                        child: Text(
+                          'Kumiko Projects',
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 17,
+                            fontWeight: FontWeight.w800,
+                          ),
                         ),
                       ),
                     ],

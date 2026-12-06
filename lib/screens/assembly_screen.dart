@@ -212,34 +212,36 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
             showSubpanelOverlay: true,
             interactive: false,
           ),
-          instructions: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _instructionCard(
-                'Arrange Your ${calc.subpanels.length} Subpanels (${calc.nCols} cols × ${calc.nRows} rows)',
-                [
-                  'Lay out all printed subpanels on a flat table grouped by location: TL, ML, BL, TR, MR, BR.',
-                  'CRITICAL ORIENTATION: Large dovetails on TL & TR subpanels MUST point UP ↑. Large dovetails on BL & BR subpanels MUST point DOWN ↓.',
-                  'Snap each horizontal row together first (left to right) before joining rows vertically.',
-                  'Your bottom-right (BR) subpanel is ${calc.lastColWidth} wide × ${calc.lastRowHeight} tall.',
-                ],
-              ),
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  for (final t in SubpanelType.values)
-                    Chip(
-                      avatar: CircleAvatar(backgroundColor: t.previewColor),
-                      label: Text(
-                        '${t.code}: ${t.dovetailHint}',
-                        style: const TextStyle(fontSize: 11),
+          instructions: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _instructionCard(
+                  'Arrange Your ${calc.subpanels.length} Subpanels (${calc.nCols} cols × ${calc.nRows} rows)',
+                  [
+                    'Lay out all printed subpanels on a flat table grouped by location: TL, ML, BL, TR, MR, BR.',
+                    'CRITICAL ORIENTATION: Large dovetails on TL & TR subpanels MUST point UP ↑. Large dovetails on BL & BR subpanels MUST point DOWN ↓.',
+                    'Snap each horizontal row together first (left to right) before joining rows vertically.',
+                    'Your bottom-right (BR) subpanel is ${calc.lastColWidth} wide × ${calc.lastRowHeight} tall.',
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final t in SubpanelType.values)
+                      Chip(
+                        avatar: CircleAvatar(backgroundColor: t.previewColor),
+                        label: Text(
+                          '${t.code}: ${t.dovetailHint}',
+                          style: const TextStyle(fontSize: 11),
+                        ),
                       ),
-                    ),
-                ],
-              ),
-            ],
+                  ],
+                ),
+              ],
+            ),
           ),
         );
 
@@ -300,32 +302,34 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
             backlightPreview: ctrl.backlightPreview,
             interactive: false,
           ),
-          instructions: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _instructionCard(
-                'Seat Background Triangles (${ctrl.config.fullTriangleCount} Full + ${ctrl.config.halfTriangleCount} Half)',
-                [
-                  'Drop one thin 0.1mm-layer background triangle into the back of every cell in your frame.',
-                  'Push all 3 corners cleanly down to the bottom ledge of each triangle (using a thin flat tool or stamping tool) so none sit crooked or creased.',
-                  'Especially important if backlighting: flip or peek underneath to confirm every triangle sits flat before locking them in with pattern inserts!',
-                ],
-              ),
-              const SizedBox(height: 12),
-              for (final e in calc.bgColorCounts.entries)
-                ListTile(
-                  dense: true,
-                  leading: CircleAvatar(
-                    radius: 10,
-                    backgroundColor: e.value.color,
-                  ),
-                  title: Text(nearestFilamentName(e.value.color)),
-                  trailing: Text(
-                    '${e.value.fullCount} Full • ${e.value.halfCount} Half',
-                    style: const TextStyle(fontWeight: FontWeight.w700),
-                  ),
+          instructions: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _instructionCard(
+                  'Seat Background Triangles (${ctrl.config.fullTriangleCount} Full + ${ctrl.config.halfTriangleCount} Half)',
+                  [
+                    'Drop one thin 0.1mm-layer background triangle into the back of every cell in your frame.',
+                    'Push all 3 corners cleanly down to the bottom ledge of each triangle (using a thin flat tool or stamping tool) so none sit crooked or creased.',
+                    'Especially important if backlighting: flip or peek underneath to confirm every triangle sits flat before locking them in with pattern inserts!',
+                  ],
                 ),
-            ],
+                const SizedBox(height: 12),
+                for (final e in calc.bgColorCounts.entries)
+                  ListTile(
+                    dense: true,
+                    leading: CircleAvatar(
+                      radius: 10,
+                      backgroundColor: e.value.color,
+                    ),
+                    title: Text(nearestFilamentName(e.value.color)),
+                    trailing: Text(
+                      '${e.value.fullCount} Full • ${e.value.halfCount} Half',
+                      style: const TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                  ),
+              ],
+            ),
           ),
         );
 

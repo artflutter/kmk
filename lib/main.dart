@@ -1,121 +1,471 @@
+import 'dart:convert';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'screens/assembly_screen.dart';
+import 'screens/designer_screen.dart';
+import 'screens/export_screen.dart';
+import 'screens/setup_screen.dart';
+import 'state/kumiko_controller.dart';
 
 void main() {
-  runApp(const MyApp());
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(const KumikoDesignerApp());
 }
 
-class MyApp extends StatelessWidget {
-  const MyApp({super.key});
+class KumikoDesignerApp extends StatelessWidget {
+  final KumikoController? controller;
+  const KumikoDesignerApp({super.key, this.controller});
 
-  // This widget is the root of your application.
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Flutter Demo',
-      theme: ThemeData(
-        // This is the theme of your application.
-        //
-        // TRY THIS: Try running your application with "flutter run". You'll see
-        // the application has a purple toolbar. Then, without quitting the app,
-        // try changing the seedColor in the colorScheme below to Colors.green
-        // and then invoke "hot reload" (save your changes or press the "hot
-        // reload" button in a Flutter-supported IDE, or press "r" if you used
-        // the command line to start the app).
-        //
-        // Notice that the counter didn't reset back to zero; the application
-        // state is not lost during the reload. To reset the state, use hot
-        // restart instead.
-        //
-        // This works for code too, not just values: Most code changes can be
-        // tested with just a hot reload.
-        colorScheme: .fromSeed(seedColor: Colors.deepPurple),
+    final baseTheme = ThemeData(
+      useMaterial3: true,
+      brightness: Brightness.dark,
+      colorScheme: ColorScheme.fromSeed(
+        seedColor: const Color(0xFFC88D55),
+        brightness: Brightness.dark,
+        surface: const Color(0xFF1A1715),
       ),
-      home: const MyHomePage(title: 'Flutter Demo Home Page'),
+      scaffoldBackgroundColor: const Color(0xFF181513),
+      dividerColor: const Color(0xFF332D29),
+    );
+
+    return MaterialApp(
+      title: 'Kumiko Studio — 3D Printable Panel Designer',
+      debugShowCheckedModeBanner: false,
+      theme: baseTheme,
+      home: KumikoHomeShell(controller: controller),
     );
   }
 }
 
-class MyHomePage extends StatefulWidget {
-  const MyHomePage({super.key, required this.title});
-
-  // This widget is the home page of your application. It is stateful, meaning
-  // that it has a State object (defined below) that contains fields that affect
-  // how it looks.
-
-  // This class is the configuration for the state. It holds the values (in this
-  // case the title) provided by the parent (in this case the App widget) and
-  // used by the build method of the State. Fields in a Widget subclass are
-  // always marked "final".
-
-  final String title;
+class KumikoHomeShell extends StatefulWidget {
+  final KumikoController? controller;
+  const KumikoHomeShell({super.key, this.controller});
 
   @override
-  State<MyHomePage> createState() => _MyHomePageState();
+  State<KumikoHomeShell> createState() => _KumikoHomeShellState();
 }
 
-class _MyHomePageState extends State<MyHomePage> {
-  int _counter = 0;
+class _KumikoHomeShellState extends State<KumikoHomeShell> {
+  late final KumikoController _controller;
+  late final bool _ownsController;
 
-  void _incrementCounter() {
-    setState(() {
-      // This call to setState tells the Flutter framework that something has
-      // changed in this State, which causes it to rerun the build method below
-      // so that the display can reflect the updated values. If we changed
-      // _counter without calling setState(), then the build method would not be
-      // called again, and so nothing would appear to happen.
-      _counter++;
-    });
+  @override
+  void initState() {
+    super.initState();
+    _ownsController = widget.controller == null;
+    _controller = widget.controller ?? KumikoController();
+    _controller.addListener(_onChanged);
+    if (!_controller.isInitialized) {
+      _controller.initialize();
+    }
+  }
+
+  void _onChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _controller.removeListener(_onChanged);
+    if (_ownsController) _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _showNewProjectDialog() async {
+    final nameCtrl = TextEditingController(text: 'New Kumiko Panel');
+    final created = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('New Kumiko Project'),
+        content: TextField(
+          controller: nameCtrl,
+          autofocus: true,
+          decoration: const InputDecoration(
+            labelText: 'Project Name',
+            border: OutlineInputBorder(),
+          ),
+          onSubmitted: (v) => Navigator.of(ctx).pop(v),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(nameCtrl.text),
+            child: const Text('Create'),
+          ),
+        ],
+      ),
+    );
+    nameCtrl.dispose();
+    if (created != null && created.trim().isNotEmpty) {
+      await _controller.createNewProject(name: created);
+      _controller.setWorkflowStep(AppWorkflowStep.setup);
+    }
+  }
+
+  Future<void> _showRenameDialog() async {
+    final nameCtrl = TextEditingController(text: _controller.project.name);
+    final renamed = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Rename Project'),
+        content: TextField(
+          controller: nameCtrl,
+          autofocus: true,
+          decoration: const InputDecoration(
+            labelText: 'Project Name',
+            border: OutlineInputBorder(),
+          ),
+          onSubmitted: (v) => Navigator.of(ctx).pop(v),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(nameCtrl.text),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    nameCtrl.dispose();
+    if (renamed != null && renamed.trim().isNotEmpty) {
+      await _controller.renameProject(renamed);
+    }
+  }
+
+  Future<void> _importJsonProject() async {
+    final picked = await FilePicker.pickFile(
+      type: FileType.custom,
+      allowedExtensions: ['json'],
+    );
+    if (picked == null) return;
+    try {
+      final bytes = await picked.readAsBytes();
+      await _controller.importProjectJson(utf8.decode(bytes));
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Imported "${_controller.project.name}"')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to import project: $e')),
+      );
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    // This method is rerun every time setState is called, for instance as done
-    // by the _incrementCounter method above.
-    //
-    // The Flutter framework has been optimized to make rerunning build methods
-    // fast, so that you can just rebuild anything that needs updating rather
-    // than having to individually change instances of widgets.
+    final ctrl = _controller;
+    final wide = MediaQuery.of(context).size.width >= 820;
+
     return Scaffold(
+      drawer: _buildProjectsDrawer(ctrl),
       appBar: AppBar(
-        // TRY THIS: Try changing the color here to a specific color (to
-        // Colors.amber, perhaps?) and trigger a hot reload to see the AppBar
-        // change color while the other colors stay the same.
-        backgroundColor: Theme.of(context).colorScheme.inversePrimary,
-        // Here we take the value from the MyHomePage object that was created by
-        // the App.build method, and use it to set our appbar title.
-        title: Text(widget.title),
-      ),
-      body: Center(
-        // Center is a layout widget. It takes a single child and positions it
-        // in the middle of the parent.
-        child: Column(
-          // Column is also a layout widget. It takes a list of children and
-          // arranges them vertically. By default, it sizes itself to fit its
-          // children horizontally, and tries to be as tall as its parent.
-          //
-          // Column has various properties to control how it sizes itself and
-          // how it positions its children. Here we use mainAxisAlignment to
-          // center the children vertically; the main axis here is the vertical
-          // axis because Columns are vertical (the cross axis would be
-          // horizontal).
-          //
-          // TRY THIS: Invoke "debug painting" (choose the "Toggle Debug Paint"
-          // action in the IDE, or press "p" in the console), to see the
-          // wireframe for each widget.
-          mainAxisAlignment: .center,
+        backgroundColor: const Color(0xFF211D1B),
+        elevation: 0,
+        titleSpacing: 8,
+        title: Row(
           children: [
-            const Text('You have pushed the button this many times:'),
-            Text(
-              '$_counter',
-              style: Theme.of(context).textTheme.headlineMedium,
+            const Icon(Icons.hexagon_outlined, color: Color(0xFFD99B5E)),
+            const SizedBox(width: 8),
+            InkWell(
+              onTap: _showRenameDialog,
+              borderRadius: BorderRadius.circular(6),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ConstrainedBox(
+                      constraints: BoxConstraints(maxWidth: wide ? 220 : 130),
+                      child: Text(
+                        ctrl.project.name,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    const Icon(Icons.edit, size: 14, color: Colors.white54),
+                  ],
+                ),
+              ),
+            ),
+            if (wide) ...[
+              const SizedBox(width: 16),
+              Expanded(
+                child: Center(
+                  child: SegmentedButton<AppWorkflowStep>(
+                    showSelectedIcon: false,
+                    segments: [
+                      for (final step in AppWorkflowStep.values)
+                        ButtonSegment(
+                          value: step,
+                          label: Text(
+                            step.label,
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                        ),
+                    ],
+                    selected: {ctrl.currentStep},
+                    onSelectionChanged: (s) => ctrl.setWorkflowStep(s.first),
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+        actions: [
+          if (ctrl.isSaving)
+            const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 12),
+              child: Center(
+                child: Text(
+                  'Saving...',
+                  style: TextStyle(fontSize: 11, color: Colors.white54),
+                ),
+              ),
+            )
+          else if (ctrl.lastSavedAt != null && wide)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              child: Center(
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.cloud_done_outlined,
+                      size: 15,
+                      color: Color(0xFF81C784),
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      'Saved',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: Colors.white.withValues(alpha: 0.65),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          IconButton(
+            tooltip: 'New Project',
+            icon: const Icon(Icons.add_box_outlined),
+            onPressed: _showNewProjectDialog,
+          ),
+          const SizedBox(width: 4),
+        ],
+        bottom: wide
+            ? null
+            : PreferredSize(
+                preferredSize: const Size.fromHeight(48),
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                  child: SegmentedButton<AppWorkflowStep>(
+                    showSelectedIcon: false,
+                    segments: [
+                      for (final step in AppWorkflowStep.values)
+                        ButtonSegment(
+                          value: step,
+                          label: Text(
+                            step.label,
+                            style: const TextStyle(fontSize: 11),
+                          ),
+                        ),
+                    ],
+                    selected: {ctrl.currentStep},
+                    onSelectionChanged: (s) => ctrl.setWorkflowStep(s.first),
+                  ),
+                ),
+              ),
+      ),
+      body: !ctrl.isInitialized
+          ? const Center(child: CircularProgressIndicator())
+          : switch (ctrl.currentStep) {
+              AppWorkflowStep.setup => SetupScreen(controller: ctrl),
+              AppWorkflowStep.design => DesignerScreen(controller: ctrl),
+              AppWorkflowStep.export3mf => ExportScreen(controller: ctrl),
+              AppWorkflowStep.assembly => AssemblyScreen(controller: ctrl),
+            },
+    );
+  }
+
+  Widget _buildProjectsDrawer(KumikoController ctrl) {
+    return Drawer(
+      backgroundColor: const Color(0xFF1D1A18),
+      child: SafeArea(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Row(
+                    children: [
+                      Icon(Icons.hexagon, color: Color(0xFFD99B5E)),
+                      SizedBox(width: 8),
+                      Text(
+                        'Kumiko Projects',
+                        style: TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF272320),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: Colors.white10),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'Storage Backend',
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFFD99B5E),
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          ctrl.storageLocationLabel,
+                          style: const TextStyle(
+                            fontSize: 11,
+                            color: Colors.white70,
+                          ),
+                        ),
+                        if (ctrl.storage.supportsCustomDirectory) ...[
+                          const SizedBox(height: 6),
+                          TextButton.icon(
+                            style: TextButton.styleFrom(
+                              padding: EdgeInsets.zero,
+                              minimumSize: const Size(0, 28),
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            onPressed: ctrl.chooseStorageDirectory,
+                            icon: const Icon(Icons.folder_open, size: 15),
+                            label: const Text(
+                              'Change Native Folder Path',
+                              style: TextStyle(fontSize: 12),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: FilledButton.icon(
+                          onPressed: () {
+                            Navigator.of(context).pop();
+                            _showNewProjectDialog();
+                          },
+                          icon: const Icon(Icons.add, size: 17),
+                          label: const Text('New'),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      OutlinedButton.icon(
+                        onPressed: () {
+                          Navigator.of(context).pop();
+                          _importJsonProject();
+                        },
+                        icon: const Icon(Icons.file_upload, size: 17),
+                        label: const Text('Import'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            const Divider(height: 1),
+            Expanded(
+              child: ListView.builder(
+                padding: const EdgeInsets.all(8),
+                itemCount: ctrl.projects.length,
+                itemBuilder: (context, idx) {
+                  final p = ctrl.projects[idx];
+                  final active = p.id == ctrl.project.id;
+                  return Card(
+                    color: active
+                        ? const Color(0xFF3A2D23)
+                        : const Color(0xFF25211E),
+                    child: ListTile(
+                      dense: true,
+                      selected: active,
+                      title: Text(
+                        p.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                      subtitle: Text(
+                        '${p.config.widthTriangles}×${p.config.heightTriangles} triangles • '
+                        '${p.config.totalWidthMm.round()}×${p.config.totalHeightMm.round()} mm',
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                      onTap: () {
+                        ctrl.selectProject(p.id);
+                        Navigator.of(context).pop();
+                      },
+                      trailing: PopupMenuButton<String>(
+                        iconSize: 18,
+                        onSelected: (act) async {
+                          if (act == 'duplicate') {
+                            ctrl.selectProject(p.id);
+                            await ctrl.duplicateCurrentProject();
+                          } else if (act == 'export') {
+                            ctrl.selectProject(p.id);
+                            await ctrl.exportProjectJsonFile();
+                          } else if (act == 'delete') {
+                            await ctrl.deleteProject(p.id);
+                          }
+                        },
+                        itemBuilder: (_) => const [
+                          PopupMenuItem(
+                            value: 'duplicate',
+                            child: Text('Duplicate'),
+                          ),
+                          PopupMenuItem(
+                            value: 'export',
+                            child: Text('Export .kmk.json'),
+                          ),
+                          PopupMenuItem(
+                            value: 'delete',
+                            child: Text('Delete'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
             ),
           ],
         ),
-      ),
-      floatingActionButton: FloatingActionButton(
-        onPressed: _incrementCounter,
-        tooltip: 'Increment',
-        child: const Icon(Icons.add),
       ),
     );
   }

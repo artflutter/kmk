@@ -1,0 +1,423 @@
+import 'dart:math' as math;
+import 'package:flutter/material.dart';
+import '../data/kumiko_palette.dart';
+import '../data/kumiko_patterns.dart';
+import '../engine/kumiko_grid.dart';
+import '../engine/panel_calculator.dart';
+import '../models/kumiko_project.dart';
+
+/// Interactive rectangular Kumiko panel canvas supporting:
+/// - High-DPI vector rendering of all triangles, borders, and 3D-printable patterns
+/// - Click & drag cell painting / selection
+/// - Subpanel (TL/ML/BL/TR/MR/BR) overlay & glue-point markers
+/// - LED backlight preview glow
+/// - Assembly highlight filter (dim non-matching inserts so user sees exact placements)
+class KumikoPanelCanvas extends StatefulWidget {
+  final KumikoGrid grid;
+  final PanelCalculationResult calc;
+  final Map<String, TriangleCellDesign> cells;
+  final Set<String> selectedCells;
+  final bool backlightPreview;
+  final bool showSubpanelOverlay;
+  final bool showGluePoints;
+  final bool interactive;
+  final String? highlightPatternId;
+  final String? highlightColorHex;
+  final void Function(
+    KumikoGridCell cell, {
+    required bool isDragContinuation,
+    bool? dragSelectTargetState,
+  })? onCellInteract;
+
+  const KumikoPanelCanvas({
+    super.key,
+    required this.grid,
+    required this.calc,
+    required this.cells,
+    this.selectedCells = const {},
+    this.backlightPreview = false,
+    this.showSubpanelOverlay = false,
+    this.showGluePoints = false,
+    this.interactive = true,
+    this.highlightPatternId,
+    this.highlightColorHex,
+    this.onCellInteract,
+  });
+
+  @override
+  State<KumikoPanelCanvas> createState() => _KumikoPanelCanvasState();
+}
+
+class _KumikoPanelCanvasState extends State<KumikoPanelCanvas> {
+  String? _lastDraggedCellKey;
+  bool? _dragSelectState;
+
+  Offset _localToInnerGridMm(Offset localPos, Size canvasSize) {
+    final cfg = widget.grid.config;
+    final totalW = cfg.totalWidthMm;
+    final totalH = cfg.totalHeightMm;
+    final scale = math.min(
+      (canvasSize.width - 24) / totalW,
+      (canvasSize.height - 24) / totalH,
+    );
+    final ox = (canvasSize.width - totalW * scale) * 0.5;
+    final oy = (canvasSize.height - totalH * scale) * 0.5;
+    final panelMmX = (localPos.dx - ox) / scale;
+    final panelMmY = (localPos.dy - oy) / scale;
+    final innerOffsetX = cfg.effectiveBorderWidthMm + cfg.gridThicknessMm * 0.5;
+    final innerOffsetY = cfg.effectiveBorderHeightMm + cfg.gridThicknessMm;
+    return Offset(panelMmX - innerOffsetX, panelMmY - innerOffsetY);
+  }
+
+  void _handlePointer(
+    Offset localPos,
+    Size canvasSize, {
+    required bool isStart,
+  }) {
+    if (!widget.interactive || widget.onCellInteract == null) return;
+    final mm = _localToInnerGridMm(localPos, canvasSize);
+    final hit = widget.grid.hitTest(mm);
+    if (hit == null) return;
+
+    if (isStart) {
+      _lastDraggedCellKey = hit.key;
+      _dragSelectState = !widget.selectedCells.contains(hit.key);
+      widget.onCellInteract!(
+        hit,
+        isDragContinuation: false,
+        dragSelectTargetState: _dragSelectState,
+      );
+    } else if (hit.key != _lastDraggedCellKey) {
+      _lastDraggedCellKey = hit.key;
+      widget.onCellInteract!(
+        hit,
+        isDragContinuation: true,
+        dragSelectTargetState: _dragSelectState,
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final size = Size(constraints.maxWidth, constraints.maxHeight);
+        final painter = CustomPaint(
+          size: size,
+          painter: _KumikoPanelPainter(
+            grid: widget.grid,
+            calc: widget.calc,
+            cells: widget.cells,
+            selectedCells: widget.selectedCells,
+            backlightPreview: widget.backlightPreview,
+            showSubpanelOverlay: widget.showSubpanelOverlay,
+            showGluePoints: widget.showGluePoints,
+            highlightPatternId: widget.highlightPatternId,
+            highlightColorHex: widget.highlightColorHex,
+          ),
+        );
+
+        if (!widget.interactive) return painter;
+
+        return GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onPanStart: (d) => _handlePointer(d.localPosition, size, isStart: true),
+          onPanUpdate: (d) =>
+              _handlePointer(d.localPosition, size, isStart: false),
+          onPanEnd: (_) {
+            _lastDraggedCellKey = null;
+            _dragSelectState = null;
+          },
+          onTapDown: (d) => _handlePointer(d.localPosition, size, isStart: true),
+          child: painter,
+        );
+      },
+    );
+  }
+}
+
+class _KumikoPanelPainter extends CustomPainter {
+  final KumikoGrid grid;
+  final PanelCalculationResult calc;
+  final Map<String, TriangleCellDesign> cells;
+  final Set<String> selectedCells;
+  final bool backlightPreview;
+  final bool showSubpanelOverlay;
+  final bool showGluePoints;
+  final String? highlightPatternId;
+  final String? highlightColorHex;
+
+  _KumikoPanelPainter({
+    required this.grid,
+    required this.calc,
+    required this.cells,
+    required this.selectedCells,
+    required this.backlightPreview,
+    required this.showSubpanelOverlay,
+    required this.showGluePoints,
+    required this.highlightPatternId,
+    required this.highlightColorHex,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final cfg = grid.config;
+    final totalW = cfg.totalWidthMm;
+    final totalH = cfg.totalHeightMm;
+    if (totalW <= 0 || totalH <= 0 || size.width <= 24 || size.height <= 24) {
+      return;
+    }
+
+    final scale = math.min(
+      (size.width - 24) / totalW,
+      (size.height - 24) / totalH,
+    );
+    final ox = (size.width - totalW * scale) * 0.5;
+    final oy = (size.height - totalH * scale) * 0.5;
+
+    canvas.save();
+    canvas.translate(ox, oy);
+    canvas.scale(scale, scale);
+
+    // Soft drop shadow / LED backlight halo around panel
+    final outerRect = Rect.fromLTWH(0, 0, totalW, totalH);
+    if (backlightPreview) {
+      canvas.drawRect(
+        outerRect.inflate(6),
+        Paint()
+          ..color = const Color(0xFFFFD89B).withValues(alpha: 0.45)
+          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 18),
+      );
+    } else {
+      canvas.drawRect(
+        outerRect.shift(const Offset(3, 5)),
+        Paint()
+          ..color = Colors.black.withValues(alpha: 0.45)
+          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 12),
+      );
+    }
+
+    // 1. Outer Border
+    canvas.drawRect(outerRect, Paint()..color = cfg.borderColor);
+
+    // 2. Inner Grid Frame Base
+    final innerOffsetX = cfg.effectiveBorderWidthMm + cfg.gridThicknessMm * 0.5;
+    final innerOffsetY = cfg.effectiveBorderHeightMm + cfg.gridThicknessMm;
+    final frameRect = Rect.fromLTWH(
+      cfg.effectiveBorderWidthMm,
+      cfg.effectiveBorderHeightMm,
+      totalW - 2 * cfg.effectiveBorderWidthMm,
+      totalH - 2 * cfg.effectiveBorderHeightMm,
+    );
+    canvas.drawRect(frameRect, Paint()..color = cfg.frameColor);
+
+    // Translate to inner grid coordinate space (0..innerWidthMm, 0..innerHeightMm)
+    canvas.save();
+    canvas.translate(innerOffsetX, innerOffsetY);
+
+    final innerClipRect =
+        Rect.fromLTWH(0, 0, grid.innerWidthMm, grid.innerHeightMm);
+    canvas.clipRect(innerClipRect);
+
+    final hasFilter = highlightPatternId != null || highlightColorHex != null;
+    final gridStrokeW = cfg.gridThicknessMm;
+
+    // 3. Draw each triangle cell: BG triangle + Pattern Insert + Selection highlight
+    for (final cell in grid.cells) {
+      final design = cells[cell.key];
+      final bgCol = backlightPreview
+          ? Color.lerp(
+              design?.bgColor ?? cfg.defaultBgColor,
+              const Color(0xFFFFF1D0),
+              0.72,
+            )!
+          : (design?.bgColor ?? cfg.defaultBgColor);
+
+      final triPath = Path()
+        ..moveTo(cell.outlineVertices[0].dx, cell.outlineVertices[0].dy)
+        ..lineTo(cell.outlineVertices[1].dx, cell.outlineVertices[1].dy)
+        ..lineTo(cell.outlineVertices[2].dx, cell.outlineVertices[2].dy)
+        ..close();
+
+      // Background triangle fill
+      canvas.drawPath(triPath, Paint()..color = bgCol);
+
+      // Pattern insert polygons
+      if (design != null && !design.isEmpty) {
+        final pat = kKumikoPatternById[design.patternId];
+        if (pat != null && !pat.isEmpty) {
+          var matchesFilter = true;
+          if (hasFilter) {
+            if (highlightPatternId != null &&
+                design.patternId != highlightPatternId) {
+              matchesFilter = false;
+            }
+            if (highlightColorHex != null &&
+                colorToHex(design.color) != highlightColorHex) {
+              matchesFilter = false;
+            }
+          }
+
+          final drawColor = matchesFilter
+              ? design.color
+              : design.color.withValues(alpha: 0.16);
+
+          canvas.save();
+          canvas.clipPath(triPath);
+          final pieces = KumikoGrid.transformedCanonicalPieces(
+            pat,
+            rotationSteps: design.rotationSteps,
+            mirrored: design.mirrored,
+            halfKind: cell.halfKind,
+          );
+          final piecePaint = Paint()
+            ..color = drawColor
+            ..style = PaintingStyle.fill
+            ..isAntiAlias = true;
+          for (final pc in pieces) {
+            if (pc.points.length < 3) continue;
+            final pPath = Path();
+            final p0 = cell.canonicalToGrid(pc.points[0].dx, pc.points[0].dy);
+            pPath.moveTo(p0.dx, p0.dy);
+            for (var i = 1; i < pc.points.length; i++) {
+              final pt = cell.canonicalToGrid(pc.points[i].dx, pc.points[i].dy);
+              pPath.lineTo(pt.dx, pt.dy);
+            }
+            pPath.close();
+            canvas.drawPath(pPath, piecePaint);
+          }
+          canvas.restore();
+
+          // Bright highlight outline when filtered in Assembly Guide
+          if (hasFilter && matchesFilter) {
+            canvas.drawPath(
+              triPath,
+              Paint()
+                ..color = const Color(0xFFFFD166)
+                ..style = PaintingStyle.stroke
+                ..strokeWidth = gridStrokeW * 0.75,
+            );
+          }
+        }
+      }
+
+      // Selection tint
+      if (selectedCells.contains(cell.key)) {
+        canvas.drawPath(
+          triPath,
+          Paint()..color = const Color(0xFFFFB74D).withValues(alpha: 0.34),
+        );
+      }
+    }
+
+    // 4. Crisp Kumiko Grid Lattice Bars drawn on top so joints are razor sharp!
+    final gridPaint = Paint()
+      ..color = cfg.frameColor
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = gridStrokeW
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+
+    for (final cell in grid.cells) {
+      final path = Path()
+        ..moveTo(cell.outlineVertices[0].dx, cell.outlineVertices[0].dy)
+        ..lineTo(cell.outlineVertices[1].dx, cell.outlineVertices[1].dy)
+        ..lineTo(cell.outlineVertices[2].dx, cell.outlineVertices[2].dy)
+        ..close();
+      canvas.drawPath(path, gridPaint);
+    }
+
+    // Selection bright borders on top of grid
+    if (selectedCells.isNotEmpty) {
+      final selStroke = Paint()
+        ..color = const Color(0xFFFFC107)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = gridStrokeW * 0.85;
+      for (final key in selectedCells) {
+        final cell = grid.cellByKey[key];
+        if (cell == null) continue;
+        final path = Path()
+          ..moveTo(cell.outlineVertices[0].dx, cell.outlineVertices[0].dy)
+          ..lineTo(cell.outlineVertices[1].dx, cell.outlineVertices[1].dy)
+          ..lineTo(cell.outlineVertices[2].dx, cell.outlineVertices[2].dy)
+          ..close();
+        canvas.drawPath(path, selStroke);
+      }
+    }
+
+    // 5. Optional Subpanel Tiling Overlay (TL/ML/BL/TR/MR/BR) + Labels!
+    if (showSubpanelOverlay) {
+      final dx = grid.colWidthMm;
+      final p = cfg.pitchMm;
+      for (final slot in calc.subpanels) {
+        final rect = Rect.fromLTWH(
+          slot.startTriCol * dx,
+          slot.startTriRow * p,
+          slot.triCols * dx,
+          slot.triRows * p,
+        );
+        canvas.drawRect(
+          rect,
+          Paint()..color = slot.type.previewColor.withValues(alpha: 0.22),
+        );
+        canvas.drawRect(
+          rect,
+          Paint()
+            ..color = slot.type.previewColor
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = math.max(2.0, gridStrokeW * 1.1),
+        );
+
+        final label = '${slot.type.code}\n${slot.triCols}×${slot.triRows}';
+        final tp = TextPainter(
+          text: TextSpan(
+            text: label,
+            style: TextStyle(
+              color: Colors.white,
+              fontSize: math.min(rect.width, rect.height) * 0.20,
+              fontWeight: FontWeight.w800,
+              shadows: const [
+                Shadow(color: Colors.black, blurRadius: 6),
+              ],
+            ),
+          ),
+          textAlign: TextAlign.center,
+          textDirection: TextDirection.ltr,
+        )..layout(maxWidth: rect.width);
+        tp.paint(
+          canvas,
+          Offset(
+            rect.center.dx - tp.width * 0.5,
+            rect.center.dy - tp.height * 0.5,
+          ),
+        );
+      }
+    }
+
+    // 6. Optional Super-Glue Dot Overlay (Assembly Step 5.3)
+    if (showGluePoints && calc.nRows > 1) {
+      final dx = grid.colWidthMm;
+      final p = cfg.pitchMm;
+      final gluePaint = Paint()..color = const Color(0xFFFF4D6D);
+      final ringPaint = Paint()
+        ..color = Colors.white
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.0;
+
+      for (var r = 1; r < calc.nRows; r++) {
+        final seamY = r * calc.maxSubpanelRows * p;
+        for (var c = 1; c < cfg.widthTriangles; c++) {
+          final gx = c * dx;
+          canvas.drawCircle(Offset(gx, seamY), gridStrokeW * 1.6, gluePaint);
+          canvas.drawCircle(Offset(gx, seamY), gridStrokeW * 1.6, ringPaint);
+        }
+      }
+    }
+
+    canvas.restore(); // inner grid
+    canvas.restore(); // panel transform
+  }
+
+  @override
+  bool shouldRepaint(covariant _KumikoPanelPainter old) => true;
+}

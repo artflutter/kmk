@@ -1,30 +1,76 @@
-// This is a basic Flutter widget test.
-//
-// To perform an interaction with a widget in your test, use the WidgetTester
-// utility in the flutter_test package. For example, you can send tap and scroll
-// gestures. You can also use WidgetTester to find child widgets in the widget
-// tree, read text, and verify that the values of widget properties are correct.
-
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-
 import 'package:kmk/main.dart';
+import 'package:kmk/models/kumiko_project.dart';
+import 'package:kmk/state/kumiko_controller.dart';
+import 'package:kmk/storage/project_storage.dart';
+
+class _FakeStorage implements ProjectStorage {
+  final Map<String, KumikoProject> store = {};
+
+  @override
+  bool get supportsCustomDirectory => false;
+
+  @override
+  Future<String?> chooseCustomDirectory() async => null;
+
+  @override
+  Future<void> deleteProject(String projectId) async => store.remove(projectId);
+
+  @override
+  Future<String> getStorageLocationLabel() async => 'Test Storage';
+
+  @override
+  Future<List<KumikoProject>> loadAllProjects() async => store.values.toList();
+
+  @override
+  Future<String?> saveBinaryFile({
+    required Uint8List bytes,
+    required String suggestedFileName,
+    required String extension,
+  }) async =>
+      suggestedFileName;
+
+  @override
+  Future<void> saveProject(KumikoProject project) async {
+    store[project.id] = project;
+  }
+}
 
 void main() {
-  testWidgets('Counter increments smoke test', (WidgetTester tester) async {
-    // Build our app and trigger a frame.
-    await tester.pumpWidget(const MyApp());
+  testWidgets('Full 4-step workflow renders cleanly without errors', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
 
-    // Verify that our counter starts at 0.
-    expect(find.text('0'), findsOneWidget);
-    expect(find.text('1'), findsNothing);
+    final ctrl = KumikoController(storage: _FakeStorage());
+    await ctrl.initialize();
 
-    // Tap the '+' icon and trigger a frame.
-    await tester.tap(find.byIcon(Icons.add));
-    await tester.pump();
+    await tester.pumpWidget(KumikoDesignerApp(controller: ctrl));
+    await tester.pumpAndSettle();
 
-    // Verify that our counter has incremented.
-    expect(find.text('0'), findsNothing);
-    expect(find.text('1'), findsOneWidget);
+    // Step 1: Panel Size Setup
+    expect(find.text('1. Rectangular Panel Dimensions'), findsOneWidget);
+    expect(find.text('Auto-Calculated Specifications'), findsOneWidget);
+
+    // Navigate to Step 2: Designer
+    await tester.tap(find.text('2. Design'));
+    await tester.pumpAndSettle();
+    expect(find.text('3D-Printable Patterns'), findsOneWidget);
+    expect(find.text('#1–#40'), findsOneWidget);
+
+    // Navigate to Step 3: 3MF Export
+    await tester.tap(find.text('3. 3MF Export'));
+    await tester.pumpAndSettle();
+    expect(find.text('Bambu Studio .3mf Export'), findsOneWidget);
+    expect(find.textContaining('Download .3mf'), findsOneWidget);
+
+    // Navigate to Step 4: Assembly Guide
+    await tester.tap(find.text('4. Assembly Guide'));
+    await tester.pumpAndSettle();
+    expect(find.text('STEP 1 OF 8'), findsOneWidget);
   });
 }

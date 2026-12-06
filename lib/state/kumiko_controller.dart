@@ -57,6 +57,7 @@ class KumikoController extends ChangeNotifier {
   bool _activeMirrored = false;
   bool _backlightPreview = false;
   bool _showSubpanelOverlay = false;
+  String? _lastInteractedCellKey;
   final Set<String> _selectedCells = {};
   final Set<String> _favoritePatterns = {
     'asanoha',
@@ -431,33 +432,42 @@ class KumikoController extends ChangeNotifier {
     notifyListeners();
   }
 
-  List<KumikoGridCell> _expandSymmetry(KumikoGridCell cell) {
+  List<({KumikoGridCell cell, Offset mirroredPoint})> _expandSymmetryTargets(
+    KumikoGridCell cell,
+    Offset clickMm,
+  ) {
     switch (_symmetryMode) {
       case SymmetryMode.none:
-        return [cell];
+        return [(cell: cell, mirroredPoint: clickMm)];
       case SymmetryMode.horizontal:
-        return _grid.symmetricCells(cell, mirrorHorizontal: true);
+        return _grid.symmetricTargets(cell, clickMm, mirrorHorizontal: true);
       case SymmetryMode.vertical:
-        return _grid.symmetricCells(cell, mirrorVertical: true);
+        return _grid.symmetricTargets(cell, clickMm, mirrorVertical: true);
       case SymmetryMode.fourWay:
-        return _grid.symmetricCells(
+        return _grid.symmetricTargets(
           cell,
+          clickMm,
           mirrorHorizontal: true,
           mirrorVertical: true,
         );
       case SymmetryMode.tileAll:
+        final rot = cell.rotationForPoint(clickMm);
         return _grid.cells
             .where((c) => c.pointsRight == cell.pointsRight && !c.isHalf)
+            .map((c) => (cell: c, mirroredPoint: c.cornerForRotation(rot)))
             .toList();
     }
   }
 
   /// Called when user taps or drags over a triangle cell in the designer.
+  /// In Paint mode, the clicked corner determines the infill's 120° orientation!
   void interactWithCell(
     KumikoGridCell cell, {
+    required Offset clickMm,
     required bool isDragContinuation,
     bool? dragSelectTargetState,
   }) {
+    _lastInteractedCellKey = cell.key;
     switch (_toolMode) {
       case DesignerToolMode.eyedropper:
         final existing = _project.cells[cell.key];
@@ -475,14 +485,14 @@ class KumikoController extends ChangeNotifier {
         return;
 
       case DesignerToolMode.select:
-        final targets = _expandSymmetry(cell);
+        final targets = _expandSymmetryTargets(cell, clickMm);
         final shouldSelect =
             dragSelectTargetState ?? !_selectedCells.contains(cell.key);
         for (final t in targets) {
           if (shouldSelect) {
-            _selectedCells.add(t.key);
+            _selectedCells.add(t.cell.key);
           } else {
-            _selectedCells.remove(t.key);
+            _selectedCells.remove(t.cell.key);
           }
         }
         notifyListeners();
@@ -490,22 +500,25 @@ class KumikoController extends ChangeNotifier {
 
       case DesignerToolMode.paint:
         if (!isDragContinuation) _pushUndoSnapshot();
+        final clickedRot = cell.rotationForPoint(clickMm);
+        _activeRotation = clickedRot;
         final nextCells = Map<String, TriangleCellDesign>.from(_project.cells);
-        for (final t in _expandSymmetry(cell)) {
-          final existing = nextCells[t.key];
+        for (final t in _expandSymmetryTargets(cell, clickMm)) {
+          final existing = nextCells[t.cell.key];
           if (_activePatternId == 'empty') {
             if (existing?.bgColor != null) {
-              nextCells[t.key] = TriangleCellDesign(
+              nextCells[t.cell.key] = TriangleCellDesign(
                 patternId: 'empty',
                 bgColor: existing!.bgColor,
               );
             } else {
-              nextCells.remove(t.key);
+              nextCells.remove(t.cell.key);
             }
           } else {
-            nextCells[t.key] = TriangleCellDesign(
+            final targetRot = t.cell.rotationForPoint(t.mirroredPoint);
+            nextCells[t.cell.key] = TriangleCellDesign(
               patternId: _activePatternId,
-              rotationSteps: _activeRotation,
+              rotationSteps: targetRot,
               mirrored: _activeMirrored,
               color: _activeColor,
               bgColor: existing?.bgColor,
@@ -521,9 +534,10 @@ class KumikoController extends ChangeNotifier {
       case DesignerToolMode.bgPaint:
         if (!isDragContinuation) _pushUndoSnapshot();
         final nextCells = Map<String, TriangleCellDesign>.from(_project.cells);
-        for (final t in _expandSymmetry(cell)) {
-          final existing = nextCells[t.key] ?? const TriangleCellDesign();
-          nextCells[t.key] = existing.copyWith(bgColor: _activeBgColor);
+        for (final t in _expandSymmetryTargets(cell, clickMm)) {
+          final existing =
+              nextCells[t.cell.key] ?? const TriangleCellDesign();
+          nextCells[t.cell.key] = existing.copyWith(bgColor: _activeBgColor);
         }
         _project = _project.copyWith(cells: nextCells);
         _recomputeDerived();
@@ -531,6 +545,28 @@ class KumikoController extends ChangeNotifier {
         notifyListeners();
         return;
     }
+  }
+
+  /// Right-click quick-rotate (+120°) on any triangle cell (and its symmetric twins).
+  void rotateCellAt(KumikoGridCell cell) {
+    _lastInteractedCellKey = cell.key;
+    final targets = _expandSymmetryTargets(cell, cell.centroid);
+    var changed = false;
+    final nextCells = Map<String, TriangleCellDesign>.from(_project.cells);
+    for (final t in targets) {
+      final prev = nextCells[t.cell.key];
+      if (prev != null && !prev.isEmpty) {
+        if (!changed) _pushUndoSnapshot();
+        nextCells[t.cell.key] =
+            prev.copyWith(rotationSteps: prev.rotationSteps + 1);
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    _project = _project.copyWith(cells: nextCells);
+    _recomputeDerived();
+    _scheduleAutoSave();
+    notifyListeners();
   }
 
   void selectAllCells() {
@@ -629,6 +665,19 @@ class KumikoController extends ChangeNotifier {
   void rotateSelection120() {
     if (_selectedCells.isEmpty) {
       _activeRotation = (_activeRotation + 1) % 3;
+      if (_lastInteractedCellKey != null) {
+        final prev = _project.cells[_lastInteractedCellKey!];
+        if (prev != null && !prev.isEmpty) {
+          _pushUndoSnapshot();
+          final nextCells =
+              Map<String, TriangleCellDesign>.from(_project.cells);
+          nextCells[_lastInteractedCellKey!] =
+              prev.copyWith(rotationSteps: prev.rotationSteps + 1);
+          _project = _project.copyWith(cells: nextCells);
+          _recomputeDerived();
+          _scheduleAutoSave();
+        }
+      }
       notifyListeners();
       return;
     }

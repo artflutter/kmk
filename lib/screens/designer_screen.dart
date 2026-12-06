@@ -615,17 +615,22 @@ class _DesignerScreenState extends State<DesignerScreen> {
                         selectedCells: ctrl.selectedCells,
                         backlightPreview: ctrl.backlightPreview,
                         showSubpanelOverlay: ctrl.showSubpanelOverlay,
+                        showCornerHoverGuide:
+                            ctrl.toolMode == DesignerToolMode.paint,
                         onCellInteract: (
                           cell, {
+                          required clickMm,
                           required isDragContinuation,
                           dragSelectTargetState,
                         }) {
                           ctrl.interactWithCell(
                             cell,
+                            clickMm: clickMm,
                             isDragContinuation: isDragContinuation,
                             dragSelectTargetState: dragSelectTargetState,
                           );
                         },
+                        onCellSecondaryTap: ctrl.rotateCellAt,
                       ),
                     ),
                   ),

@@ -82,6 +82,30 @@ class KumikoGridCell {
     );
   }
 
+  /// Returns the rotation step (0, 1, or 2) that points the canonical pattern
+  /// apex `(125, 216.51)` toward the triangle corner closest to [innerGridMm]:
+  /// - `0` -> points toward [fullV2]
+  /// - `1` -> points toward [fullV0] (+120°)
+  /// - `2` -> points toward [fullV1] (+240°)
+  int rotationForPoint(Offset innerGridMm) {
+    final d2 = (innerGridMm - fullV2).distanceSquared;
+    final d0 = (innerGridMm - fullV0).distanceSquared;
+    final d1 = (innerGridMm - fullV1).distanceSquared;
+    if (d2 <= d0 && d2 <= d1) return 0;
+    if (d0 <= d1) return 1;
+    return 2;
+  }
+
+  /// Returns the triangle corner vertex that the pattern apex points toward
+  /// for the given [rotationSteps] (0, 1, or 2).
+  Offset cornerForRotation(int rotationSteps) {
+    return switch (((rotationSteps % 3) + 3) % 3) {
+      0 => fullV2,
+      1 => fullV0,
+      _ => fullV1,
+    };
+  }
+
   static bool _pointInTriangle(Offset p, Offset a, Offset b, Offset c) {
     final d1 = _sign(p, a, b);
     final d2 = _sign(p, b, c);
@@ -353,32 +377,64 @@ class KumikoGrid {
     return null;
   }
 
+  /// Finds cells symmetric to [source] under horizontal, vertical, or 4-way mirror,
+  /// along with the correspondingly mirrored click point so corner-based
+  /// orientations stay perfectly symmetric!
+  List<({KumikoGridCell cell, Offset mirroredPoint})> symmetricTargets(
+    KumikoGridCell source,
+    Offset clickMm, {
+    bool mirrorHorizontal = false,
+    bool mirrorVertical = false,
+  }) {
+    final results = <String, ({KumikoGridCell cell, Offset mirroredPoint})>{
+      source.key: (cell: source, mirroredPoint: clickMm),
+    };
+    final candidates = <({Offset probe, Offset mirroredClick})>[];
+    if (mirrorHorizontal) {
+      candidates.add((
+        probe: Offset(innerWidthMm - source.centroid.dx, source.centroid.dy),
+        mirroredClick: Offset(innerWidthMm - clickMm.dx, clickMm.dy),
+      ));
+    }
+    if (mirrorVertical) {
+      candidates.add((
+        probe: Offset(source.centroid.dx, innerHeightMm - source.centroid.dy),
+        mirroredClick: Offset(clickMm.dx, innerHeightMm - clickMm.dy),
+      ));
+    }
+    if (mirrorHorizontal && mirrorVertical) {
+      candidates.add((
+        probe: Offset(
+          innerWidthMm - source.centroid.dx,
+          innerHeightMm - source.centroid.dy,
+        ),
+        mirroredClick: Offset(
+          innerWidthMm - clickMm.dx,
+          innerHeightMm - clickMm.dy,
+        ),
+      ));
+    }
+    for (final c in candidates) {
+      final hit = hitTest(c.probe);
+      if (hit != null && !results.containsKey(hit.key)) {
+        results[hit.key] = (cell: hit, mirroredPoint: c.mirroredClick);
+      }
+    }
+    return results.values.toList();
+  }
+
   /// Finds cells symmetric to [source] under horizontal, vertical, or 4-way mirror.
   List<KumikoGridCell> symmetricCells(
     KumikoGridCell source, {
     bool mirrorHorizontal = false,
     bool mirrorVertical = false,
   }) {
-    final results = <String, KumikoGridCell>{source.key: source};
-    final cx = source.centroid.dx;
-    final cy = source.centroid.dy;
-    final targets = <Offset>[];
-    if (mirrorHorizontal) {
-      targets.add(Offset(innerWidthMm - cx, cy));
-    }
-    if (mirrorVertical) {
-      targets.add(Offset(cx, innerHeightMm - cy));
-    }
-    if (mirrorHorizontal && mirrorVertical) {
-      targets.add(Offset(innerWidthMm - cx, innerHeightMm - cy));
-    }
-    for (final pt in targets) {
-      final hit = hitTest(pt);
-      if (hit != null) {
-        results[hit.key] = hit;
-      }
-    }
-    return results.values.toList();
+    return symmetricTargets(
+      source,
+      source.centroid,
+      mirrorHorizontal: mirrorHorizontal,
+      mirrorVertical: mirrorVertical,
+    ).map((e) => e.cell).toList();
   }
 
   /// Transforms a canonical pattern's piece polygons by [rotationSteps] (0/1/2 * 120°)

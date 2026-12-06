@@ -21,13 +21,16 @@ class KumikoPanelCanvas extends StatefulWidget {
   final bool showSubpanelOverlay;
   final bool showGluePoints;
   final bool interactive;
+  final bool showCornerHoverGuide;
   final String? highlightPatternId;
   final String? highlightColorHex;
   final void Function(
     KumikoGridCell cell, {
+    required Offset clickMm,
     required bool isDragContinuation,
     bool? dragSelectTargetState,
   })? onCellInteract;
+  final void Function(KumikoGridCell cell)? onCellSecondaryTap;
 
   const KumikoPanelCanvas({
     super.key,
@@ -39,9 +42,11 @@ class KumikoPanelCanvas extends StatefulWidget {
     this.showSubpanelOverlay = false,
     this.showGluePoints = false,
     this.interactive = true,
+    this.showCornerHoverGuide = false,
     this.highlightPatternId,
     this.highlightColorHex,
     this.onCellInteract,
+    this.onCellSecondaryTap,
   });
 
   @override
@@ -50,7 +55,10 @@ class KumikoPanelCanvas extends StatefulWidget {
 
 class _KumikoPanelCanvasState extends State<KumikoPanelCanvas> {
   String? _lastDraggedCellKey;
+  int? _lastDraggedRotation;
   bool? _dragSelectState;
+  String? _hoverCellKey;
+  int? _hoverRotation;
 
   Offset _localToInnerGridMm(Offset localPos, Size canvasSize) {
     final cfg = widget.grid.config;
@@ -69,6 +77,20 @@ class _KumikoPanelCanvasState extends State<KumikoPanelCanvas> {
     return Offset(panelMmX - innerOffsetX, panelMmY - innerOffsetY);
   }
 
+  void _handleHover(Offset localPos, Size canvasSize) {
+    if (!widget.interactive || !widget.showCornerHoverGuide) return;
+    final mm = _localToInnerGridMm(localPos, canvasSize);
+    final hit = widget.grid.hitTest(mm);
+    final nextKey = hit?.key;
+    final nextRot = hit?.rotationForPoint(mm);
+    if (nextKey != _hoverCellKey || nextRot != _hoverRotation) {
+      setState(() {
+        _hoverCellKey = nextKey;
+        _hoverRotation = nextRot;
+      });
+    }
+  }
+
   void _handlePointer(
     Offset localPos,
     Size canvasSize, {
@@ -79,21 +101,36 @@ class _KumikoPanelCanvasState extends State<KumikoPanelCanvas> {
     final hit = widget.grid.hitTest(mm);
     if (hit == null) return;
 
+    final rot = hit.rotationForPoint(mm);
     if (isStart) {
       _lastDraggedCellKey = hit.key;
+      _lastDraggedRotation = rot;
       _dragSelectState = !widget.selectedCells.contains(hit.key);
       widget.onCellInteract!(
         hit,
+        clickMm: mm,
         isDragContinuation: false,
         dragSelectTargetState: _dragSelectState,
       );
-    } else if (hit.key != _lastDraggedCellKey) {
+    } else if (hit.key != _lastDraggedCellKey ||
+        (widget.showCornerHoverGuide && rot != _lastDraggedRotation)) {
       _lastDraggedCellKey = hit.key;
+      _lastDraggedRotation = rot;
       widget.onCellInteract!(
         hit,
+        clickMm: mm,
         isDragContinuation: true,
         dragSelectTargetState: _dragSelectState,
       );
+    }
+  }
+
+  void _handleSecondaryTap(Offset localPos, Size canvasSize) {
+    if (!widget.interactive || widget.onCellSecondaryTap == null) return;
+    final mm = _localToInnerGridMm(localPos, canvasSize);
+    final hit = widget.grid.hitTest(mm);
+    if (hit != null) {
+      widget.onCellSecondaryTap!(hit);
     }
   }
 
@@ -114,22 +151,40 @@ class _KumikoPanelCanvasState extends State<KumikoPanelCanvas> {
             showGluePoints: widget.showGluePoints,
             highlightPatternId: widget.highlightPatternId,
             highlightColorHex: widget.highlightColorHex,
+            hoverCellKey: widget.showCornerHoverGuide ? _hoverCellKey : null,
+            hoverRotation: widget.showCornerHoverGuide ? _hoverRotation : null,
           ),
         );
 
         if (!widget.interactive) return painter;
 
-        return GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onPanStart: (d) => _handlePointer(d.localPosition, size, isStart: true),
-          onPanUpdate: (d) =>
-              _handlePointer(d.localPosition, size, isStart: false),
-          onPanEnd: (_) {
-            _lastDraggedCellKey = null;
-            _dragSelectState = null;
+        return MouseRegion(
+          onHover: (e) => _handleHover(e.localPosition, size),
+          onExit: (_) {
+            if (_hoverCellKey != null || _hoverRotation != null) {
+              setState(() {
+                _hoverCellKey = null;
+                _hoverRotation = null;
+              });
+            }
           },
-          onTapDown: (d) => _handlePointer(d.localPosition, size, isStart: true),
-          child: painter,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onPanStart: (d) =>
+                _handlePointer(d.localPosition, size, isStart: true),
+            onPanUpdate: (d) =>
+                _handlePointer(d.localPosition, size, isStart: false),
+            onPanEnd: (_) {
+              _lastDraggedCellKey = null;
+              _lastDraggedRotation = null;
+              _dragSelectState = null;
+            },
+            onTapDown: (d) =>
+                _handlePointer(d.localPosition, size, isStart: true),
+            onSecondaryTapDown: (d) =>
+                _handleSecondaryTap(d.localPosition, size),
+            child: painter,
+          ),
         );
       },
     );
@@ -146,6 +201,8 @@ class _KumikoPanelPainter extends CustomPainter {
   final bool showGluePoints;
   final String? highlightPatternId;
   final String? highlightColorHex;
+  final String? hoverCellKey;
+  final int? hoverRotation;
 
   _KumikoPanelPainter({
     required this.grid,
@@ -157,6 +214,8 @@ class _KumikoPanelPainter extends CustomPainter {
     required this.showGluePoints,
     required this.highlightPatternId,
     required this.highlightColorHex,
+    this.hoverCellKey,
+    this.hoverRotation,
   });
 
   @override
@@ -411,6 +470,41 @@ class _KumikoPanelPainter extends CustomPainter {
           canvas.drawCircle(Offset(gx, seamY), gridStrokeW * 1.6, gluePaint);
           canvas.drawCircle(Offset(gx, seamY), gridStrokeW * 1.6, ringPaint);
         }
+      }
+    }
+
+    // 7. Live Corner-Orientation Hover Guide (shows which corner the infill will aim at!)
+    if (hoverCellKey != null && hoverRotation != null) {
+      final cell = grid.cellByKey[hoverCellKey];
+      if (cell != null) {
+        final corner = cell.cornerForRotation(hoverRotation!);
+        final dir = corner - cell.centroid;
+        final insetCorner = cell.centroid + dir * 0.72;
+        final triPath = Path()
+          ..moveTo(cell.outlineVertices[0].dx, cell.outlineVertices[0].dy)
+          ..lineTo(cell.outlineVertices[1].dx, cell.outlineVertices[1].dy)
+          ..lineTo(cell.outlineVertices[2].dx, cell.outlineVertices[2].dy)
+          ..close();
+        canvas.drawPath(
+          triPath,
+          Paint()
+            ..color = const Color(0xFFFFD166).withValues(alpha: 0.75)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = gridStrokeW * 0.7,
+        );
+        canvas.drawLine(
+          cell.centroid,
+          insetCorner,
+          Paint()
+            ..color = const Color(0xFFFFD166).withValues(alpha: 0.85)
+            ..strokeWidth = gridStrokeW * 0.65
+            ..strokeCap = StrokeCap.round,
+        );
+        canvas.drawCircle(
+          insetCorner,
+          gridStrokeW * 1.25,
+          Paint()..color = const Color(0xFFFFD166),
+        );
       }
     }
 

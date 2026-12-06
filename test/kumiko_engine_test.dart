@@ -107,6 +107,49 @@ void main() {
       }
     });
 
+    test('clicking each corner orients directional pattern apex toward that corner', () {
+      const cfg = PanelConfig(widthTriangles: 4, heightTriangles: 4);
+      final grid = KumikoGrid.fromConfig(cfg);
+      final cell = grid.cells.firstWhere((c) => !c.isHalf);
+      final rindo = kKumikoPatternById['rindoasanoha']!;
+
+      for (final corner in [cell.fullV0, cell.fullV1, cell.fullV2]) {
+        // Click slightly inside the triangle near `corner`
+        final clickPt = Offset.lerp(cell.centroid, corner, 0.75)!;
+        final rot = cell.rotationForPoint(clickPt);
+        expect(cell.cornerForRotation(rot), corner);
+
+        // Verify the central ray tip of rindoasanoha actually lands closest to `corner`!
+        final pieces = KumikoGrid.transformedCanonicalPieces(
+          rindo,
+          rotationSteps: rot,
+          mirrored: false,
+          halfKind: CellHalfKind.full,
+        );
+        // Find the vertex of piece '1' (central ray) farthest from canonical centroid,
+        // wait: piece '1' is the central spoke whose pointed tip is at (125, 186.51)
+        // which is farthest from base and closest to the target corner!
+        final piece1GridPts = pieces.first.points
+            .map((p) => cell.canonicalToGrid(p.dx, p.dy))
+            .toList();
+        final minDistToClickedCorner = piece1GridPts
+            .map((p) => (p - corner).distance)
+            .reduce((a, b) => a < b ? a : b);
+
+        for (final other in [cell.fullV0, cell.fullV1, cell.fullV2]) {
+          if (other == corner) continue;
+          final minDistToOther = piece1GridPts
+              .map((p) => (p - other).distance)
+              .reduce((a, b) => a < b ? a : b);
+          expect(
+            minDistToClickedCorner,
+            lessThan(minDistToOther),
+            reason: 'Expected rindoasanoha tip to point to clicked corner $corner (rot=$rot)',
+          );
+        }
+      }
+    });
+
     test('only 3D-printable MakerWorld #1-#40 patterns (+ Empty) exist and extrude cleanly', () {
       expect(kKumikoPatterns.first.id, 'empty');
       // 38 unique geometries covering MakerWorld #1..#40 + 1 Empty = 39 entries

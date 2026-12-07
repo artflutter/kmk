@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -501,6 +502,21 @@ void main() {
             path.contains(Offset(pt.dx - tol * 0.707, pt.dy - tol * 0.707));
       }
 
+      bool pointInTris(List<Offset> tris, Offset p, {double eps = 1e-4}) {
+        for (var i = 0; i + 2 < tris.length; i += 3) {
+          final a = tris[i];
+          final b = tris[i + 1];
+          final c = tris[i + 2];
+          final d1 = (b.dx - a.dx) * (p.dy - a.dy) - (b.dy - a.dy) * (p.dx - a.dx);
+          final d2 = (c.dx - b.dx) * (p.dy - b.dy) - (c.dy - b.dy) * (p.dx - b.dx);
+          final d3 = (a.dx - c.dx) * (p.dy - c.dy) - (a.dy - c.dy) * (p.dx - c.dx);
+          final hasNeg = d1 < -eps || d2 < -eps || d3 < -eps;
+          final hasPos = d1 > eps || d2 > eps || d3 > eps;
+          if (!(hasNeg && hasPos)) return true;
+        }
+        return false;
+      }
+
       void verifySeamInvariants({
         required PanelConfig config,
         required Uint8List frameBytes,
@@ -537,8 +553,8 @@ void main() {
           exportResult: res,
         );
 
-        // Reconstruct diagonal lattice edges from grid
-        final edges = <({Offset p25, Offset p50, Offset p75})>[];
+        // Reconstruct diagonal lattice edges from grid (with unit normals!)
+        final edges = <({Offset p25, Offset p50, Offset p75, Offset n})>[];
         final seen = <String>{};
         String pk(Offset p) => '${(p.dx * 10).round()},${(p.dy * 10).round()}';
         for (final c in grid.cells) {
@@ -548,10 +564,14 @@ void main() {
             final ku = pk(u), kw = pk(w);
             final k = ku.compareTo(kw) <= 0 ? '$ku|$kw' : '$kw|$ku';
             if (!seen.add(k)) continue;
+            final dx = w.dx - u.dx;
+            final dy = w.dy - u.dy;
+            final len = math.sqrt(dx * dx + dy * dy);
             edges.add((
               p25: Offset.lerp(u, w, 0.25)!,
               p50: Offset.lerp(u, w, 0.50)!,
               p75: Offset.lerp(u, w, 0.75)!,
+              n: Offset(-dy / len, dx / len),
             ));
           }
         }
@@ -593,18 +613,40 @@ void main() {
         final coveredJoints = <int>{};
         var nonJointHits = 0;
         var overlapHits = 0;
+        var offCenterHits = 0;
 
         for (final s in placed) {
+          // Physical rigid-only invariant: NO optional mirrorX reflection!
+          expect(
+            s.mirrorX,
+            isFalse,
+            reason: '$label seam ${s.id} must use fixed front turnover + rigid rotation only (mirrorX=false)',
+          );
+          expect(
+            s.assembledTriPtsMm,
+            isNotEmpty,
+            reason: '$label seam ${s.id} must expose assembled 2D cap triangles',
+          );
+
           final r = s.assembledBoundsMm;
-          final inf = r.inflate(4.3);
+          final inf = r.inflate(2.5);
           var pieceCov = 0;
           for (var i = 0; i < edges.length; i++) {
             final e = edges[i];
             if (!inf.contains(e.p50)) continue;
-            if (pathCoversPt(s.meshPathMm, e.p50, 2.3) &&
-                pathCoversPt(s.meshPathMm, e.p25, 2.3) &&
-                pathCoversPt(s.meshPathMm, e.p75, 2.3)) {
+            // Exact dead-center containment (tol = 0.0mm via exact triangle test!)
+            if (pointInTris(s.assembledTriPtsMm, e.p50) &&
+                pointInTris(s.assembledTriPtsMm, e.p25) &&
+                pointInTris(s.assembledTriPtsMm, e.p75)) {
               pieceCov++;
+              // Verify 3.0mm strut is centered within < 0.05mm on BOTH flanks!
+              final inPos = pointInTris(s.assembledTriPtsMm, e.p50 + e.n * 1.45);
+              final inNeg = pointInTris(s.assembledTriPtsMm, e.p50 - e.n * 1.45);
+              final outPos = pointInTris(s.assembledTriPtsMm, e.p50 + e.n * 1.55);
+              final outNeg = pointInTris(s.assembledTriPtsMm, e.p50 - e.n * 1.55);
+              if (!inPos || !inNeg || outPos || outNeg) {
+                offCenterHits++;
+              }
               if (!jointSet.contains(i)) {
                 nonJointHits++;
               } else if (!coveredJoints.add(i)) {
@@ -618,7 +660,7 @@ void main() {
           // Border-stubbed seams must sit strictly at top or bottom border
           if (r.height <= r.width + 2.0) {
             final rem = r.height - (r.height / 25.0).floor() * 25.0;
-            if (rem > 4.1) {
+            if (rem > 4.1 && rem < 8.0) {
               final atTop = r.top <= 4.0;
               final atBot = r.bottom >= grid.innerHeightMm - 4.0;
               expect(atTop || atBot, isTrue,
@@ -628,6 +670,30 @@ void main() {
           }
         }
 
+        // Exact pairwise 2D triangle-clipping ZERO-OVERLAP invariant (0.0 mm²)!
+        var maxPairOverlapMm2 = 0.0;
+        String worstPair = '';
+        for (var i = 0; i < placed.length; i++) {
+          final a = placed[i];
+          for (var j = i + 1; j < placed.length; j++) {
+            final b = placed[j];
+            if (!a.assembledBoundsMm.overlaps(b.assembledBoundsMm)) continue;
+            final ov = AssemblyBlowoutBuilder.meshPairOverlapAreaMm2(
+              a.assembledTriPtsMm,
+              b.assembledTriPtsMm,
+            );
+            if (ov > maxPairOverlapMm2) {
+              maxPairOverlapMm2 = ov;
+              worstPair = '${a.id} vs ${b.id}';
+            }
+          }
+        }
+
+        expect(offCenterHits, equals(0),
+            reason: '$label must align every seam strut dead-center (< 0.05mm) on the Kumiko lattice');
+        expect(maxPairOverlapMm2, lessThanOrEqualTo(1e-4),
+            reason:
+                '$label must have ZERO pairwise 2D solid overlap (worst: $worstPair = ${maxPairOverlapMm2.toStringAsFixed(4)} mm²)');
         expect(nonJointHits, equals(0),
             reason: '$label must have ZERO seam bars on non-joint struts');
         expect(overlapHits, equals(0),
@@ -641,7 +707,7 @@ void main() {
         );
       }
 
-      // Small 180mm bed configs (note: Small 5x5 max mathematically possible is 32/34 = 94.1%)
+      // All 5 Small 180mm bed configs (matching Codex's exact proven bounds!)
       verifySeamInvariants(
         config: const PanelConfig(
             widthTriangles: 5,
@@ -649,7 +715,7 @@ void main() {
             bedPreset: PrinterBedPreset.small180),
         frameBytes: bytes180,
         label: 'Small_5x4',
-        minCoverageRatio: 23 / 24 - 1e-6,
+        minCoverageRatio: 1.0 - 1e-6,
       );
       verifySeamInvariants(
         config: const PanelConfig(
@@ -662,15 +728,33 @@ void main() {
       );
       verifySeamInvariants(
         config: const PanelConfig(
+            widthTriangles: 6,
+            heightTriangles: 6,
+            bedPreset: PrinterBedPreset.small180),
+        frameBytes: bytes180,
+        label: 'Small_6x6',
+        minCoverageRatio: 52 / 54 - 1e-6,
+      );
+      verifySeamInvariants(
+        config: const PanelConfig(
+            widthTriangles: 7,
+            heightTriangles: 7,
+            bedPreset: PrinterBedPreset.small180),
+        frameBytes: bytes180,
+        label: 'Small_7x7',
+        minCoverageRatio: 1.0 - 1e-6,
+      );
+      verifySeamInvariants(
+        config: const PanelConfig(
             widthTriangles: 8,
             heightTriangles: 8,
             bedPreset: PrinterBedPreset.small180),
         frameBytes: bytes180,
         label: 'Small_8x8',
-        minCoverageRatio: 90 / 92 - 1e-6,
+        minCoverageRatio: 1.0 - 1e-6,
       );
 
-      // Medium 250mm bed configs achieve exact 100.0% cover!
+      // All 3 Medium 250mm bed configs achieve exact 100.0% cover with 0.0 mm² overlap!
       for (final (w, h) in const [(8, 8), (12, 14), (16, 14)]) {
         verifySeamInvariants(
           config: PanelConfig(

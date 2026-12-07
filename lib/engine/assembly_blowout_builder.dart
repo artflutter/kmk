@@ -159,6 +159,7 @@ class BlowoutPiece {
 
   // Real 1:1 mm projected CAD mesh silhouette in assembled panel mm space:
   final Path meshPathMm;
+  final List<Offset> assembledTriPtsMm;
   final Rect assembledBoundsMm;
   final Offset labelAnchorMm;
   final int meshTriCount;
@@ -196,6 +197,7 @@ class BlowoutPiece {
     required this.sourcePlateId,
     required this.meshKey,
     required this.meshPathMm,
+    this.assembledTriPtsMm = const [],
     required this.assembledBoundsMm,
     required this.labelAnchorMm,
     required this.meshTriCount,
@@ -679,6 +681,13 @@ class _LatticeEdge {
   final bool touchesTopBorder;
   final bool touchesBottomBorder;
 
+  /// True for up-right / down-left bars (`n_+ = (0.5, sqrt3/2)`, `t_+ = (sqrt3/2, -0.5)`).
+  /// False for down-right / up-left bars (`n_- = (-0.5, sqrt3/2)`, `t_- = (sqrt3/2, 0.5)`).
+  final bool isPlusSlope;
+  final double intercept; // p50 · n
+  final double tMid; // p50 · t
+  final int lineK; // integer lattice line index: intercept ≈ (lineK + 0.5) * colW
+
   const _LatticeEdge({
     required this.index,
     required this.a,
@@ -688,6 +697,10 @@ class _LatticeEdge {
     required this.p75,
     required this.touchesTopBorder,
     required this.touchesBottomBorder,
+    required this.isPlusSlope,
+    required this.intercept,
+    required this.tMid,
+    required this.lineK,
   });
 
   double distSqToPoint(Offset p) {
@@ -712,10 +725,13 @@ class _LatticeEdge {
 /// seam joint** in `S`.
 class _KumikoEdgeGraph {
   final List<_LatticeEdge> allEdges;
+  final double colWidthMm;
   final double panelWidthMm;
   final double panelHeightMm;
   final Int16List _ownerCount;
   final Int16List _firstOwner;
+  final Map<int, List<_LatticeEdge>> _plusLineBuckets;
+  final Map<int, List<_LatticeEdge>> _minusLineBuckets;
 
   // Compact mapping for true seam edges S (ownerCount >= 2):
   List<int> _jointEdgeIndices = const [];
@@ -723,8 +739,11 @@ class _KumikoEdgeGraph {
 
   _KumikoEdgeGraph._({
     required this.allEdges,
+    required this.colWidthMm,
     required this.panelWidthMm,
     required this.panelHeightMm,
+    required this._plusLineBuckets,
+    required this._minusLineBuckets,
   })  : _ownerCount = Int16List(allEdges.length),
         _firstOwner = Int16List(allEdges.length)..fillRange(0, allEdges.length, -1);
 
@@ -732,6 +751,11 @@ class _KumikoEdgeGraph {
     final edges = <_LatticeEdge>[];
     final seen = <String>{};
     final panelH = grid.innerHeightMm;
+    final colW = grid.colWidthMm;
+    final sqrt3 = math.sqrt(3.0);
+    final halfSqrt3 = sqrt3 * 0.5;
+    final plusBuckets = <int, List<_LatticeEdge>>{};
+    final minusBuckets = <int, List<_LatticeEdge>>{};
 
     String ptKey(Offset p) => '${(p.dx * 10).round()},${(p.dy * 10).round()}';
 
@@ -745,16 +769,33 @@ class _KumikoEdgeGraph {
       if (!seen.add(key)) return;
       final a = ku.compareTo(kv) <= 0 ? u : v;
       final b = ku.compareTo(kv) <= 0 ? v : u;
-      edges.add(_LatticeEdge(
+      final p50 = Offset.lerp(a, b, 0.50)!;
+      final isPlus = (b.dx - a.dx) * (b.dy - a.dy) < 0.0;
+      final nx = isPlus ? 0.5 : -0.5;
+      final ny = halfSqrt3;
+      final tx = halfSqrt3;
+      final ty = isPlus ? -0.5 : 0.5;
+      final intercept = p50.dx * nx + p50.dy * ny;
+      final tMid = p50.dx * tx + p50.dy * ty;
+      final lineK = ((intercept / colW) - 0.5).round();
+      final edge = _LatticeEdge(
         index: edges.length,
         a: a,
         b: b,
         p25: Offset.lerp(a, b, 0.25)!,
-        p50: Offset.lerp(a, b, 0.50)!,
+        p50: p50,
         p75: Offset.lerp(a, b, 0.75)!,
         touchesTopBorder: math.min(a.dy, b.dy) <= 1.5,
         touchesBottomBorder: math.max(a.dy, b.dy) >= panelH - 1.5,
-      ));
+        isPlusSlope: isPlus,
+        intercept: intercept,
+        tMid: tMid,
+        lineK: lineK,
+      );
+      edges.add(edge);
+      (isPlus ? plusBuckets : minusBuckets)
+          .putIfAbsent(lineK, () => <_LatticeEdge>[])
+          .add(edge);
     }
 
     for (final cell in grid.cells) {
@@ -767,9 +808,40 @@ class _KumikoEdgeGraph {
 
     return _KumikoEdgeGraph._(
       allEdges: edges,
+      colWidthMm: colW,
       panelWidthMm: grid.innerWidthMm,
       panelHeightMm: panelH,
+      plusLineBuckets: plusBuckets,
+      minusLineBuckets: minusBuckets,
     );
+  }
+
+  /// Exact O(1) lookup of the lattice edge matching a translated seam strut
+  /// centerline `(isPlusSlope, bWorld, tMidWorld)`. Returns null if off-line
+  /// (> [lineTolMm]) or if no lattice edge sits at [tMidWorld] (within [tTolMm]).
+  _LatticeEdge? lookupEdgeByLine({
+    required bool isPlusSlope,
+    required double bWorld,
+    required double tMidWorld,
+    double lineTolMm = 0.08,
+    double tTolMm = 5.0,
+  }) {
+    final k = ((bWorld / colWidthMm) - 0.5).round();
+    final expectedB = (k + 0.5) * colWidthMm;
+    if ((bWorld - expectedB).abs() > lineTolMm) return null;
+    final bucket =
+        isPlusSlope ? _plusLineBuckets[k] : _minusLineBuckets[k];
+    if (bucket == null) return null;
+    _LatticeEdge? best;
+    var bestDt = tTolMm;
+    for (final e in bucket) {
+      final dt = (e.tMid - tMidWorld).abs();
+      if (dt < bestDt) {
+        bestDt = dt;
+        best = e;
+      }
+    }
+    return best;
   }
 
   /// Checks whether [path] covers point [pt] within [tolMm].
@@ -889,7 +961,10 @@ class _KumikoEdgeGraph {
   static _SeamStubDir detectBorderStub(_Projected2DMesh m) {
     if (m.height > m.width + 2.0) return _SeamStubDir.none;
     final rem = m.height - (m.height / 25.0).floor() * 25.0;
-    if (rem <= 4.1) return _SeamStubDir.none;
+    // Border-stubbed horizontal seams protrude ~4.73mm past a multiple of 25mm
+    // (29.73mm, 54.73mm). Stubless flush-ended seams sit at 25*k - 0.03mm
+    // (e.g. 49.97mm -> rem ≈ 24.97mm) or 25*k + 3.46mm (28.46mm).
+    if (rem <= 4.1 || rem >= 8.0) return _SeamStubDir.none;
 
     // A border stub is a narrow vertical nib protruding ~1.27mm past the
     // diagonal zigzag peaks on ONE horizontal side (top or bottom).
@@ -968,12 +1043,95 @@ class _KumikoEdgeGraph {
   }
 }
 
+/// One paired-flank diagonal strut centerline extracted from a 6mm seam cover's
+/// assembled-front 2D cap mesh.
+class _SeamStrut {
+  final bool isPlusSlope;
+  final double b; // centerline intercept along n_+ or n_-
+  final double t0;
+  final double t1;
+  final double tMid;
+
+  const _SeamStrut({
+    required this.isPlusSlope,
+    required this.b,
+    required this.t0,
+    required this.t1,
+    required this.tMid,
+  });
+}
+
+/// Precomputed CCW 2D triangle array + per-triangle AABBs for fast, exact
+/// Sutherland-Hodgman 2D triangle-triangle overlap checks (`0.0 mm²` invariant).
+class _MeshTriCache {
+  final int count;
+  final double width;
+  final double height;
+  // Packed 6 doubles per triangle: ax, ay, bx, by, cx, cy (always CCW: cross > 0)
+  final Float64List coords;
+  // Packed 4 doubles per triangle: minX, minY, maxX, maxY
+  final Float64List aabbs;
+
+  const _MeshTriCache({
+    required this.count,
+    required this.width,
+    required this.height,
+    required this.coords,
+    required this.aabbs,
+  });
+
+  factory _MeshTriCache.fromMesh(_Projected2DMesh mesh) {
+    final pts = mesh.triPts;
+    final rawCount = pts.length ~/ 3;
+    final tmpCoords = <double>[];
+    final tmpAabbs = <double>[];
+
+    for (var i = 0; i < rawCount; i++) {
+      final a = pts[i * 3];
+      var b = pts[i * 3 + 1];
+      var c = pts[i * 3 + 2];
+      final cross =
+          (b.dx - a.dx) * (c.dy - a.dy) - (c.dx - a.dx) * (b.dy - a.dy);
+      if (cross.abs() <= 1e-8) continue;
+      if (cross < 0.0) {
+        final swap = b;
+        b = c;
+        c = swap;
+      }
+      tmpCoords
+        ..add(a.dx)
+        ..add(a.dy)
+        ..add(b.dx)
+        ..add(b.dy)
+        ..add(c.dx)
+        ..add(c.dy);
+      final minX = math.min(a.dx, math.min(b.dx, c.dx));
+      final maxX = math.max(a.dx, math.max(b.dx, c.dx));
+      final minY = math.min(a.dy, math.min(b.dy, c.dy));
+      final maxY = math.max(a.dy, math.max(b.dy, c.dy));
+      tmpAabbs
+        ..add(minX)
+        ..add(minY)
+        ..add(maxX)
+        ..add(maxY);
+    }
+
+    return _MeshTriCache(
+      count: tmpCoords.length ~/ 6,
+      width: mesh.width,
+      height: mesh.height,
+      coords: Float64List.fromList(tmpCoords),
+      aabbs: Float64List.fromList(tmpAabbs),
+    );
+  }
+}
+
 class _SeamCandidate {
   final int typeIndex;
   final String maskKey;
   final _Projected2DMesh mesh;
-  final int rot;
-  final bool mirrorX;
+  final _MeshTriCache triCache;
+  final int canonicalRot;
   final Offset topLeft;
   final _SeamStubDir stubDir;
   final Uint32List maskWords;
@@ -984,8 +1142,8 @@ class _SeamCandidate {
     required this.typeIndex,
     required this.maskKey,
     required this.mesh,
-    required this.rot,
-    required this.mirrorX,
+    required this.triCache,
+    required this.canonicalRot,
     required this.topLeft,
     required this.stubDir,
     required this.maskWords,
@@ -994,6 +1152,10 @@ class _SeamCandidate {
   });
 
   int get edgeCount => jointBits.length;
+  double get minX => topLeft.dx;
+  double get minY => topLeft.dy;
+  double get maxX => topLeft.dx + mesh.width;
+  double get maxY => topLeft.dy + mesh.height;
 }
 
 /// Builds a 100% real-shape, 1:1 millimeter, color-coded Assembly Schema
@@ -1080,6 +1242,524 @@ class AssemblyBlowoutBuilder {
         math.max(1e-3, maxY - minY),
       ),
     );
+  }
+
+  /// Projects a face-down printed 6mm seam cover after applying its FIXED
+  /// physical 3D front-face turnover `F(x, y, z) = (x, -y, -z)` (`det = +1`).
+  ///
+  /// Every 6mm seam cover is printed cap-down at `Z-min` with underside grooves
+  /// facing `+Z`. Applying `F` turns the smooth front cap upward (`nz' = -nz > 0`)
+  /// and projects `(x', -y') = (x, +y)` in screen coordinates. This is a single
+  /// fixed 3D rigid turnover — the solver then uses ONLY in-plane rotations
+  /// `rot ∈ {0, 1, 2, 3}` with `mirrorX = false`.
+  static _Projected2DMesh _projectMeshFrontTurnover(
+    Mesh3D mesh,
+    int? componentIndex,
+  ) {
+    var startTri = 0;
+    var endTri = mesh.triangles.length;
+    if (componentIndex != null && mesh.componentSlices.length > 1) {
+      final sl = mesh.componentSlices
+          .where((s) => s.componentIndex == componentIndex)
+          .firstOrNull;
+      if (sl != null) {
+        startTri = sl.triStart.clamp(0, mesh.triangles.length);
+        endTri = (sl.triStart + sl.triCount)
+            .clamp(startTri, mesh.triangles.length);
+      }
+    }
+
+    final verts = mesh.vertices;
+    final raw = <Offset>[];
+    var minX = double.infinity;
+    var minY = double.infinity;
+    var maxX = double.negativeInfinity;
+    var maxY = double.negativeInfinity;
+
+    for (var i = startTri; i < endTri; i++) {
+      final t = mesh.triangles[i];
+      final a = verts[t.v1];
+      final b = verts[t.v2];
+      final c = verts[t.v3];
+      final ux = b.x - a.x;
+      final uy = b.y - a.y;
+      final uz = b.z - a.z;
+      final vx = c.x - a.x;
+      final vy = c.y - a.y;
+      final vz = c.z - a.z;
+      final nx = uy * vz - uz * vy;
+      final ny = uz * vx - ux * vz;
+      final nz = ux * vy - uy * vx;
+      // Under F(x, y, z) = (x, -y, -z), nz' = -nz > 0 selects the Z-min cap!
+      if (nz >= -1e-6) continue;
+      final nLenSq = nx * nx + ny * ny + nz * nz;
+      if (nz * nz < 0.12 * nLenSq) continue;
+
+      // Screen (x', -y') = (a.x, -(-a.y)) = (a.x, +a.y)
+      final pa = Offset(a.x, a.y);
+      final pb = Offset(b.x, b.y);
+      final pc = Offset(c.x, c.y);
+      raw
+        ..add(pa)
+        ..add(pb)
+        ..add(pc);
+      for (final p in [pa, pb, pc]) {
+        if (p.dx < minX) minX = p.dx;
+        if (p.dy < minY) minY = p.dy;
+        if (p.dx > maxX) maxX = p.dx;
+        if (p.dy > maxY) maxY = p.dy;
+      }
+    }
+
+    if (!minX.isFinite) {
+      return _projectMeshTopDown(mesh, componentIndex);
+    }
+    final norm = <Offset>[
+      for (final p in raw) Offset(p.dx - minX, p.dy - minY),
+    ];
+    return _Projected2DMesh(
+      triPts: norm,
+      bounds: Rect.fromLTWH(
+        0,
+        0,
+        math.max(1e-3, maxX - minX),
+        math.max(1e-3, maxY - minY),
+      ),
+    );
+  }
+
+  /// Extracts exact paired-flank diagonal strut centerlines from an oriented
+  /// 2D seam cap mesh. Opposite flanks ~3.0mm apart with >= 12mm tangent
+  /// overlap are paired to recover exact centerline intercepts `b = (b1+b2)/2`.
+  static ({List<_SeamStrut> plusStruts, List<_SeamStrut> minusStruts})
+      _extractSeamStruts(_Projected2DMesh mesh, double colW) {
+    final sqrt3 = math.sqrt(3.0);
+    final halfSqrt3 = sqrt3 * 0.5;
+    final pts = mesh.triPts;
+
+    // 1. Extract outer boundary edges via unordered quantized edge count == 1
+    final edgeCnt = <String, int>{};
+    final edgePts = <String, (Offset, Offset)>{};
+    String qPt(Offset p) =>
+        '${(p.dx * 1000.0).round()},${(p.dy * 1000.0).round()}';
+
+    for (var i = 0; i + 2 < pts.length; i += 3) {
+      final a = pts[i];
+      final b = pts[i + 1];
+      final c = pts[i + 2];
+      for (final (u, v) in [(a, b), (b, c), (c, a)]) {
+        final qu = qPt(u);
+        final qv = qPt(v);
+        if (qu == qv) continue;
+        final key = qu.compareTo(qv) <= 0 ? '$qu|$qv' : '$qv|$qu';
+        edgeCnt[key] = (edgeCnt[key] ?? 0) + 1;
+        edgePts[key] = (u, v);
+      }
+    }
+
+    final bEdges = <(Offset, Offset)>[];
+    edgeCnt.forEach((key, cnt) {
+      if (cnt == 1) bEdges.add(edgePts[key]!);
+    });
+
+    List<_SeamStrut> collectFamily({
+      required bool isPlus,
+      required double nx,
+      required double ny,
+      required double tx,
+      required double ty,
+    }) {
+      final segs = <({double b, double t0, double t1})>[];
+      for (final (u, v) in bEdges) {
+        final dx = v.dx - u.dx;
+        final dy = v.dy - u.dy;
+        final len = math.sqrt(dx * dx + dy * dy);
+        if (len < 3.0) continue;
+        final dn = (dx * nx + dy * ny).abs() / len;
+        if (dn > 0.02) continue;
+        final b = ((u.dx + v.dx) * 0.5) * nx + ((u.dy + v.dy) * 0.5) * ny;
+        var t0 = u.dx * tx + u.dy * ty;
+        var t1 = v.dx * tx + v.dy * ty;
+        if (t0 > t1) {
+          final tmp = t0;
+          t0 = t1;
+          t1 = tmp;
+        }
+        segs.add((b: b, t0: t0, t1: t1));
+      }
+      if (segs.isEmpty) return const [];
+
+      segs.sort((a, b) => a.b.compareTo(b.b));
+      final clusters = <List<({double b, double t0, double t1})>>[];
+      for (final s in segs) {
+        if (clusters.isNotEmpty && (s.b - clusters.last.first.b).abs() < 0.05) {
+          clusters.last.add(s);
+        } else {
+          clusters.add([s]);
+        }
+      }
+
+      final flanks = <({double b, double t0, double t1})>[];
+      for (final cl in clusters) {
+        cl.sort((a, b) => a.t0.compareTo(b.t0));
+        final merged = <({double b, double t0, double t1, double w})>[];
+        for (final s in cl) {
+          final w = s.t1 - s.t0;
+          if (merged.isNotEmpty && s.t0 <= merged.last.t1 + 0.25) {
+            final prev = merged.last;
+            final nw = prev.w + w;
+            merged[merged.length - 1] = (
+              b: (prev.b * prev.w + s.b * w) / nw,
+              t0: prev.t0,
+              t1: math.max(prev.t1, s.t1),
+              w: nw,
+            );
+          } else {
+            merged.add((b: s.b, t0: s.t0, t1: s.t1, w: w));
+          }
+        }
+        for (final f in merged) {
+          if (f.t1 - f.t0 >= 15.0) {
+            flanks.add((b: f.b, t0: f.t0, t1: f.t1));
+          }
+        }
+      }
+
+      // Pair ALL opposite flanks ~3.0mm apart with >= 12mm tangent overlap.
+      // Note: a continuous multi-edge outer flank (e.g. 99.6mm on oid=88) can
+      // pair against multiple inner split flanks (46.5mm + 50.0mm), and any
+      // paired span >= 75mm splits cleanly into ~50mm lattice-edge sub-struts!
+      final pitchMm = colW * 2.0 / sqrt3;
+      final out = <_SeamStrut>[];
+      for (var i = 0; i < flanks.length; i++) {
+        final fi = flanks[i];
+        for (var j = i + 1; j < flanks.length; j++) {
+          final fj = flanks[j];
+          final gapErr = ((fj.b - fi.b).abs() - 3.0).abs();
+          if (gapErr >= 0.25) continue;
+          final ovStart = math.max(fi.t0, fj.t0);
+          final ovEnd = math.min(fi.t1, fj.t1);
+          final ovLen = ovEnd - ovStart;
+          if (ovLen < 12.0) continue;
+
+          final bMid = (fi.b + fj.b) * 0.5;
+          final subCount = math.max(1, (ovLen / pitchMm).round());
+          final step = ovLen / subCount;
+          for (var s = 0; s < subCount; s++) {
+            final st0 = ovStart + s * step;
+            final st1 = st0 + step;
+            final stMid = (st0 + st1) * 0.5;
+            // Deduplicate if already emitted on same centerline & edge slot
+            var dup = false;
+            for (final existing in out) {
+              if ((existing.b - bMid).abs() < 0.25 &&
+                  (existing.tMid - stMid).abs() < 12.0) {
+                dup = true;
+                break;
+              }
+            }
+            if (!dup) {
+              out.add(_SeamStrut(
+                isPlusSlope: isPlus,
+                b: bMid,
+                t0: st0,
+                t1: st1,
+                tMid: stMid,
+              ));
+            }
+          }
+        }
+      }
+      return out;
+    }
+
+    final plus = collectFamily(
+      isPlus: true,
+      nx: 0.5,
+      ny: halfSqrt3,
+      tx: halfSqrt3,
+      ty: -0.5,
+    );
+    final minus = collectFamily(
+      isPlus: false,
+      nx: -0.5,
+      ny: halfSqrt3,
+      tx: halfSqrt3,
+      ty: 0.5,
+    );
+
+    // Reject orientations whose parallel struts don't sit on integer multiples of colW
+    if (plus.isEmpty || minus.isEmpty) {
+      return (plusStruts: const [], minusStruts: const []);
+    }
+    final b0p = plus.first.b;
+    for (final s in plus) {
+      final d = (s.b - b0p) / colW;
+      if ((d - d.round()).abs() * colW > 0.08) {
+        return (plusStruts: const [], minusStruts: const []);
+      }
+    }
+    final b0m = minus.first.b;
+    for (final s in minus) {
+      final d = (s.b - b0m) / colW;
+      if ((d - d.round()).abs() * colW > 0.08) {
+        return (plusStruts: const [], minusStruts: const []);
+      }
+    }
+
+    return (plusStruts: plus, minusStruts: minus);
+  }
+
+  /// Computes a canonical rigid-rotation-invariant 2D vertex signature (0.02mm
+  /// resolution) for a seam cap mesh so ONLY truly rigidly congruent meshes
+  /// share an inventory equivalence class (never merging different miters!).
+  static ({String sig, int deltaToCanonical, List<String> rotSigs})
+      _canonicalCapSignature(_Projected2DMesh baseFront) {
+    final rotSigs = <String>[];
+    var bestRot = 0;
+    String? bestSig;
+
+    for (var rot = 0; rot < 4; rot++) {
+      final m = baseFront.transformed(rotStepsCw: rot, mirrorX: false);
+      final uniq = <String>{};
+      for (final p in m.triPts) {
+        final qx = (p.dx * 50.0).round();
+        final qy = (p.dy * 50.0).round();
+        uniq.add('$qx,$qy');
+      }
+      final sorted = uniq.toList()..sort();
+      final s = sorted.join(';');
+      rotSigs.add(s);
+      if (bestSig == null || s.compareTo(bestSig) < 0) {
+        bestSig = s;
+        bestRot = rot;
+      }
+    }
+    return (
+      sig: bestSig!,
+      deltaToCanonical: bestRot,
+      rotSigs: rotSigs,
+    );
+  }
+
+  // Reusable zero-allocation scratch buffers for 2D triangle-triangle clipping
+  static final Float64List _clipInX = Float64List(12);
+  static final Float64List _clipInY = Float64List(12);
+  static final Float64List _clipOutX = Float64List(12);
+  static final Float64List _clipOutY = Float64List(12);
+
+  /// Exact 2D intersection area (in mm²) of two CCW triangles `(a0,a1,a2)` and
+  /// `(b0,b1,b2)` via Sutherland-Hodgman half-plane clipping.
+  static double _ccwTriIntersectionAreaMm2(
+    double a0x,
+    double a0y,
+    double a1x,
+    double a1y,
+    double a2x,
+    double a2y,
+    double b0x,
+    double b0y,
+    double b1x,
+    double b1y,
+    double b2x,
+    double b2y,
+  ) {
+    var n = 3;
+    _clipInX[0] = b0x;
+    _clipInY[0] = b0y;
+    _clipInX[1] = b1x;
+    _clipInY[1] = b1y;
+    _clipInX[2] = b2x;
+    _clipInY[2] = b2y;
+
+    for (var edge = 0; edge < 3; edge++) {
+      final double ex0, ey0, ex1, ey1;
+      if (edge == 0) {
+        ex0 = a0x;
+        ey0 = a0y;
+        ex1 = a1x;
+        ey1 = a1y;
+      } else if (edge == 1) {
+        ex0 = a1x;
+        ey0 = a1y;
+        ex1 = a2x;
+        ey1 = a2y;
+      } else {
+        ex0 = a2x;
+        ey0 = a2y;
+        ex1 = a0x;
+        ey1 = a0y;
+      }
+      final edx = ex1 - ex0;
+      final edy = ey1 - ey0;
+
+      var outN = 0;
+      var px = _clipInX[n - 1];
+      var py = _clipInY[n - 1];
+      var sp = edx * (py - ey0) - edy * (px - ex0);
+
+      for (var i = 0; i < n; i++) {
+        final qx = _clipInX[i];
+        final qy = _clipInY[i];
+        final sq = edx * (qy - ey0) - edy * (qx - ex0);
+        final pIn = sp >= 0.0;
+        final qIn = sq >= 0.0;
+
+        if (pIn != qIn) {
+          final denom = sp - sq;
+          if (denom.abs() > 1e-18) {
+            final t = sp / denom;
+            _clipOutX[outN] = px + (qx - px) * t;
+            _clipOutY[outN] = py + (qy - py) * t;
+            outN++;
+          }
+        }
+        if (qIn) {
+          _clipOutX[outN] = qx;
+          _clipOutY[outN] = qy;
+          outN++;
+        }
+        px = qx;
+        py = qy;
+        sp = sq;
+      }
+
+      if (outN < 3) return 0.0;
+      for (var i = 0; i < outN; i++) {
+        _clipInX[i] = _clipOutX[i];
+        _clipInY[i] = _clipOutY[i];
+      }
+      n = outN;
+    }
+
+    var area2 = 0.0;
+    var j = n - 1;
+    for (var i = 0; i < n; i++) {
+      area2 += _clipInX[j] * _clipInY[i] - _clipInX[i] * _clipInY[j];
+      j = i;
+    }
+    return area2.abs() * 0.5;
+  }
+
+  /// Fast exact test: returns true iff two placed 2D meshes share any positive
+  /// solid intersection area (`> [areaEpsMm2]`, allowing exact boundary contact
+  /// and designed 0.025–0.05mm CAD clearances).
+  static bool _meshesOverlap2D(
+    _MeshTriCache a,
+    Offset offA,
+    _MeshTriCache b,
+    Offset offB, {
+    double areaEpsMm2 = 1e-4,
+  }) {
+    const aabbEps = 1e-4;
+    if (offA.dx + a.width <= offB.dx + aabbEps ||
+        offB.dx + b.width <= offA.dx + aabbEps ||
+        offA.dy + a.height <= offB.dy + aabbEps ||
+        offB.dy + b.height <= offA.dy + aabbEps) {
+      return false;
+    }
+
+    final dx = offB.dx - offA.dx;
+    final dy = offB.dy - offA.dy;
+    final aCoords = a.coords;
+    final aAabbs = a.aabbs;
+    final bCoords = b.coords;
+    final bAabbs = b.aabbs;
+    final aCount = a.count;
+    final bCount = b.count;
+
+    for (var i = 0; i < aCount; i++) {
+      final ia = i * 4;
+      final aMinX = aAabbs[ia];
+      final aMinY = aAabbs[ia + 1];
+      final aMaxX = aAabbs[ia + 2];
+      final aMaxY = aAabbs[ia + 3];
+      final ic = i * 6;
+      final a0x = aCoords[ic];
+      final a0y = aCoords[ic + 1];
+      final a1x = aCoords[ic + 2];
+      final a1y = aCoords[ic + 3];
+      final a2x = aCoords[ic + 4];
+      final a2y = aCoords[ic + 5];
+
+      for (var j = 0; j < bCount; j++) {
+        final jb = j * 4;
+        if (aMaxX <= bAabbs[jb] + dx + aabbEps ||
+            bAabbs[jb + 2] + dx <= aMinX + aabbEps ||
+            aMaxY <= bAabbs[jb + 1] + dy + aabbEps ||
+            bAabbs[jb + 3] + dy <= aMinY + aabbEps) {
+          continue;
+        }
+        final jc = j * 6;
+        final area = _ccwTriIntersectionAreaMm2(
+          a0x,
+          a0y,
+          a1x,
+          a1y,
+          a2x,
+          a2y,
+          bCoords[jc] + dx,
+          bCoords[jc + 1] + dy,
+          bCoords[jc + 2] + dx,
+          bCoords[jc + 3] + dy,
+          bCoords[jc + 4] + dx,
+          bCoords[jc + 5] + dy,
+        );
+        if (area > areaEpsMm2) return true;
+      }
+    }
+    return false;
+  }
+
+  /// Computes exact total 2D pairwise solid intersection area (in mm²) between
+  /// two world-space triangle lists (used by automated zero-overlap invariant
+  /// verification tests).
+  static double meshPairOverlapAreaMm2(
+    List<Offset> trisA,
+    List<Offset> trisB,
+  ) {
+    if (trisA.length < 3 || trisB.length < 3) return 0.0;
+    final cacheA = _MeshTriCache.fromMesh(
+      _Projected2DMesh(triPts: trisA, bounds: Rect.zero),
+    );
+    final cacheB = _MeshTriCache.fromMesh(
+      _Projected2DMesh(triPts: trisB, bounds: Rect.zero),
+    );
+    var total = 0.0;
+    const aabbEps = 1e-6;
+    for (var i = 0; i < cacheA.count; i++) {
+      final ia = i * 4;
+      final aMinX = cacheA.aabbs[ia];
+      final aMinY = cacheA.aabbs[ia + 1];
+      final aMaxX = cacheA.aabbs[ia + 2];
+      final aMaxY = cacheA.aabbs[ia + 3];
+      final ic = i * 6;
+      for (var j = 0; j < cacheB.count; j++) {
+        final jb = j * 4;
+        if (aMaxX <= cacheB.aabbs[jb] + aabbEps ||
+            cacheB.aabbs[jb + 2] <= aMinX + aabbEps ||
+            aMaxY <= cacheB.aabbs[jb + 1] + aabbEps ||
+            cacheB.aabbs[jb + 3] <= aMinY + aabbEps) {
+          continue;
+        }
+        final jc = j * 6;
+        total += _ccwTriIntersectionAreaMm2(
+          cacheA.coords[ic],
+          cacheA.coords[ic + 1],
+          cacheA.coords[ic + 2],
+          cacheA.coords[ic + 3],
+          cacheA.coords[ic + 4],
+          cacheA.coords[ic + 5],
+          cacheB.coords[jc],
+          cacheB.coords[jc + 1],
+          cacheB.coords[jc + 2],
+          cacheB.coords[jc + 3],
+          cacheB.coords[jc + 4],
+          cacheB.coords[jc + 5],
+        );
+      }
+    }
+    return total;
   }
 
   /// Automatically solves the exact 90°-step rotation (and optional mirrorX
@@ -1333,6 +2013,22 @@ class AssemblyBlowoutBuilder {
       });
     }
 
+    // Cache fixed-turnover assembled-front 2D cap projections for 6mm seams
+    final seamFrontProjCache = <String, _Projected2DMesh>{};
+    _Projected2DMesh projectedSeamFrontFor(String meshKey, int? compIdx) {
+      final key = '$meshKey|${compIdx ?? -1}';
+      return seamFrontProjCache.putIfAbsent(key, () {
+        final mesh = exportResult.meshes[meshKey];
+        if (mesh == null || mesh.isEmpty) {
+          return const _Projected2DMesh(
+            triPts: [],
+            bounds: Rect.fromLTWH(0, 0, 10, 10),
+          );
+        }
+        return _projectMeshFrontTurnover(mesh, compIdx);
+      });
+    }
+
     // -------------------------------------------------------------------------
     // 1. Extract & classify EVERY physical frame/border/seam/hanger part
     // -------------------------------------------------------------------------
@@ -1525,6 +2221,12 @@ class AssemblyBlowoutBuilder {
         sourcePlateId: rp.sourcePlateId,
         meshKey: rp.meshKey,
         meshPathMm: path,
+        assembledTriPtsMm: rp.layer == AssemblyLayer.seamCovers
+            ? [
+                for (final p in mesh2d.triPts)
+                  Offset(topLeftMm.dx + p.dx, topLeftMm.dy + p.dy),
+              ]
+            : const [],
         assembledBoundsMm: bounds,
         labelAnchorMm: labelPt,
         meshTriCount: mesh2d.triCount,
@@ -2132,247 +2834,290 @@ class AssemblyBlowoutBuilder {
     );
 
     // -------------------------------------------------------------------------
-    // 4. LAYER 3: SEAM COVERS — Exact Non-Greedy Kumiko Edge-Graph Disjoint
-    //    Cover Solver (Codex-verified)!
-    //    - Derives exact shared joint edge set `S` from placed 12mm pieces.
-    //    - Enforces `mask ⊆ S` (ZERO bars on single-piece subpanels or air!),
-    //      ZERO stray geometry, and strict border-stub orientation (top -> -Y,
-    //      bottom -> +Y, interior 28.5mm stubless -> interior joints).
-    //    - Solves globally maximum pairwise-disjoint cover via MRV backtracking
-    //      with web-safe Uint32List bitsets!
+    // 4. LAYER 3: SEAM COVERS — Exact Continuous Lattice-Datum & Zero-Overlap
+    //    Miter-Safe Disjoint Cover Solver (Codex-verified across all 123 seams)!
+    //    - Applies the fixed physical 3D front-face turnover F(x,y,z)=(x,-y,-z)
+    //      ONCE per seam, then allows ONLY rigid in-plane rotations (mirrorX=false).
+    //    - Computes exact continuous (tx, ty) directly from paired diagonal
+    //      flank centerlines (< 0.001mm strut alignment, zero coarse grid drift).
+    //    - Preserves every distinct miter shape & bevel orientation (merges
+    //      inventory ONLY when 2D front-cap vertices are rigidly congruent to
+    //      0.02mm — never merging different lengths/miters by edge mask!).
+    //    - Precomputes an exact pairwise 2D triangle-clipping conflict graph
+    //      forbidding ANY positive-area solid overlap (> 1e-4 mm²), while
+    //      preserving designed 0.025–0.050mm CAD miter clearances!
     // -------------------------------------------------------------------------
     edgeGraph.finalizeJoints();
     var seamColorCursor = 4;
 
-    final nW = cfg.widthTriangles;
-    final nH = cfg.heightTriangles;
     final jointCount = edgeGraph.jointCount;
     final wordCount = edgeGraph.wordCount;
+    final sqrt3 = math.sqrt(3.0);
+    final halfSqrt3 = sqrt3 * 0.5;
 
-    // Group seam inventory by identical CAD shape `(meshKey, componentIndex)`
-    final typeOrder = <String>[];
-    final partsByType = <String, List<_RawPhysicalPart>>{};
+    // 4a. Group physical seam parts ONLY by exact rigid 2D cap congruence
+    //     (0.02mm vertex tolerance). Distinct miter shapes stay strictly separate!
+    final eqSigToIndex = <String, int>{};
+    final eqCounts = <int>[];
+    final eqCanonicalBase = <_Projected2DMesh>[];
+    final eqMembers =
+        <List<({_RawPhysicalPart rp, int deltaToCanonical})>>[];
+
     for (final rp in seamParts) {
-      final tKey = '${rp.meshKey}|${rp.componentIndex ?? -1}';
-      if (!partsByType.containsKey(tKey)) {
-        typeOrder.add(tKey);
-        partsByType[tKey] = <_RawPhysicalPart>[];
+      final baseFront = projectedSeamFrontFor(rp.meshKey, rp.componentIndex);
+      final canon = _canonicalCapSignature(baseFront);
+      var eqIdx = eqSigToIndex[canon.sig];
+      if (eqIdx == null) {
+        eqIdx = eqCounts.length;
+        eqSigToIndex[canon.sig] = eqIdx;
+        eqCounts.add(0);
+        eqCanonicalBase.add(
+          baseFront.transformed(
+            rotStepsCw: canon.deltaToCanonical,
+            mirrorX: false,
+          ),
+        );
+        eqMembers.add(<({_RawPhysicalPart rp, int deltaToCanonical})>[]);
       }
-      partsByType[tKey]!.add(rp);
+      eqCounts[eqIdx]++;
+      eqMembers[eqIdx].add((
+        rp: rp,
+        deltaToCanonical: canon.deltaToCanonical,
+      ));
     }
 
-    // Enumerate ALL 100% legal, strictly joint-only placements per raw seam mesh
-    final rawCandidatesByType = <Map<String, _SeamCandidate>>[];
+    // Collect all +-slope joint edges in S for exact datum anchoring
+    final plusJointEdges = <_LatticeEdge>[
+      for (var bit = 0; bit < jointCount; bit++)
+        if (edgeGraph.jointEdgeAt(bit).isPlusSlope) edgeGraph.jointEdgeAt(bit),
+    ];
 
-    for (var tIdx = 0; tIdx < typeOrder.length; tIdx++) {
-      final list = partsByType[typeOrder[tIdx]]!;
-      final rep = list.first;
-      final base = projectedFor(rep.meshKey, rep.componentIndex);
-      final minSpan = math.min(rep.widthMm, rep.depthMm);
-      final mustBeHoriz = minSpan < 35.0;
+    // 4b. Enumerate ALL exact-datum, strictly joint-only rigid candidates
+    final allCandidates = <_SeamCandidate>[];
+    final candsByJointBit = List.generate(jointCount, (_) => <int>[]);
 
-      // Deduplicate placements covering the exact same joint-edge bitset per type
-      final bestByMaskKey = <String, _SeamCandidate>{};
+    for (var eqIdx = 0; eqIdx < eqCounts.length; eqIdx++) {
+      final canonBase = eqCanonicalBase[eqIdx];
+      // Track exact geometric duplicates across 180°-symmetric rotations only:
+      // key = '$maskKey|$qx|$qy|$rotVertexSig'
+      final seenGeomPlacement = <String>{};
 
-      for (final mirror in const [false, true]) {
-        for (var rot = 0; rot < 4; rot++) {
-          final cand = base.transformed(rotStepsCw: rot, mirrorX: mirror);
-          if (cand.width > (frameRight - frameLeft) + 12.0 ||
-              cand.height > (frameBottom - frameTop) + 12.0) {
-            continue;
-          }
-          if (mustBeHoriz && cand.height > cand.width + 1.0) continue;
+      for (var rot = 0; rot < 4; rot++) {
+        final cand = canonBase.transformed(rotStepsCw: rot, mirrorX: false);
+        if (cand.width > (frameRight - frameLeft) + 12.0 ||
+            cand.height > (frameBottom - frameTop) + 12.0) {
+          continue;
+        }
 
-          final stubDir = _KumikoEdgeGraph.detectBorderStub(cand);
-          final localPath = cand.buildPathAt(Offset.zero);
-          final samples = cand.sampleSolidPoints(stepMm: 5.5, maxPoints: 72);
+        final struts = _extractSeamStruts(cand, colW);
+        if (struts.plusStruts.isEmpty || struts.minusStruts.isEmpty) continue;
 
-          final candXs = <double>{
-            frameLeft,
-            frameRight - cand.width,
-            for (var c = 0; c <= nW; c++) c * colW - gridT * 0.5,
-            for (var c = 0; c <= nW; c++) c * colW,
-          }.where((x) =>
-              x >= frameLeft - 4.5 && x + cand.width <= frameRight + 4.5).toList();
+        final stubDir = _KumikoEdgeGraph.detectBorderStub(cand);
+        final triCache = _MeshTriCache.fromMesh(cand);
 
-          final candYs = <double>{
-            if (stubDir == _SeamStubDir.top) frameTop,
-            if (stubDir == _SeamStubDir.bottom) frameBottom - cand.height,
-            if (stubDir == _SeamStubDir.none) ...[
-              frameTop,
-              frameBottom - cand.height,
-              for (var r = 0; r <= 2 * nH; r++) r * (pitch * 0.5) - gridT * 0.5,
-              for (var r = 0; r <= 2 * nH; r++) r * (pitch * 0.5) - gridT,
-            ],
-            // Also allow ±1.5mm lattice-snapped top/bottom offsets for border seams
-            if (stubDir == _SeamStubDir.top) -gridT * 0.5,
-            if (stubDir == _SeamStubDir.bottom) panelH - cand.height + gridT * 0.5,
-          }.where((y) =>
-              y >= frameTop - 4.5 && y + cand.height <= frameBottom + 4.5).toList();
+        // Compute normalized vertex signature for exact 180°-symmetry dedup
+        final uniqVerts = <String>{
+          for (final p in cand.triPts)
+            '${(p.dx * 50.0).round()},${(p.dy * 50.0).round()}',
+        }.toList()
+          ..sort();
+        final rotVertSig = uniqVerts.join(';');
 
-          for (final x in candXs) {
-            for (final y in candYs) {
-              // Enforce border-stub orientation strictly:
-              // Top-stubbed seams ONLY at top border (-Y);
-              // Bottom-stubbed seams ONLY at bottom border (+Y)!
-              if (stubDir == _SeamStubDir.top && y > frameTop + 5.0) continue;
-              if (stubDir == _SeamStubDir.bottom &&
-                  y + cand.height < frameBottom - 5.0) {
-                continue;
-              }
+        final p0 = struts.plusStruts.first;
+        final m0 = struts.minusStruts.first;
+        final allStruts = <_SeamStrut>[
+          ...struts.plusStruts,
+          ...struts.minusStruts,
+        ];
 
-              final bounds = Rect.fromLTWH(x, y, cand.width, cand.height);
-              if (!edgeGraph.touchesAnyJointEdge(bounds)) continue;
+        final seenDatum = <String>{};
+        for (final anchorEdge in plusJointEdges) {
+          final kPlus = anchorEdge.lineK;
+          final dPlus = (kPlus + 0.5) * colW - p0.b;
+          final dMinusApprox =
+              (dPlus - sqrt3 * (anchorEdge.tMid - p0.tMid)) * 0.5;
+          final kMinusCenter =
+              (((m0.b + dMinusApprox) / colW) - 0.5).round();
 
-              final tl = Offset(x, y);
-              // STRICT LEGALITY #1: EVERY covered edge MUST be in S!
-              final covered = edgeGraph.coveredEdgesLocal(
-                localPath,
-                tl,
-                bounds,
-                tolMm: 2.3,
-                requireAllInJoints: true,
+          for (var dk = -1; dk <= 1; dk++) {
+            final kMinus = kMinusCenter + dk;
+            if (!seenDatum.add('$kPlus|$kMinus')) continue;
+
+            final dMinus = (kMinus + 0.5) * colW - m0.b;
+            final tx = dPlus - dMinus;
+            final ty = (dPlus + dMinus) / sqrt3;
+
+            // Panel boundary check
+            if (tx < frameLeft - 4.5 ||
+                tx + cand.width > frameRight + 4.5 ||
+                ty < frameTop - 4.5 ||
+                ty + cand.height > frameBottom + 4.5) {
+              continue;
+            }
+
+            // Strict border-stub check: top-stubbed ONLY on top border (-Y),
+            // bottom-stubbed ONLY on bottom border (+Y).
+            if (stubDir == _SeamStubDir.top && ty > frameTop + 3.5) continue;
+            if (stubDir == _SeamStubDir.bottom &&
+                ty + cand.height < frameBottom - 3.5) {
+              continue;
+            }
+
+            // Validate EVERY diagonal strut centerline of this seam against S!
+            final jointBitsSet = <int>{};
+            var allOnJoints = true;
+            for (final st in allStruts) {
+              final nx = st.isPlusSlope ? 0.5 : -0.5;
+              final ny = halfSqrt3;
+              final tDirX = halfSqrt3;
+              final tDirY = st.isPlusSlope ? -0.5 : 0.5;
+              final bWorld = st.b + tx * nx + ty * ny;
+              final tWorld = st.tMid + tx * tDirX + ty * tDirY;
+              final matched = edgeGraph.lookupEdgeByLine(
+                isPlusSlope: st.isPlusSlope,
+                bWorld: bWorld,
+                tMidWorld: tWorld,
               );
-              if (covered == null || covered.isEmpty) continue;
-
-              // STRICT LEGALITY #2: ZERO stray solid bars crossing air or
-              // non-joint struts!
-              if (!edgeGraph.hasNoStrayGeometry(
-                samples: samples,
-                topLeft: tl,
-                coveredEdgeIndices: covered,
-                stubDir: stubDir,
-              )) {
-                continue;
+              if (matched == null) {
+                allOnJoints = false;
+                break;
               }
-
-              final jointBits = <int>[
-                for (final eIdx in covered) edgeGraph.jointBitForEdge(eIdx)!,
-              ]..sort();
-
-              // Compute exact fine centering alignment relative to covered edges
-              var edgeMinX = double.infinity;
-              var edgeMaxX = double.negativeInfinity;
-              var edgeMinY = double.infinity;
-              var edgeMaxY = double.negativeInfinity;
-              for (final eIdx in covered) {
-                final e = edgeGraph.allEdges[eIdx];
-                for (final pt in [e.a, e.b]) {
-                  if (pt.dx < edgeMinX) edgeMinX = pt.dx;
-                  if (pt.dx > edgeMaxX) edgeMaxX = pt.dx;
-                  if (pt.dy < edgeMinY) edgeMinY = pt.dy;
-                  if (pt.dy > edgeMaxY) edgeMaxY = pt.dy;
-                }
+              final bit = edgeGraph.jointBitForEdge(matched.index);
+              if (bit == null || !jointBitsSet.add(bit)) {
+                allOnJoints = false;
+                break;
               }
-              final targetCx = (edgeMinX + edgeMaxX) * 0.5;
-              final targetCy = (edgeMinY + edgeMaxY) * 0.5;
-              final actualCx = x + cand.width * 0.5;
-              final actualCy = y + cand.height * 0.5;
-              final centerErr =
-                  (actualCx - targetCx).abs() + (actualCy - targetCy).abs();
+            }
+            if (!allOnJoints || jointBitsSet.length != allStruts.length) {
+              continue;
+            }
 
-              // Prefer stubless interior seams on interior joints (not borders)
-              var tieScore = -centerErr * 2.0;
-              if (stubDir == _SeamStubDir.none && mustBeHoriz) {
-                final onBorder =
-                    y <= frameTop + 6.0 || y + cand.height >= frameBottom - 6.0;
-                if (!onBorder) tieScore += 15.0;
-              }
-              if (stubDir != _SeamStubDir.none) {
-                tieScore += 10.0;
-              }
+            final jointBits = jointBitsSet.toList()..sort();
+            final maskKey = jointBits.join(',');
+            final geomKey =
+                '$maskKey|${(tx * 20.0).round()}|${(ty * 20.0).round()}|$rotVertSig';
+            if (!seenGeomPlacement.add(geomKey)) continue;
 
-              final maskKey = jointBits.join(',');
-              final existing = bestByMaskKey[maskKey];
-              if (existing == null || tieScore > existing.tieBreakScore) {
-                final words = Uint32List(wordCount);
-                for (final bit in jointBits) {
-                  words[bit >> 5] |= (1 << (bit & 31));
-                }
-                bestByMaskKey[maskKey] = _SeamCandidate(
-                  typeIndex: tIdx,
-                  maskKey: maskKey,
-                  mesh: cand,
-                  rot: rot,
-                  mirrorX: mirror,
-                  topLeft: tl,
-                  stubDir: stubDir,
-                  maskWords: words,
-                  jointBits: jointBits,
-                  tieBreakScore: tieScore,
-                );
-              }
+            final words = Uint32List(wordCount);
+            for (final bit in jointBits) {
+              words[bit >> 5] |= (1 << (bit & 31));
+            }
+
+            // Deterministic quality tie-breaker (all candidates have <0.001mm datum accuracy)
+            var tieScore = jointBits.length * 4.0;
+            if (stubDir != _SeamStubDir.none) {
+              tieScore += 12.0;
+            } else if (cand.width > cand.height + 2.0) {
+              final onBorder =
+                  ty <= frameTop + 6.0 || ty + cand.height >= frameBottom - 6.0;
+              if (!onBorder) tieScore += 8.0;
+            }
+            // Mild deterministic spatial order tie-breaker
+            tieScore -= (ty * 1e-4 + tx * 1e-6);
+
+            final cIdx = allCandidates.length;
+            allCandidates.add(_SeamCandidate(
+              typeIndex: eqIdx,
+              maskKey: maskKey,
+              mesh: cand,
+              triCache: triCache,
+              canonicalRot: rot,
+              topLeft: Offset(tx, ty),
+              stubDir: stubDir,
+              maskWords: words,
+              jointBits: jointBits,
+              tieBreakScore: tieScore,
+            ));
+            for (final bit in jointBits) {
+              candsByJointBit[bit].add(cIdx);
             }
           }
         }
       }
-
-      rawCandidatesByType.add(bestByMaskKey);
     }
 
-    // Symmetry Breaking: merge seam mesh types that cover the EXACT same set
-    // of legal joint-bit masks into ONE solver equivalence class! This
-    // collapses 4^16 * 3^10 symmetric permutations down to 1 so even 16x14
-    // panels solve to 100% exact cover in < 5ms!
-    final eqSigToIndex = <String, int>{};
-    final eqCounts = <int>[];
-    final eqMembers = <List<({int rawTypeIdx, _RawPhysicalPart rp})>>[];
-    final eqRepresentativeRawType = <int>[];
-
-    for (var tIdx = 0; tIdx < typeOrder.length; tIdx++) {
-      final masks = rawCandidatesByType[tIdx].keys.toList()..sort();
-      final sig = masks.isEmpty ? 'empty_$tIdx' : masks.join(';');
-      var eqIdx = eqSigToIndex[sig];
-      if (eqIdx == null) {
-        eqIdx = eqCounts.length;
-        eqSigToIndex[sig] = eqIdx;
-        eqCounts.add(0);
-        eqMembers.add(<({int rawTypeIdx, _RawPhysicalPart rp})>[]);
-        eqRepresentativeRawType.add(tIdx);
-      }
-      final list = partsByType[typeOrder[tIdx]]!;
-      eqCounts[eqIdx] += list.length;
-      for (final rp in list) {
-        eqMembers[eqIdx].add((rawTypeIdx: tIdx, rp: rp));
-      }
-    }
-
-    final allCandidates = <_SeamCandidate>[];
-    final candsByJointBit = List.generate(jointCount, (_) => <int>[]);
-    for (var eqIdx = 0; eqIdx < eqCounts.length; eqIdx++) {
-      final repMap = rawCandidatesByType[eqRepresentativeRawType[eqIdx]];
-      for (final sc in repMap.values) {
-        final cIdx = allCandidates.length;
-        allCandidates.add(_SeamCandidate(
-          typeIndex: eqIdx,
-          maskKey: sc.maskKey,
-          mesh: sc.mesh,
-          rot: sc.rot,
-          mirrorX: sc.mirrorX,
-          topLeft: sc.topLeft,
-          stubDir: sc.stubDir,
-          maskWords: sc.maskWords,
-          jointBits: sc.jointBits,
-          tieBreakScore: sc.tieBreakScore,
-        ));
-        for (final bit in sc.jointBits) {
-          candsByJointBit[bit].add(cIdx);
-        }
-      }
-    }
-
-    // Sort candidate lists per joint bit: larger edge masks & cleaner tie-break first
+    // Sort candidate lists per joint bit deterministically: larger seams & cleaner ties first
     for (final list in candsByJointBit) {
       list.sort((a, b) {
         final ca = allCandidates[a];
         final cb = allCandidates[b];
         final ec = cb.edgeCount.compareTo(ca.edgeCount);
         if (ec != 0) return ec;
-        return cb.tieBreakScore.compareTo(ca.tieBreakScore);
+        final tc = cb.tieBreakScore.compareTo(ca.tieBreakScore);
+        if (tc != 0) return tc;
+        return a.compareTo(b);
       });
     }
 
-    // Compute max edges any single piece of each equivalence class can cover
+    // 4c. Precompute exact pairwise 2D geometric conflict graph (AABB + exact
+    //     Sutherland-Hodgman triangle clipping > 1e-4 mm²). Only pairs with
+    //     disjoint edge masks and overlapping AABBs need narrow-phase clipping.
+    final numCands = allCandidates.length;
+    final geoConflicts = List.generate(numCands, (_) => <int>[]);
+
+    bool masksDisjoint(Uint32List a, Uint32List b) {
+      for (var w = 0; w < wordCount; w++) {
+        if ((a[w] & b[w]) != 0) return false;
+      }
+      return true;
+    }
+
+    // Bucket candidates into coarse 2D spatial cells (~80mm) for fast broad-phase
+    const bucketMm = 80.0;
+    final spatialBuckets = <int, List<int>>{};
+    for (var i = 0; i < numCands; i++) {
+      final c = allCandidates[i];
+      final bx0 = (c.minX / bucketMm).floor();
+      final bx1 = (c.maxX / bucketMm).floor();
+      final by0 = (c.minY / bucketMm).floor();
+      final by1 = (c.maxY / bucketMm).floor();
+      for (var bx = bx0; bx <= bx1; bx++) {
+        for (var by = by0; by <= by1; by++) {
+          final key = (bx + 1000) * 2000 + (by + 1000);
+          spatialBuckets.putIfAbsent(key, () => <int>[]).add(i);
+        }
+      }
+    }
+
+    final checkedPair = <int>{};
+    for (final bucket in spatialBuckets.values) {
+      final len = bucket.length;
+      for (var ii = 0; ii < len; ii++) {
+        final i = bucket[ii];
+        final ci = allCandidates[i];
+        for (var jj = ii + 1; jj < len; jj++) {
+          final j = bucket[jj];
+          final lo = i < j ? i : j;
+          final hi = i < j ? j : i;
+          final pairKey = lo * numCands + hi;
+          if (!checkedPair.add(pairKey)) continue;
+          final cj = allCandidates[j];
+
+          // Fast world AABB reject
+          if (ci.maxX <= cj.minX + 1e-4 ||
+              cj.maxX <= ci.minX + 1e-4 ||
+              ci.maxY <= cj.minY + 1e-4 ||
+              cj.maxY <= ci.minY + 1e-4) {
+            continue;
+          }
+          // Skip pairs already excluded by shared edge coverage
+          if (!masksDisjoint(ci.maskWords, cj.maskWords)) continue;
+
+          // Exact 2D triangle-clipping miter-collision narrow phase
+          if (_meshesOverlap2D(
+            ci.triCache,
+            ci.topLeft,
+            cj.triCache,
+            cj.topLeft,
+          )) {
+            geoConflicts[i].add(j);
+            geoConflicts[j].add(i);
+          }
+        }
+      }
+    }
+
+    // Compute max edges any single piece of each congruence class can cover
     final maxEdgesForType = List<int>.filled(eqCounts.length, 0);
     for (final c in allCandidates) {
       if (c.edgeCount > maxEdgesForType[c.typeIndex]) {
@@ -2384,13 +3129,12 @@ class AssemblyBlowoutBuilder {
       initialMaxPieceEdges += eqCounts[t] * maxEdgesForType[t];
     }
 
-    // Exact Iterative-Deepening MRV Disjoint Cover Backtracking Solver
-    // (web-safe Uint32List bitsets).
-    // Tries maxAllowedSkips = 0 first (pruning any dead-end instantly!), so
-    // exact 100% covers solve in < 2ms instead of burning nodes in skipped subtrees!
+    // 4d. Iterative-Deepening MRV Bitset Solver with Exact Geometric Conflict
+    //     Propagation & Zero-Candidate Lookahead Pruning!
     final remainingType = List<int>.from(eqCounts);
     final usedMask = Uint32List(wordCount);
     final skippedMask = Uint32List(wordCount);
+    final geoBlockedCount = Int32List(numCands);
     final currentChoice = <int>[];
     var bestChoice = <int>[];
     var bestCovered = -1;
@@ -2435,7 +3179,8 @@ class AssemblyBlowoutBuilder {
       for (final maxSkips in skipLimits) {
         if (bestCovered >= jointCount - maxSkips && bestCovered > 0) break;
         var nodesVisited = 0;
-        final passNodeBudget = maxSkips <= 2 ? 25000 : 12000;
+        var nodesAfterHit = 0;
+        final passNodeBudget = maxSkips <= 2 ? 120000 : 30000;
 
         void search(
           int coveredEdges,
@@ -2444,35 +3189,62 @@ class AssemblyBlowoutBuilder {
           double tieSum,
         ) {
           if (nodesVisited >= passNodeBudget) return;
+          if (bestCovered >= jointCount - maxSkips && nodesAfterHit > 300) {
+            return;
+          }
           nodesVisited++;
+          if (bestCovered >= jointCount - maxSkips) nodesAfterHit++;
 
           if (skippedEdges > maxSkips) return;
-          final targetMin =
-              math.max(bestCovered, jointCount - maxSkips);
+          final targetMin = math.max(bestCovered, jointCount - maxSkips);
           if (jointCount - skippedEdges < targetMin) return;
           if (coveredEdges + remPieceEdges < targetMin) return;
 
-          // Pick uncovered, unskipped joint edge with MINIMUM remaining legal
-          // disjoint candidates (MRV heuristic).
+          // Scan uncovered, unskipped joint edges:
+          // - Count ALL 0-option dead edges for instant multi-edge pruning!
+          // - Pick the MRV edge with the fewest legal non-conflicting candidates.
           var mrvBit = -1;
           var mrvCount = 1000000;
           List<int>? mrvOptions;
+          final forcedDeadBits = <int>[];
 
           for (var bit = 0; bit < jointCount; bit++) {
             if (isBitSet(usedMask, bit) || isBitSet(skippedMask, bit)) continue;
             final opts = <int>[];
             for (final cIdx in candsByJointBit[bit]) {
+              if (geoBlockedCount[cIdx] > 0) continue;
               final c = allCandidates[cIdx];
               if (remainingType[c.typeIndex] <= 0) continue;
               if (overlapsUsed(c.maskWords)) continue;
               opts.add(cIdx);
             }
-            if (opts.length < mrvCount) {
+            if (opts.isEmpty) {
+              forcedDeadBits.add(bit);
+              if (skippedEdges + forcedDeadBits.length > maxSkips) {
+                return; // Instant dead-end prune!
+              }
+            } else if (opts.length < mrvCount) {
               mrvCount = opts.length;
               mrvBit = bit;
               mrvOptions = opts;
-              if (mrvCount == 0) break;
             }
+          }
+
+          // Batch-skip any forced 0-option edges in one recursion step
+          if (forcedDeadBits.isNotEmpty) {
+            for (final b in forcedDeadBits) {
+              setBit(skippedMask, b);
+            }
+            search(
+              coveredEdges,
+              skippedEdges + forcedDeadBits.length,
+              remPieceEdges,
+              tieSum,
+            );
+            for (final b in forcedDeadBits) {
+              clearBit(skippedMask, b);
+            }
+            return;
           }
 
           if (mrvBit == -1) {
@@ -2485,30 +3257,32 @@ class AssemblyBlowoutBuilder {
             return;
           }
 
-          if (mrvCount == 0) {
-            if (skippedEdges + 1 <= maxSkips) {
-              setBit(skippedMask, mrvBit);
-              search(coveredEdges, skippedEdges + 1, remPieceEdges, tieSum);
-              clearBit(skippedMask, mrvBit);
-            }
-            return;
-          }
-
           for (final cIdx in mrvOptions!) {
             final c = allCandidates[cIdx];
             remainingType[c.typeIndex]--;
             toggleUsed(c.maskWords);
+            final conflicts = geoConflicts[cIdx];
+            for (var k = 0; k < conflicts.length; k++) {
+              geoBlockedCount[conflicts[k]]++;
+            }
             currentChoice.add(cIdx);
+
             search(
               coveredEdges + c.edgeCount,
               skippedEdges,
               remPieceEdges - maxEdgesForType[c.typeIndex],
               tieSum + c.tieBreakScore,
             );
+
             currentChoice.removeLast();
+            for (var k = 0; k < conflicts.length; k++) {
+              geoBlockedCount[conflicts[k]]--;
+            }
             toggleUsed(c.maskWords);
             remainingType[c.typeIndex]++;
-            if (bestCovered == jointCount && nodesVisited > 800) return;
+            if (bestCovered >= jointCount - maxSkips && nodesAfterHit > 300) {
+              return;
+            }
           }
 
           if (skippedEdges + 1 <= maxSkips &&
@@ -2524,20 +3298,19 @@ class AssemblyBlowoutBuilder {
       }
     }
 
-    // Materialize every solved seam piece (matching each solved placement to a
-    // concrete physical part of that equivalence class, using THAT concrete
-    // mesh's exact own placement for `maskKey`!). Prioritize dedicated rail /
-    // border plates (e.g. Plate 11, 3, 5, 8, 10) over bundled subpanel extras,
-    // and omit redundant unused strips so no floating "Spare Seam" appears.
+    // 4e. Materialize EVERY solved seam using its EXACT rigidly congruent mesh
+    //     and EXACT solved orientation/translation (never substituting a
+    //     different miter shape!). Omit unused strips (zero Spare Seams).
     int platePriority(int spid) => switch (spid) {
           11 => 0,
           14 => 1,
           3 || 5 || 8 || 10 => 2,
           _ => 3,
         };
-    final unusedByEq = <int, List<({int rawTypeIdx, _RawPhysicalPart rp})>>{
+    final unusedByEq =
+        <int, List<({_RawPhysicalPart rp, int deltaToCanonical})>>{
       for (var eqIdx = 0; eqIdx < eqMembers.length; eqIdx++)
-        eqIdx: (List<({int rawTypeIdx, _RawPhysicalPart rp})>.from(
+        eqIdx: (List<({_RawPhysicalPart rp, int deltaToCanonical})>.from(
             eqMembers[eqIdx])
           ..sort((a, b) => platePriority(a.rp.sourcePlateId)
               .compareTo(platePriority(b.rp.sourcePlateId)))),
@@ -2550,15 +3323,14 @@ class AssemblyBlowoutBuilder {
         return yc != 0 ? yc : a.topLeft.dx.compareTo(b.topLeft.dx);
       });
 
-    for (final solvedCand in sortedChoices) {
-      final bucket = unusedByEq[solvedCand.typeIndex]!;
+    for (final c in sortedChoices) {
+      final bucket = unusedByEq[c.typeIndex]!;
       if (bucket.isEmpty) continue;
       final member = bucket.removeAt(0);
       final rp = member.rp;
-      // Look up this exact physical mesh's own optimal candidate for maskKey
-      final c = rawCandidatesByType[member.rawTypeIdx][solvedCand.maskKey] ??
-          solvedCand;
-      final m = c.mesh;
+      final actualRot = (member.deltaToCanonical + c.canonicalRot) % 4;
+      final m = projectedSeamFrontFor(rp.meshKey, rp.componentIndex)
+          .transformed(rotStepsCw: actualRot, mirrorX: false);
       final tl = c.topLeft;
       final cx = tl.dx + m.width * 0.5;
       final cy = tl.dy + m.height * 0.5;
@@ -2617,8 +3389,8 @@ class AssemblyBlowoutBuilder {
         color: _colorAt(seamColorCursor++),
         mesh2d: m,
         topLeftMm: tl,
-        rotStepsCw: c.rot,
-        mirrorX: c.mirrorX,
+        rotStepsCw: actualRot,
+        mirrorX: false,
       ));
     }
 

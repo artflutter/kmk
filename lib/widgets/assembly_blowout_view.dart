@@ -46,11 +46,16 @@ class AssemblyBlowoutView extends StatefulWidget {
   State<AssemblyBlowoutView> createState() => _AssemblyBlowoutViewState();
 }
 
-class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
+class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
+    with SingleTickerProviderStateMixin {
   static const double _minZoom = 0.7;
   static const double _maxZoom = 8.0;
 
   late AssemblyLayerFilter _layerFilter;
+  late AssemblyLayerFilter _prevLayerFilter;
+  late final AnimationController _layerAnimCtrl;
+  late final Animation<double> _layerAnim;
+  late List<BlowoutPiece> _allOrderedPieces;
   BlowoutPiece? _hoveredPiece;
   BlowoutPiece? _selectedPiece;
   double _currentZoom = 1.0;
@@ -67,6 +72,17 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
       widget.initialLayer,
       widget.focusRearParts,
     );
+    _prevLayerFilter = _layerFilter;
+    _allOrderedPieces = _paintOrder(widget.plan.pieces);
+    _layerAnimCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 320),
+      value: 1.0,
+    );
+    _layerAnim = CurvedAnimation(
+      parent: _layerAnimCtrl,
+      curve: Curves.easeOutCubic,
+    );
     _selectedPiece = widget.selectedPiece;
     _currentZoom =
         _zoomCtrl.value.getMaxScaleOnAxis().clamp(_minZoom, _maxZoom);
@@ -79,6 +95,28 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
   ) {
     if (focusRear) return AssemblyLayerFilter.rearMount;
     return initial;
+  }
+
+  void _transitionToFilter(
+    AssemblyLayerFilter next, {
+    bool preserveCompatibleSelection = false,
+  }) {
+    if (_layerFilter == next) return;
+    final keepSelection = preserveCompatibleSelection &&
+        _selectedPiece != null &&
+        next.includesPiece(_selectedPiece!);
+    setState(() {
+      _prevLayerFilter = _layerFilter;
+      _layerFilter = next;
+      _hoveredPiece = null;
+      if (!keepSelection) {
+        _selectedPiece = null;
+      }
+    });
+    _layerAnimCtrl.forward(from: 0.0);
+    if (!keepSelection && preserveCompatibleSelection) {
+      widget.onPieceSelected?.call(null);
+    }
   }
 
   void _onZoomChanged() {
@@ -106,15 +144,23 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
     if (oldWidget.initialLayer != widget.initialLayer ||
         oldWidget.focusRearParts != widget.focusRearParts ||
         oldWidget.stepKey != widget.stepKey) {
-      _layerFilter = _resolveInitialFilter(
+      final next = _resolveInitialFilter(
         widget.initialLayer,
         widget.focusRearParts,
       );
+      if (next != _layerFilter) {
+        _prevLayerFilter = _layerFilter;
+        _layerFilter = next;
+        _layerAnimCtrl.forward(from: 0.0);
+      }
       _hoveredPiece = null;
       _selectedPiece = null;
       // Preserve camera zoom/pan across step & layer changes for zero jump!
     }
     if (oldWidget.plan != widget.plan) {
+      _allOrderedPieces = _paintOrder(widget.plan.pieces);
+      _prevLayerFilter = _layerFilter;
+      _layerAnimCtrl.value = 1.0;
       _hoveredPiece = null;
       _selectedPiece = null;
       if (oldWidget.plan.panelWidthMm != widget.plan.panelWidthMm ||
@@ -130,6 +176,7 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
 
   @override
   void dispose() {
+    _layerAnimCtrl.dispose();
     _zoomCtrl.removeListener(_onZoomChanged);
     _ownedZoomCtrl?.dispose();
     super.dispose();
@@ -138,21 +185,23 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
   List<BlowoutPiece> get _visiblePieces =>
       widget.plan.piecesForLayer(_layerFilter);
 
-  List<BlowoutPiece> get _contextPieces =>
-      widget.plan.contextPiecesForLayer(_layerFilter);
-
   void _selectPiece(BlowoutPiece? piece) {
     setState(() => _selectedPiece = piece);
     widget.onPieceSelected?.call(piece);
   }
 
   ({double scale, double ox, double oy, Rect bounds}) _computeViewport(
-    Size size,
-  ) {
-    // Use unified stableFrontSceneBounds across all 4 front stack layers so
-    // Inner ↔ Outer Frame ↔ Seam Covers ↔ All Front NEVER jumps, and fills the
-    // canvas cleanly without reserving empty top space for rear wall cleats!
-    final bounds = widget.plan.sceneBoundsFor(_layerFilter);
+    Size size, {
+    double? animT,
+  }) {
+    // Use unified stableFrontSceneBounds across all 4 front stack layers (zero
+    // jump!), and smoothly glide bounds if transitioning Front <-> Rear.
+    final fromBounds = widget.plan.sceneBoundsFor(_prevLayerFilter);
+    final toBounds = widget.plan.sceneBoundsFor(_layerFilter);
+    final t = animT ?? _layerAnim.value;
+    final bounds = (t >= 0.999 || fromBounds == toBounds)
+        ? toBounds
+        : (Rect.lerp(fromBounds, toBounds, t) ?? toBounds);
     const topPad = 18.0;
     const bottomPad = 56.0;
     const sidePad = 24.0;
@@ -257,8 +306,6 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
         widget.plan.countForFilter(AssemblyLayerFilter.seamCovers);
     final rearCount =
         widget.plan.countForFilter(AssemblyLayerFilter.rearMount);
-    final contextPieces = _paintOrder(_contextPieces);
-    final visible = _paintOrder(_visiblePieces);
 
     return Container(
       decoration: BoxDecoration(
@@ -317,7 +364,6 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
               builder: (context, constraints) {
                 final canvasSize =
                     Size(constraints.maxWidth, constraints.maxHeight);
-                final vp = _computeViewport(canvasSize);
 
                 return ClipRect(
                   child: Stack(
@@ -377,22 +423,33 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
                                   }
                                 },
                                 onDoubleTap: _resetZoom,
-                                child: CustomPaint(
-                                  size: canvasSize,
-                                  painter: _AssemblySchemaPainter(
-                                    plan: widget.plan,
-                                    calc: widget.calc,
-                                    contextPieces: contextPieces,
-                                    visiblePieces: visible,
-                                    layerFilter: _layerFilter,
-                                    scale: vp.scale,
-                                    ox: vp.ox,
-                                    oy: vp.oy,
-                                    zoom: _currentZoom,
-                                    hoveredId: _hoveredPiece?.id,
-                                    pinnedId: _selectedPiece?.id,
-                                    showGluePoints: widget.showGluePoints,
-                                  ),
+                                child: AnimatedBuilder(
+                                  animation: _layerAnim,
+                                  builder: (context, _) {
+                                    final t = _layerAnim.value;
+                                    final vp = _computeViewport(
+                                      canvasSize,
+                                      animT: t,
+                                    );
+                                    return CustomPaint(
+                                      size: canvasSize,
+                                      painter: _AssemblySchemaPainter(
+                                        plan: widget.plan,
+                                        calc: widget.calc,
+                                        allOrderedPieces: _allOrderedPieces,
+                                        prevLayerFilter: _prevLayerFilter,
+                                        layerFilter: _layerFilter,
+                                        transitionT: t,
+                                        scale: vp.scale,
+                                        ox: vp.ox,
+                                        oy: vp.oy,
+                                        zoom: _currentZoom,
+                                        hoveredId: _hoveredPiece?.id,
+                                        pinnedId: _selectedPiece?.id,
+                                        showGluePoints: widget.showGluePoints,
+                                      ),
+                                    );
+                                  },
                                 ),
                               ),
                             ),
@@ -526,23 +583,14 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
   }) {
     final selected = _layerFilter == filter;
     return InkWell(
-      onTap: () {
-        if (_layerFilter == filter) return;
-        final keepSelection =
-            _selectedPiece != null && filter.includesPiece(_selectedPiece!);
-        setState(() {
-          _layerFilter = filter;
-          _hoveredPiece = null;
-          if (!keepSelection) {
-            _selectedPiece = null;
-          }
-        });
-        if (!keepSelection) {
-          widget.onPieceSelected?.call(null);
-        }
-      },
+      onTap: () => _transitionToFilter(
+        filter,
+        preserveCompatibleSelection: true,
+      ),
       borderRadius: BorderRadius.circular(8),
-      child: Container(
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 200),
+        curve: Curves.easeOutCubic,
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
         decoration: BoxDecoration(
           color: selected ? const Color(0xFF3A2D23) : const Color(0xFF26221F),
@@ -870,12 +918,15 @@ class BlowoutPieceInspectorCard extends StatelessWidget {
   }
 }
 
+enum _PieceStackRole { hidden, context, active }
+
 class _AssemblySchemaPainter extends CustomPainter {
   final AssemblyBlowoutPlan plan;
   final PanelCalculationResult calc;
-  final List<BlowoutPiece> contextPieces;
-  final List<BlowoutPiece> visiblePieces;
+  final List<BlowoutPiece> allOrderedPieces;
+  final AssemblyLayerFilter prevLayerFilter;
   final AssemblyLayerFilter layerFilter;
+  final double transitionT;
   final double scale;
   final double ox;
   final double oy;
@@ -887,9 +938,10 @@ class _AssemblySchemaPainter extends CustomPainter {
   _AssemblySchemaPainter({
     required this.plan,
     required this.calc,
-    required this.contextPieces,
-    required this.visiblePieces,
+    required this.allOrderedPieces,
+    required this.prevLayerFilter,
     required this.layerFilter,
+    required this.transitionT,
     required this.scale,
     required this.ox,
     required this.oy,
@@ -898,6 +950,12 @@ class _AssemblySchemaPainter extends CustomPainter {
     required this.pinnedId,
     required this.showGluePoints,
   });
+
+  static _PieceStackRole _roleFor(BlowoutPiece p, AssemblyLayerFilter f) {
+    if (f.includesPiece(p)) return _PieceStackRole.active;
+    if (f.includesLowerContextPiece(p)) return _PieceStackRole.context;
+    return _PieceStackRole.hidden;
+  }
 
   Offset _toPx(Offset mm) => Offset(ox + mm.dx * scale, oy + mm.dy * scale);
 
@@ -980,8 +1038,11 @@ class _AssemblySchemaPainter extends CustomPainter {
         ..strokeWidth = 1.2 * invZoom,
     );
 
-    // Optional subtle header label for Rear & Hangers view
-    if (layerFilter == AssemblyLayerFilter.rearMount) {
+    // Optional subtle header label for Rear & Hangers view (cross-fades smoothly)
+    final rearFrom = prevLayerFilter == AssemblyLayerFilter.rearMount ? 1.0 : 0.0;
+    final rearTo = layerFilter == AssemblyLayerFilter.rearMount ? 1.0 : 0.0;
+    final rearAlpha = rearFrom + (rearTo - rearFrom) * transitionT;
+    if (rearAlpha > 0.02) {
       final rearTp = TextPainter(
         text: TextSpan(
           text: 'REAR VIEW (PANEL FACE-DOWN)',
@@ -989,7 +1050,7 @@ class _AssemblySchemaPainter extends CustomPainter {
             fontSize: 10.5 * labelInvScale,
             fontWeight: FontWeight.w800,
             letterSpacing: 1.2,
-            color: Colors.white.withValues(alpha: 0.26),
+            color: Colors.white.withValues(alpha: 0.26 * rearAlpha),
           ),
         ),
         textDirection: TextDirection.ltr,
@@ -1003,41 +1064,144 @@ class _AssemblySchemaPainter extends CustomPainter {
       );
     }
 
-    // 3. Draw grayed-out LOWER stack layers first (non-interactive context),
-    //    then draw ACTIVE colored REAL 1:1 mm CAD pieces directly on top!
-    final focusedPieces = <BlowoutPiece>[];
+    // 3. Animated stack layers:
+    //    - Context pieces crossfade smoothly between gray and vivid color
+    //    - Entering active pieces drop cleanly into place (-9mm -> 0mm)
+    //    - Exiting pieces lift and fade out cleanly without harsh pops
     final mmPerScreenPx = 1.0 / math.max(0.15, scale * math.max(0.7, zoom));
+    final t = transitionT.clamp(0.0, 1.0);
+
+    final contextDrawQueue = <({BlowoutPiece piece, double opacity, double activeWeight, double liftMm})>[];
+    final activeDrawQueue = <({BlowoutPiece piece, double opacity, double activeWeight, double liftMm, double badgeAlpha, bool isFocus})>[];
+    final focusedDrawQueue = <({BlowoutPiece piece, double opacity, double activeWeight, double liftMm, double badgeAlpha, bool isFocus})>[];
+
+    for (final piece in allOrderedPieces) {
+      final fromRole = _roleFor(piece, prevLayerFilter);
+      final toRole = _roleFor(piece, layerFilter);
+      if (fromRole == _PieceStackRole.hidden && toRole == _PieceStackRole.hidden) {
+        continue;
+      }
+
+      double opacity;
+      double activeWeight;
+      double liftMm;
+      double badgeAlpha;
+
+      if (fromRole == toRole) {
+        opacity = 1.0;
+        activeWeight = toRole == _PieceStackRole.active ? 1.0 : 0.0;
+        liftMm = 0.0;
+        badgeAlpha = toRole == _PieceStackRole.active ? 1.0 : 0.0;
+      } else if (fromRole == _PieceStackRole.hidden &&
+          toRole == _PieceStackRole.active) {
+        opacity = t;
+        activeWeight = 1.0;
+        liftMm = -9.0 * (1.0 - t);
+        badgeAlpha = ((t - 0.30) / 0.70).clamp(0.0, 1.0);
+      } else if (fromRole == _PieceStackRole.active &&
+          toRole == _PieceStackRole.hidden) {
+        opacity = 1.0 - t;
+        activeWeight = 1.0;
+        liftMm = -7.0 * t;
+        badgeAlpha = (1.0 - t * 2.2).clamp(0.0, 1.0);
+      } else if (fromRole == _PieceStackRole.active &&
+          toRole == _PieceStackRole.context) {
+        opacity = 1.0;
+        activeWeight = 1.0 - t;
+        liftMm = 0.0;
+        badgeAlpha = (1.0 - t * 1.8).clamp(0.0, 1.0);
+      } else if (fromRole == _PieceStackRole.context &&
+          toRole == _PieceStackRole.active) {
+        opacity = 1.0;
+        activeWeight = t;
+        liftMm = 0.0;
+        badgeAlpha = ((t - 0.25) / 0.75).clamp(0.0, 1.0);
+      } else if (fromRole == _PieceStackRole.hidden &&
+          toRole == _PieceStackRole.context) {
+        opacity = t;
+        activeWeight = 0.0;
+        liftMm = 0.0;
+        badgeAlpha = 0.0;
+      } else {
+        // context -> hidden
+        opacity = 1.0 - t;
+        activeWeight = 0.0;
+        liftMm = 0.0;
+        badgeAlpha = 0.0;
+      }
+
+      if (opacity <= 0.01) continue;
+
+      final isTargetActive = toRole == _PieceStackRole.active;
+      final isFocus = isTargetActive &&
+          (piece.id == hoveredId || piece.id == pinnedId);
+
+      if (toRole == _PieceStackRole.context ||
+          (toRole == _PieceStackRole.hidden &&
+              fromRole == _PieceStackRole.context)) {
+        contextDrawQueue.add((
+          piece: piece,
+          opacity: opacity,
+          activeWeight: activeWeight,
+          liftMm: liftMm,
+        ));
+      } else if (isFocus) {
+        focusedDrawQueue.add((
+          piece: piece,
+          opacity: opacity,
+          activeWeight: activeWeight,
+          liftMm: liftMm,
+          badgeAlpha: badgeAlpha,
+          isFocus: true,
+        ));
+      } else {
+        activeDrawQueue.add((
+          piece: piece,
+          opacity: opacity,
+          activeWeight: activeWeight,
+          liftMm: liftMm,
+          badgeAlpha: badgeAlpha,
+          isFocus: false,
+        ));
+      }
+    }
 
     canvas.save();
     canvas.translate(ox, oy);
     canvas.scale(scale, scale);
 
-    for (final ctxPiece in contextPieces) {
-      _drawContextCadPieceMm(
+    for (final item in contextDrawQueue) {
+      _drawAnimatedCadPieceMm(
         canvas,
-        ctxPiece,
+        item.piece,
+        isFocus: false,
+        opacity: item.opacity,
+        activeWeight: item.activeWeight,
+        liftMm: item.liftMm,
         mmPerScreenPx: mmPerScreenPx,
       );
     }
 
-    for (final piece in visiblePieces) {
-      if (piece.id == hoveredId || piece.id == pinnedId) {
-        focusedPieces.add(piece);
-      } else {
-        _drawRealCadPieceMm(
-          canvas,
-          piece,
-          isFocus: false,
-          mmPerScreenPx: mmPerScreenPx,
-        );
-      }
+    for (final item in activeDrawQueue) {
+      _drawAnimatedCadPieceMm(
+        canvas,
+        item.piece,
+        isFocus: false,
+        opacity: item.opacity,
+        activeWeight: item.activeWeight,
+        liftMm: item.liftMm,
+        mmPerScreenPx: mmPerScreenPx,
+      );
     }
 
-    for (final piece in focusedPieces) {
-      _drawRealCadPieceMm(
+    for (final item in focusedDrawQueue) {
+      _drawAnimatedCadPieceMm(
         canvas,
-        piece,
+        item.piece,
         isFocus: true,
+        opacity: item.opacity,
+        activeWeight: item.activeWeight,
+        liftMm: item.liftMm,
         mmPerScreenPx: mmPerScreenPx,
       );
     }
@@ -1045,15 +1209,25 @@ class _AssemblySchemaPainter extends CustomPainter {
     canvas.restore();
 
     // Optional red super-glue dots along horizontal row seams (Step 3 front views)
-    final showGlueHere = showGluePoints &&
-        calc.nRows > 1 &&
-        (layerFilter == AssemblyLayerFilter.outerFrame ||
-            layerFilter == AssemblyLayerFilter.inner);
-    if (showGlueHere) {
+    final glueFrom = showGluePoints &&
+            calc.nRows > 1 &&
+            (prevLayerFilter == AssemblyLayerFilter.outerFrame ||
+                prevLayerFilter == AssemblyLayerFilter.inner)
+        ? 1.0
+        : 0.0;
+    final glueTo = showGluePoints &&
+            calc.nRows > 1 &&
+            (layerFilter == AssemblyLayerFilter.outerFrame ||
+                layerFilter == AssemblyLayerFilter.inner)
+        ? 1.0
+        : 0.0;
+    final glueAlpha = glueFrom + (glueTo - glueFrom) * t;
+    if (glueAlpha > 0.02) {
       final dotR = (4.5 * invZoom).clamp(2.2, 6.0);
-      final glueFill = Paint()..color = const Color(0xFFFF4D6D);
+      final glueFill = Paint()
+        ..color = const Color(0xFFFF4D6D).withValues(alpha: glueAlpha);
       final glueRing = Paint()
-        ..color = Colors.white
+        ..color = Colors.white.withValues(alpha: glueAlpha)
         ..style = PaintingStyle.stroke
         ..strokeWidth = 1.4 * invZoom;
       for (var r = 1; r < calc.nRows; r++) {
@@ -1066,84 +1240,79 @@ class _AssemblySchemaPainter extends CustomPainter {
       }
     }
 
-    // 4. Draw crisp scale-compensated `P#` badges on solid material of each piece
+    // 4. Draw crisp scale-compensated `P#` badges (smoothly fading with layers)
     final hasAnyFocus = hoveredId != null || pinnedId != null;
-    for (final piece in visiblePieces) {
-      final isFocus = piece.id == hoveredId || piece.id == pinnedId;
-      if (isFocus) continue;
+    for (final item in activeDrawQueue) {
+      if (item.badgeAlpha <= 0.02) continue;
       _drawPieceBadge(
         canvas,
-        piece,
-        col: piece.highlightColor,
+        item.piece,
+        col: item.piece.highlightColor,
         isFocus: false,
-        dimFactor: hasAnyFocus ? 0.65 : 1.0,
+        dimFactor: (hasAnyFocus ? 0.65 : 1.0) * item.badgeAlpha,
+        liftMm: item.liftMm,
         invZoom: invZoom,
         labelInvScale: labelInvScale,
       );
     }
-    for (final piece in focusedPieces) {
+    for (final item in focusedDrawQueue) {
+      if (item.badgeAlpha <= 0.02) continue;
       _drawPieceBadge(
         canvas,
-        piece,
-        col: piece.highlightColor,
+        item.piece,
+        col: item.piece.highlightColor,
         isFocus: true,
-        dimFactor: 1.0,
+        dimFactor: item.badgeAlpha,
+        liftMm: item.liftMm,
         invZoom: invZoom,
         labelInvScale: labelInvScale,
       );
     }
   }
 
-  /// Renders a lower-stack layer piece in muted neutral architectural gray so
-  /// the active colored layer sits visibly around/over the already-built stack
-  /// without visual clutter, internal mesh lines, labels, or competing colors.
-  void _drawContextCadPieceMm(
-    Canvas canvas,
-    BlowoutPiece piece, {
-    required double mmPerScreenPx,
-  }) {
-    final path = piece.meshPathMm;
-    // Subtle outer hairline drawn UNDER an opaque fill so internal tessellation
-    // triangle edges are 100% hidden while the outer silhouette stays crisp.
-    canvas.drawPath(
-      path,
-      Paint()
-        ..color = const Color(0xFFCBD5E1).withValues(alpha: 0.28)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.2 * mmPerScreenPx
-        ..strokeJoin = StrokeJoin.round
-        ..isAntiAlias = true,
-    );
-    canvas.drawPath(
-      path,
-      Paint()
-        ..color = Color.lerp(
-          const Color(0xFF1A1715),
-          const Color(0xFF9CA3AF),
-          0.20,
-        )!
-        ..style = PaintingStyle.fill
-        ..isAntiAlias = true,
-    );
-  }
-
-  void _drawRealCadPieceMm(
+  /// Renders a CAD piece smoothly interpolated between muted grayed-out lower
+  /// stack context (`activeWeight = 0.0`) and vivid active color
+  /// (`activeWeight = 1.0`), with optional fade (`opacity`) and stack lift
+  /// (`liftMm`) while guaranteeing ZERO internal triangle wireframe lines!
+  void _drawAnimatedCadPieceMm(
     Canvas canvas,
     BlowoutPiece piece, {
     required bool isFocus,
+    required double opacity,
+    required double activeWeight,
+    required double liftMm,
     required double mmPerScreenPx,
   }) {
     final hasAnyFocus = hoveredId != null || pinnedId != null;
     final col = piece.highlightColor;
     final dimFactor = (!hasAnyFocus || isFocus) ? 1.0 : 0.72;
     final path = piece.meshPathMm;
+    final aw = activeWeight.clamp(0.0, 1.0);
 
-    // 1. Luminous halo glow behind focused real CAD silhouette
-    if (isFocus) {
+    final needsLayer = opacity < 0.995;
+    final needsTranslate = liftMm.abs() > 0.01;
+
+    if (needsLayer) {
+      final pad = isFocus ? 12.0 * mmPerScreenPx : 4.0 * mmPerScreenPx;
+      final layerBounds = piece.assembledBoundsMm
+          .shift(Offset(0, liftMm))
+          .inflate(pad);
+      canvas.saveLayer(
+        layerBounds,
+        Paint()..color = Colors.white.withValues(alpha: opacity.clamp(0.0, 1.0)),
+      );
+    }
+    if (needsTranslate) {
+      canvas.save();
+      canvas.translate(0, liftMm);
+    }
+
+    // 1. Luminous halo glow behind focused active CAD silhouette
+    if (isFocus && aw > 0.1) {
       canvas.drawPath(
         path,
         Paint()
-          ..color = col.withValues(alpha: 0.68)
+          ..color = col.withValues(alpha: 0.68 * aw)
           ..style = PaintingStyle.stroke
           ..strokeWidth = 6.5 * mmPerScreenPx
           ..strokeJoin = StrokeJoin.round
@@ -1151,27 +1320,37 @@ class _AssemblySchemaPainter extends CustomPainter {
       );
     }
 
-    // 2. Outer contour drawn UNDERNEATH the opaque fill:
-    //    - Focused piece: crisp outer white outline (only outer edge shows!)
-    //    - Normal piece: dark separation casing so adjacent pieces stay crisp
-    //    Because step 3 paints a 100% opaque fill on top, ZERO internal
-    //    triangle tessellation lines ever appear inside the shape!
+    // 2. Outer contour drawn UNDERNEATH the opaque fill (interpolates cleanly
+    //    between muted context hairline and dark separation / white focus ring)
+    final contextStrokeColor = const Color(0xFFCBD5E1).withValues(alpha: 0.28);
+    final activeStrokeColor = isFocus
+        ? Colors.white.withValues(alpha: 0.94)
+        : const Color(0xFF141211).withValues(alpha: 0.90);
+    final strokeColor = Color.lerp(contextStrokeColor, activeStrokeColor, aw)!;
+    final activeStrokeW = isFocus ? 2.6 : 1.8;
+    final strokeW = (1.2 + (activeStrokeW - 1.2) * aw) * mmPerScreenPx;
+
     canvas.drawPath(
       path,
       Paint()
-        ..color = isFocus
-            ? Colors.white.withValues(alpha: 0.94)
-            : const Color(0xFF141211).withValues(alpha: 0.90)
+        ..color = strokeColor
         ..style = PaintingStyle.stroke
-        ..strokeWidth = (isFocus ? 2.6 : 1.8) * mmPerScreenPx
+        ..strokeWidth = strokeW
         ..strokeJoin = StrokeJoin.round
         ..isAntiAlias = true,
     );
 
     // 3. Solid opaque CAD fill on top — completely occludes internal mesh edges
-    final fillColor = isFocus
+    final contextFillColor = Color.lerp(
+      const Color(0xFF1A1715),
+      const Color(0xFF9CA3AF),
+      0.20,
+    )!;
+    final activeFillColor = isFocus
         ? col
         : Color.lerp(const Color(0xFF1A1715), col, 0.90 * dimFactor)!;
+    final fillColor = Color.lerp(contextFillColor, activeFillColor, aw)!;
+
     canvas.drawPath(
       path,
       Paint()
@@ -1179,6 +1358,13 @@ class _AssemblySchemaPainter extends CustomPainter {
         ..style = PaintingStyle.fill
         ..isAntiAlias = true,
     );
+
+    if (needsTranslate) {
+      canvas.restore();
+    }
+    if (needsLayer) {
+      canvas.restore();
+    }
   }
 
   void _drawPieceBadge(
@@ -1187,6 +1373,7 @@ class _AssemblySchemaPainter extends CustomPainter {
     required Color col,
     required bool isFocus,
     required double dimFactor,
+    double liftMm = 0.0,
     required double invZoom,
     required double labelInvScale,
   }) {
@@ -1206,6 +1393,7 @@ class _AssemblySchemaPainter extends CustomPainter {
         ? '${piece.shortLabel} · ${piece.plateBadge}'
         : piece.plateBadge;
 
+    final alpha = dimFactor.clamp(0.0, 1.0);
     final fontSize = (isFocus ? 10.0 : 8.5) * labelInvScale;
     final tp = TextPainter(
       text: TextSpan(
@@ -1213,7 +1401,8 @@ class _AssemblySchemaPainter extends CustomPainter {
         style: TextStyle(
           fontSize: fontSize,
           fontWeight: FontWeight.w800,
-          color: isFocus ? const Color(0xFF141211) : Colors.white,
+          color: (isFocus ? const Color(0xFF141211) : Colors.white)
+              .withValues(alpha: alpha),
         ),
       ),
       textDirection: TextDirection.ltr,
@@ -1225,7 +1414,7 @@ class _AssemblySchemaPainter extends CustomPainter {
     final dotGap = isFocus ? 0.0 : (dotR * 2 + 3.2 * labelInvScale);
     final pillW = tp.width + padX * 2 + dotGap;
     final pillH = tp.height + padY * 2;
-    final centerPx = _toPx(piece.labelAnchorMm);
+    final centerPx = _toPx(piece.labelAnchorMm + Offset(0, liftMm));
     final pillRect = Rect.fromCenter(
       center: centerPx,
       width: pillW,
@@ -1240,14 +1429,14 @@ class _AssemblySchemaPainter extends CustomPainter {
       rrect,
       Paint()
         ..color = isFocus
-            ? col
-            : const Color(0xFF141211).withValues(alpha: 0.90 * dimFactor),
+            ? col.withValues(alpha: alpha)
+            : const Color(0xFF141211).withValues(alpha: 0.90 * alpha),
     );
     canvas.drawRRect(
       rrect,
       Paint()
         ..color = (isFocus ? Colors.white : col)
-            .withValues(alpha: isFocus ? 0.95 : 0.85 * dimFactor)
+            .withValues(alpha: (isFocus ? 0.95 : 0.85) * alpha)
         ..style = PaintingStyle.stroke
         ..strokeWidth = 1.0 * invZoom,
     );
@@ -1256,7 +1445,7 @@ class _AssemblySchemaPainter extends CustomPainter {
       canvas.drawCircle(
         Offset(pillRect.left + padX + dotR, pillRect.center.dy),
         dotR,
-        Paint()..color = col.withValues(alpha: dimFactor),
+        Paint()..color = col.withValues(alpha: alpha),
       );
     }
 
@@ -1272,9 +1461,10 @@ class _AssemblySchemaPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _AssemblySchemaPainter old) =>
       old.plan != plan ||
-      old.contextPieces != contextPieces ||
-      old.visiblePieces != visiblePieces ||
+      old.allOrderedPieces != allOrderedPieces ||
+      old.prevLayerFilter != prevLayerFilter ||
       old.layerFilter != layerFilter ||
+      old.transitionT != transitionT ||
       old.scale != scale ||
       old.ox != ox ||
       old.oy != oy ||

@@ -822,4 +822,147 @@ void main() {
       }
     },
   );
+
+  test(
+    'Rear BB perimeter rails close end-to-end with 0 overlap, and hangers/cleats/templates are upright & non-overlapping across Small & Medium panels',
+    () {
+      void verifyRearInvariants({
+        required PanelConfig config,
+        required Uint8List frameBytes,
+        required String label,
+      }) {
+        final grid = KumikoGrid.fromConfig(config);
+        final cells = <String, TriangleCellDesign>{
+          for (final c in grid.cells)
+            c.key: const TriangleCellDesign(
+              patternId: 'asanoha',
+              color: Color(0xFFD3B7A7),
+            ),
+        };
+        final project = KumikoProject(
+          id: 'rear_$label',
+          name: 'Rear $label',
+          createdAt: DateTime(2026),
+          updatedAt: DateTime(2026),
+          config: config,
+          cells: cells,
+        );
+        final calc = PanelCalculator.calculate(config, cells);
+        final res = MakerWorldAutomator.compile(
+          project: project,
+          frameTemplateBytes: frameBytes,
+          insertsTemplateBytes: bytesInserts,
+          encodeZip: false,
+        );
+        final plan = AssemblyBlowoutBuilder.build(
+          project: project,
+          grid: grid,
+          calc: calc,
+          exportResult: res,
+        );
+
+        final rear = plan.piecesForLayer(AssemblyLayerFilter.rearMount);
+        final bbs = rear.where((p) => p.role == BlowoutPartRole.borderBg).toList();
+        final hangers = rear.where((p) => p.role == BlowoutPartRole.wallHanger).toList();
+        final cleats = rear.where((p) => p.role == BlowoutPartRole.wallCleat).toList();
+        final templates = rear.where((p) => p.role == BlowoutPartRole.drillTemplate).toList();
+
+        expect(hangers.length, equals(2), reason: '$label should have 2 hangers');
+        expect(cleats.length, equals(2), reason: '$label should have 2 cleats');
+        expect(templates.length, equals(2), reason: '$label should have 2 templates');
+
+        // 1. Rear BB rails close all 4 runs with 3mm profile and 0 gap / 0 overlap
+        final rearLeft = -config.gridThicknessMm * 1.5;
+        final rearRight = grid.innerWidthMm + config.gridThicknessMm * 1.5;
+        final frameTop = -config.gridThicknessMm;
+        final frameBottom = grid.innerHeightMm + config.gridThicknessMm;
+
+        void checkRun(String name, List<(double, double)> segs, double start, double end) {
+          expect(segs, isNotEmpty, reason: '$label $name rear BB empty');
+          final sorted = List<(double, double)>.from(segs)
+            ..sort((a, b) => a.$1.compareTo(b.$1));
+          expect((sorted.first.$1 - start).abs(), lessThan(0.5),
+              reason: '$label $name start mismatch ${sorted.first.$1} vs $start');
+          for (var i = 0; i + 1 < sorted.length; i++) {
+            expect((sorted[i + 1].$1 - sorted[i].$2).abs(), lessThan(0.5),
+                reason: '$label $name seg $i..${i + 1} gap/overlap');
+          }
+          expect((sorted.last.$2 - end).abs(), lessThan(0.5),
+              reason: '$label $name end mismatch ${sorted.last.$2} vs $end');
+        }
+
+        for (final bb in bbs) {
+          final r = bb.assembledBoundsMm;
+          final isHoriz = bb.side == BlowoutSide.top || bb.side == BlowoutSide.bottom;
+          final thick = isHoriz ? r.height : r.width;
+          expect(thick, inInclusiveRange(2.5, 3.5),
+              reason: '$label rear BB must stand on edge (~3mm thick), got $thick');
+        }
+
+        checkRun(
+          'Top BB',
+          bbs.where((p) => p.side == BlowoutSide.top).map((p) => (p.assembledBoundsMm.left, p.assembledBoundsMm.right)).toList(),
+          rearLeft,
+          rearRight,
+        );
+        checkRun(
+          'Bottom BB',
+          bbs.where((p) => p.side == BlowoutSide.bottom).map((p) => (p.assembledBoundsMm.left, p.assembledBoundsMm.right)).toList(),
+          rearLeft,
+          rearRight,
+        );
+        checkRun(
+          'Left BB',
+          bbs.where((p) => p.side == BlowoutSide.left).map((p) => (p.assembledBoundsMm.top, p.assembledBoundsMm.bottom)).toList(),
+          frameTop,
+          frameBottom,
+        );
+        checkRun(
+          'Right BB',
+          bbs.where((p) => p.side == BlowoutSide.right).map((p) => (p.assembledBoundsMm.top, p.assembledBoundsMm.bottom)).toList(),
+          frameTop,
+          frameBottom,
+        );
+
+        // 2. Hangers, cleats, templates must ALL be upright (height > width) and non-overlapping!
+        final allHardware = [...hangers, ...cleats, ...templates];
+        for (final hw in allHardware) {
+          final r = hw.assembledBoundsMm;
+          expect(r.height, greaterThan(r.width * 2.0),
+              reason: '$label ${hw.shortLabel} must be upright, got ${r.width}x${r.height}');
+        }
+        for (var i = 0; i < allHardware.length; i++) {
+          for (var j = i + 1; j < allHardware.length; j++) {
+            final a = allHardware[i].assembledBoundsMm;
+            final b = allHardware[j].assembledBoundsMm;
+            expect(a.overlaps(b), isFalse,
+                reason: '$label ${allHardware[i].shortLabel} overlaps ${allHardware[j].shortLabel}');
+          }
+        }
+      }
+
+      for (final (w, h) in const [(5, 4), (5, 5), (6, 6), (7, 7), (8, 8)]) {
+        verifyRearInvariants(
+          config: PanelConfig(
+            widthTriangles: w,
+            heightTriangles: h,
+            bedPreset: PrinterBedPreset.small180,
+          ),
+          frameBytes: bytes180,
+          label: 'Small_${w}x$h',
+        );
+      }
+      for (final (w, h) in const [(8, 8), (12, 14), (16, 14)]) {
+        verifyRearInvariants(
+          config: PanelConfig(
+            widthTriangles: w,
+            heightTriangles: h,
+            bedPreset: PrinterBedPreset.medium250,
+          ),
+          frameBytes: bytes250,
+          label: 'Medium_${w}x$h',
+        );
+      }
+    },
+  );
 }

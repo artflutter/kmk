@@ -446,7 +446,7 @@ class _DesignerScreenState extends State<DesignerScreen> {
                   segments: const [
                     ButtonSegment(
                       value: DesignerToolMode.paint,
-                      tooltip: 'Paint Pattern (Click & Drag)',
+                      tooltip: 'Paint Pattern (Click & Drag • Double-click to clear)',
                       label: Icon(Icons.brush, size: 18),
                     ),
                     ButtonSegment(
@@ -631,6 +631,7 @@ class _DesignerScreenState extends State<DesignerScreen> {
                           );
                         },
                         onCellSecondaryTap: ctrl.rotateCellAt,
+                        onCellDoubleTap: ctrl.clearCellShapeAt,
                       ),
                     ),
                   ),

@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import '../data/kumiko_palette.dart';
 import '../data/kumiko_patterns.dart';
@@ -31,6 +32,7 @@ class KumikoPanelCanvas extends StatefulWidget {
     bool? dragSelectTargetState,
   })? onCellInteract;
   final void Function(KumikoGridCell cell)? onCellSecondaryTap;
+  final void Function(KumikoGridCell cell)? onCellDoubleTap;
 
   const KumikoPanelCanvas({
     super.key,
@@ -47,6 +49,7 @@ class KumikoPanelCanvas extends StatefulWidget {
     this.highlightColorHex,
     this.onCellInteract,
     this.onCellSecondaryTap,
+    this.onCellDoubleTap,
   });
 
   @override
@@ -54,11 +57,17 @@ class KumikoPanelCanvas extends StatefulWidget {
 }
 
 class _KumikoPanelCanvasState extends State<KumikoPanelCanvas> {
+  static const _doubleTapMaxDelay = Duration(milliseconds: 350);
+
   String? _lastDraggedCellKey;
   int? _lastDraggedRotation;
   bool? _dragSelectState;
   String? _hoverCellKey;
   int? _hoverRotation;
+  Duration? _currentPointerDownTime;
+  Duration? _lastTapTime;
+  String? _lastTapCellKey;
+  bool _suppressPanAfterDoubleTap = false;
 
   Offset _localToInnerGridMm(Offset localPos, Size canvasSize) {
     final cfg = widget.grid.config;
@@ -114,6 +123,10 @@ class _KumikoPanelCanvasState extends State<KumikoPanelCanvas> {
       );
     } else if (hit.key != _lastDraggedCellKey ||
         (widget.showCornerHoverGuide && rot != _lastDraggedRotation)) {
+      if (hit.key != _lastTapCellKey) {
+        _lastTapTime = null;
+        _lastTapCellKey = null;
+      }
       _lastDraggedCellKey = hit.key;
       _lastDraggedRotation = rot;
       widget.onCellInteract!(
@@ -125,7 +138,41 @@ class _KumikoPanelCanvasState extends State<KumikoPanelCanvas> {
     }
   }
 
+  void _handleTapDown(Offset localPos, Size canvasSize) {
+    if (!widget.interactive) return;
+    final mm = _localToInnerGridMm(localPos, canvasSize);
+    final hit = widget.grid.hitTest(mm);
+    if (hit == null) {
+      _lastTapTime = null;
+      _lastTapCellKey = null;
+      _suppressPanAfterDoubleTap = false;
+      return;
+    }
+
+    final now = _currentPointerDownTime ?? Duration.zero;
+    final isDoubleTap = widget.onCellDoubleTap != null &&
+        _lastTapTime != null &&
+        _lastTapCellKey == hit.key &&
+        (now - _lastTapTime!) >= Duration.zero &&
+        (now - _lastTapTime!) <= _doubleTapMaxDelay;
+
+    if (isDoubleTap) {
+      _lastTapTime = null;
+      _lastTapCellKey = null;
+      _suppressPanAfterDoubleTap = true;
+      widget.onCellDoubleTap!(hit);
+      return;
+    }
+
+    _suppressPanAfterDoubleTap = false;
+    _lastTapTime = now;
+    _lastTapCellKey = hit.key;
+    _handlePointer(localPos, canvasSize, isStart: true);
+  }
+
   void _handleSecondaryTap(Offset localPos, Size canvasSize) {
+    _lastTapTime = null;
+    _lastTapCellKey = null;
     if (!widget.interactive || widget.onCellSecondaryTap == null) return;
     final mm = _localToInnerGridMm(localPos, canvasSize);
     final hit = widget.grid.hitTest(mm);
@@ -168,22 +215,38 @@ class _KumikoPanelCanvasState extends State<KumikoPanelCanvas> {
               });
             }
           },
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onPanStart: (d) =>
-                _handlePointer(d.localPosition, size, isStart: true),
-            onPanUpdate: (d) =>
-                _handlePointer(d.localPosition, size, isStart: false),
-            onPanEnd: (_) {
-              _lastDraggedCellKey = null;
-              _lastDraggedRotation = null;
-              _dragSelectState = null;
+          child: Listener(
+            behavior: HitTestBehavior.translucent,
+            onPointerDown: (e) {
+              if (e.buttons == kPrimaryButton || e.buttons == 0) {
+                _currentPointerDownTime = e.timeStamp;
+              } else {
+                _lastTapTime = null;
+                _lastTapCellKey = null;
+              }
             },
-            onTapDown: (d) =>
-                _handlePointer(d.localPosition, size, isStart: true),
-            onSecondaryTapDown: (d) =>
-                _handleSecondaryTap(d.localPosition, size),
-            child: painter,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onPanStart: (d) {
+                if (_suppressPanAfterDoubleTap) return;
+                _handlePointer(d.localPosition, size, isStart: true);
+              },
+              onPanUpdate: (d) {
+                if (_suppressPanAfterDoubleTap) return;
+                _handlePointer(d.localPosition, size, isStart: false);
+              },
+              onPanEnd: (_) {
+                _lastDraggedCellKey = null;
+                _lastDraggedRotation = null;
+                _dragSelectState = null;
+                _suppressPanAfterDoubleTap = false;
+              },
+              onTapDown: (d) => _handleTapDown(d.localPosition, size),
+              onTapUp: (_) => _suppressPanAfterDoubleTap = false,
+              onSecondaryTapDown: (d) =>
+                  _handleSecondaryTap(d.localPosition, size),
+              child: painter,
+            ),
           ),
         );
       },

@@ -571,6 +571,38 @@ class KumikoController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Double-click quick-clear: removes the pattern shape from [cell] (and its
+  /// symmetric twins) while preserving any custom background triangle color.
+  void clearCellShapeAt(KumikoGridCell cell) {
+    _lastInteractedCellKey = cell.key;
+    final expanded = _expandSymmetryTargets(cell, cell.centroid);
+    final targets = expanded.isEmpty
+        ? [(cell: cell, mirroredPoint: cell.centroid)]
+        : expanded;
+    var changed = false;
+    final nextCells = Map<String, TriangleCellDesign>.from(_project.cells);
+    for (final t in targets) {
+      final prev = nextCells[t.cell.key];
+      if (prev != null && !prev.isEmpty) {
+        if (!changed) _pushUndoSnapshot();
+        if (prev.bgColor != null) {
+          nextCells[t.cell.key] = TriangleCellDesign(
+            patternId: 'empty',
+            bgColor: prev.bgColor,
+          );
+        } else {
+          nextCells.remove(t.cell.key);
+        }
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    _project = _project.copyWith(cells: nextCells);
+    _recomputeDerived();
+    _scheduleAutoSave();
+    notifyListeners();
+  }
+
   void selectAllCells() {
     _selectedCells
       ..clear()

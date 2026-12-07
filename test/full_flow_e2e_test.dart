@@ -175,6 +175,22 @@ void main() {
       (initialRot + 1) % 3,
     );
 
+    // Double-click at same cell cleans up its shape!
+    await tester.tapAt(canvasRect.center);
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tapAt(canvasRect.center);
+    await tester.pumpAndSettle();
+    expect(
+      ctrl.project.cells[paintedKey] == null ||
+          ctrl.project.cells[paintedKey]!.isEmpty,
+      isTrue,
+    );
+
+    // Undo restores cleared cell shape!
+    await tester.tap(find.byTooltip('Undo'));
+    await tester.pumpAndSettle();
+    expect(ctrl.project.cells[paintedKey]?.isEmpty, isFalse);
+
     // Apply Sakura Sunset Medallion preset
     await tester.tap(find.byTooltip('Presets & Actions'));
     await tester.pumpAndSettle();

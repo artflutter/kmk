@@ -329,7 +329,9 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
           return InkWell(
             onTap: () => ctrl.setAssemblyStep(idx),
             borderRadius: BorderRadius.circular(10),
-            child: Container(
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 220),
+              curve: Curves.easeOutCubic,
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
               decoration: BoxDecoration(
                 color: active
@@ -584,15 +586,27 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
   Widget _selectedPiecePanel(KumikoController ctrl) {
     final plan = _blowoutPlan;
     final piece = _selectedPiece;
-    if (plan == null || piece == null) return const SizedBox.shrink();
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
-      child: BlowoutPieceInspectorCard(
-        plan: plan,
-        piece: piece,
-        completedPlates: ctrl.project.completedPlates,
-        onTogglePlateCompleted: ctrl.togglePlateCompleted,
-        onClose: () => setState(() => _selectedPiece = null),
+    return AnimatedSize(
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
+      alignment: Alignment.topCenter,
+      child: AnimatedSwitcher(
+        duration: const Duration(milliseconds: 200),
+        switchInCurve: Curves.easeOutCubic,
+        switchOutCurve: Curves.easeInCubic,
+        child: (plan == null || piece == null)
+            ? const SizedBox.shrink(key: ValueKey('no_piece'))
+            : Padding(
+                key: const ValueKey('inspector_card'),
+                padding: const EdgeInsets.only(bottom: 12),
+                child: BlowoutPieceInspectorCard(
+                  plan: plan,
+                  piece: piece,
+                  completedPlates: ctrl.project.completedPlates,
+                  onTogglePlateCompleted: ctrl.togglePlateCompleted,
+                  onClose: () => setState(() => _selectedPiece = null),
+                ),
+              ),
       ),
     );
   }
@@ -962,7 +976,9 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
                     _selectedPiece = _selectedPiece?.id == p.id ? null : p;
                   }),
                   borderRadius: BorderRadius.circular(6),
-                  child: Container(
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 200),
+                    curve: Curves.easeOutCubic,
                     padding: const EdgeInsets.symmetric(
                       horizontal: 7,
                       vertical: 3,
@@ -1376,22 +1392,29 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
                           '${grp.patternId}|${grp.colorHex}'] ??
                       const [];
 
-                  return Card(
-                    color: selected
-                        ? const Color(0xFF3E3024)
-                        : const Color(0xFF231F1D),
-                    shape: RoundedRectangleBorder(
+                  return AnimatedContainer(
+                    duration: const Duration(milliseconds: 200),
+                    curve: Curves.easeOutCubic,
+                    margin: const EdgeInsets.symmetric(vertical: 4),
+                    decoration: BoxDecoration(
+                      color: selected
+                          ? const Color(0xFF3E3024)
+                          : const Color(0xFF231F1D),
                       borderRadius: BorderRadius.circular(10),
-                      side: BorderSide(
+                      border: Border.all(
                         color: selected
                             ? const Color(0xFFFFD166)
                             : Colors.white10,
                         width: selected ? 2 : 1,
                       ),
                     ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
+                    child: Material(
+                      type: MaterialType.transparency,
+                      borderRadius: BorderRadius.circular(10),
+                      clipBehavior: Clip.antiAlias,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
                         ListTile(
                           onTap: () {
                             setState(() {
@@ -1485,6 +1508,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
                             ),
                           ),
                       ],
+                      ),
                     ),
                   );
                 },

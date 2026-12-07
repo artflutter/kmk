@@ -18,6 +18,7 @@ class PlateMiniMapPainter extends CustomPainter {
   final int? highlightItemIndex;
   final int? highlightComponentIndex;
   final Set<int>? highlightItemIndices;
+  final double highlightIntensity;
 
   PlateMiniMapPainter({
     required this.plate,
@@ -27,6 +28,7 @@ class PlateMiniMapPainter extends CustomPainter {
     this.highlightItemIndex,
     this.highlightComponentIndex,
     this.highlightItemIndices,
+    this.highlightIntensity = 1.0,
   });
 
   bool get _hasHighlight =>
@@ -82,37 +84,50 @@ class PlateMiniMapPainter extends CustomPainter {
         ? Color.lerp(baseCol, const Color(0xFF5A5A62), 0.55)!
         : baseCol;
 
+    final hiAmt = _hasHighlight ? highlightIntensity.clamp(0.0, 1.0) : 0.0;
+    final normalFillRatio = 0.92 + (0.28 - 0.92) * hiAmt;
+    final baseNormalAlpha = lum < 0.08 ? 0.26 : 0.14;
+    final normalEdgeAlpha = baseNormalAlpha + (0.12 - baseNormalAlpha) * hiAmt;
+
     final normalFill = Paint()
       ..color = Color.lerp(
         const Color(0xFF171615),
         drawCol,
-        _hasHighlight ? 0.28 : 0.92,
+        normalFillRatio,
       )!
       ..style = PaintingStyle.fill
       ..isAntiAlias = true;
     final normalOuterEdge = Paint()
-      ..color = Colors.white
-          .withValues(alpha: _hasHighlight ? 0.12 : (lum < 0.08 ? 0.26 : 0.14))
+      ..color = Colors.white.withValues(alpha: normalEdgeAlpha)
       ..style = PaintingStyle.stroke
       ..strokeWidth = 0.8
       ..strokeJoin = StrokeJoin.round
       ..isAntiAlias = true;
 
+    final unhighlightedTargetFill = Color.lerp(
+      const Color(0xFF171615),
+      drawCol,
+      0.92,
+    )!;
     final hiFill = Paint()
-      ..color = const Color(0xFFFFD166)
+      ..color = Color.lerp(
+        unhighlightedTargetFill,
+        const Color(0xFFFFD166),
+        hiAmt,
+      )!
       ..style = PaintingStyle.fill
       ..isAntiAlias = true;
     final hiGlow = Paint()
-      ..color = const Color(0xFFFFD166).withValues(alpha: 0.58)
+      ..color = const Color(0xFFFFD166).withValues(alpha: 0.58 * hiAmt)
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 4.0
+      ..strokeWidth = 1.5 + 2.5 * hiAmt
       ..strokeJoin = StrokeJoin.round
       ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 4)
       ..isAntiAlias = true;
     final hiOuterEdge = Paint()
-      ..color = Colors.white.withValues(alpha: 0.92)
+      ..color = Colors.white.withValues(alpha: 0.16 + 0.76 * hiAmt)
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.6
+      ..strokeWidth = 0.8 + 0.8 * hiAmt
       ..strokeJoin = StrokeJoin.round
       ..isAntiAlias = true;
 
@@ -211,7 +226,9 @@ class PlateMiniMapPainter extends CustomPainter {
     // Pass 2: Highlight target piece(s) cleanly — glow & outer edge underneath,
     // opaque fill on top so ZERO internal triangle wireframe lines show!
     for (final path in highlightedPaths) {
-      canvas.drawPath(path, hiGlow);
+      if (hiAmt > 0.02) {
+        canvas.drawPath(path, hiGlow);
+      }
       canvas.drawPath(path, hiOuterEdge);
       canvas.drawPath(path, hiFill);
     }
@@ -236,5 +253,6 @@ class PlateMiniMapPainter extends CustomPainter {
       old.edgeMarginMm != edgeMarginMm ||
       old.highlightItemIndex != highlightItemIndex ||
       old.highlightComponentIndex != highlightComponentIndex ||
-      old.highlightItemIndices != highlightItemIndices;
+      old.highlightItemIndices != highlightItemIndices ||
+      old.highlightIntensity != highlightIntensity;
 }

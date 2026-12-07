@@ -47,7 +47,7 @@ class AssemblyBlowoutView extends StatefulWidget {
 }
 
 class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   static const double _minZoom = 0.7;
   static const double _maxZoom = 8.0;
 
@@ -55,9 +55,16 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
   late AssemblyLayerFilter _prevLayerFilter;
   late final AnimationController _layerAnimCtrl;
   late final Animation<double> _layerAnim;
+  late final AnimationController _focusAnimCtrl;
+  late final Animation<double> _focusAnim;
+  late final Listenable _canvasAnim;
   late List<BlowoutPiece> _allOrderedPieces;
   BlowoutPiece? _hoveredPiece;
   BlowoutPiece? _selectedPiece;
+  Map<String, double> _fromFocusWeights = const {};
+  Map<String, double> _toFocusWeights = const {};
+  double _fromAnyFocus = 0.0;
+  double _toAnyFocus = 0.0;
   double _currentZoom = 1.0;
 
   TransformationController? _ownedZoomCtrl;
@@ -83,7 +90,23 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
       parent: _layerAnimCtrl,
       curve: Curves.easeOutCubic,
     );
+    _focusAnimCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 200),
+      value: 1.0,
+    );
+    _focusAnim = CurvedAnimation(
+      parent: _focusAnimCtrl,
+      curve: Curves.easeOutCubic,
+    );
+    _canvasAnim = Listenable.merge([_layerAnim, _focusAnim]);
     _selectedPiece = widget.selectedPiece;
+    if (_selectedPiece != null) {
+      _fromFocusWeights = {_selectedPiece!.id: 1.0};
+      _toFocusWeights = {_selectedPiece!.id: 1.0};
+      _fromAnyFocus = 1.0;
+      _toAnyFocus = 1.0;
+    }
     _currentZoom =
         _zoomCtrl.value.getMaxScaleOnAxis().clamp(_minZoom, _maxZoom);
     _zoomCtrl.addListener(_onZoomChanged);
@@ -97,6 +120,45 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
     return initial;
   }
 
+  double _currentFocusWeight(String id) {
+    final f = _fromFocusWeights[id] ?? 0.0;
+    final t = _toFocusWeights[id] ?? 0.0;
+    return f + (t - f) * _focusAnim.value;
+  }
+
+  void _animateFocusTransition({
+    required BlowoutPiece? nextHovered,
+    required BlowoutPiece? nextSelected,
+  }) {
+    final prevFocusedIds = <String>{
+      ..._fromFocusWeights.keys,
+      ..._toFocusWeights.keys,
+    };
+    final nextFocusedIds = <String>{
+      if (nextHovered != null) nextHovered.id,
+      if (nextSelected != null) nextSelected.id,
+    };
+    final curAny = _fromAnyFocus + (_toAnyFocus - _fromAnyFocus) * _focusAnim.value;
+    final nextAny = nextFocusedIds.isNotEmpty ? 1.0 : 0.0;
+
+    final nextFrom = <String, double>{};
+    final nextTo = <String, double>{};
+    for (final id in {...prevFocusedIds, ...nextFocusedIds}) {
+      final cw = _currentFocusWeight(id);
+      final tw = nextFocusedIds.contains(id) ? 1.0 : 0.0;
+      if (cw > 0.001 || tw > 0.001) {
+        nextFrom[id] = cw;
+        nextTo[id] = tw;
+      }
+    }
+
+    _fromFocusWeights = nextFrom;
+    _toFocusWeights = nextTo;
+    _fromAnyFocus = curAny;
+    _toAnyFocus = nextAny;
+    _focusAnimCtrl.forward(from: 0.0);
+  }
+
   void _transitionToFilter(
     AssemblyLayerFilter next, {
     bool preserveCompatibleSelection = false,
@@ -105,13 +167,13 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
     final keepSelection = preserveCompatibleSelection &&
         _selectedPiece != null &&
         next.includesPiece(_selectedPiece!);
+    final nextSel = keepSelection ? _selectedPiece : null;
     setState(() {
       _prevLayerFilter = _layerFilter;
       _layerFilter = next;
       _hoveredPiece = null;
-      if (!keepSelection) {
-        _selectedPiece = null;
-      }
+      _selectedPiece = nextSel;
+      _animateFocusTransition(nextHovered: null, nextSelected: nextSel);
     });
     _layerAnimCtrl.forward(from: 0.0);
     if (!keepSelection && preserveCompatibleSelection) {
@@ -155,6 +217,7 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
       }
       _hoveredPiece = null;
       _selectedPiece = null;
+      _animateFocusTransition(nextHovered: null, nextSelected: null);
       // Preserve camera zoom/pan across step & layer changes for zero jump!
     }
     if (oldWidget.plan != widget.plan) {
@@ -163,20 +226,30 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
       _layerAnimCtrl.value = 1.0;
       _hoveredPiece = null;
       _selectedPiece = null;
+      _fromFocusWeights = const {};
+      _toFocusWeights = const {};
+      _fromAnyFocus = 0.0;
+      _toAnyFocus = 0.0;
+      _focusAnimCtrl.value = 1.0;
       if (oldWidget.plan.panelWidthMm != widget.plan.panelWidthMm ||
           oldWidget.plan.panelHeightMm != widget.plan.panelHeightMm ||
           oldWidget.plan.bedSizeMm != widget.plan.bedSizeMm) {
         _zoomCtrl.value = Matrix4.identity();
       }
     }
-    if (widget.selectedPiece != oldWidget.selectedPiece) {
+    if (widget.selectedPiece?.id != oldWidget.selectedPiece?.id) {
       _selectedPiece = widget.selectedPiece;
+      _animateFocusTransition(
+        nextHovered: _hoveredPiece,
+        nextSelected: _selectedPiece,
+      );
     }
   }
 
   @override
   void dispose() {
     _layerAnimCtrl.dispose();
+    _focusAnimCtrl.dispose();
     _zoomCtrl.removeListener(_onZoomChanged);
     _ownedZoomCtrl?.dispose();
     super.dispose();
@@ -186,7 +259,13 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
       widget.plan.piecesForLayer(_layerFilter);
 
   void _selectPiece(BlowoutPiece? piece) {
-    setState(() => _selectedPiece = piece);
+    setState(() {
+      _selectedPiece = piece;
+      _animateFocusTransition(
+        nextHovered: _hoveredPiece,
+        nextSelected: _selectedPiece,
+      );
+    });
     widget.onPieceSelected?.call(piece);
   }
 
@@ -392,12 +471,24 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
                               final childPos = _viewportToChild(e.localPosition);
                               final hit = _hitTestChildPos(childPos, canvasSize);
                               if (hit?.id != _hoveredPiece?.id) {
-                                setState(() => _hoveredPiece = hit);
+                                setState(() {
+                                  _hoveredPiece = hit;
+                                  _animateFocusTransition(
+                                    nextHovered: _hoveredPiece,
+                                    nextSelected: _selectedPiece,
+                                  );
+                                });
                               }
                             },
                             onExit: (_) {
                               if (_hoveredPiece != null) {
-                                setState(() => _hoveredPiece = null);
+                                setState(() {
+                                  _hoveredPiece = null;
+                                  _animateFocusTransition(
+                                    nextHovered: null,
+                                    nextSelected: _selectedPiece,
+                                  );
+                                });
                               }
                             },
                             child: InteractiveViewer(
@@ -424,9 +515,10 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
                                 },
                                 onDoubleTap: _resetZoom,
                                 child: AnimatedBuilder(
-                                  animation: _layerAnim,
+                                  animation: _canvasAnim,
                                   builder: (context, _) {
                                     final t = _layerAnim.value;
+                                    final ft = _focusAnim.value;
                                     final vp = _computeViewport(
                                       canvasSize,
                                       animT: t,
@@ -444,8 +536,11 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
                                         ox: vp.ox,
                                         oy: vp.oy,
                                         zoom: _currentZoom,
-                                        hoveredId: _hoveredPiece?.id,
-                                        pinnedId: _selectedPiece?.id,
+                                        fromFocusWeights: _fromFocusWeights,
+                                        toFocusWeights: _toFocusWeights,
+                                        focusT: ft,
+                                        anyFocusWeight: _fromAnyFocus +
+                                            (_toAnyFocus - _fromAnyFocus) * ft,
                                         showGluePoints: widget.showGluePoints,
                                       ),
                                     );
@@ -747,7 +842,9 @@ class BlowoutPieceInspectorCard extends StatelessWidget {
     final plateKey = 'packed_plate_${piece.plateId}';
     final isPrinted = completedPlates.contains(plateKey);
 
-    return Container(
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 240),
+      curve: Curves.easeOutCubic,
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
         color: const Color(0xFF211E1C),
@@ -763,7 +860,9 @@ class BlowoutPieceInspectorCard extends StatelessWidget {
         children: [
           Row(
             children: [
-              Container(
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 220),
+                curve: Curves.easeOutCubic,
                 width: 10,
                 height: 10,
                 decoration: BoxDecoration(
@@ -792,7 +891,9 @@ class BlowoutPieceInspectorCard extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 6),
-              Container(
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 220),
+                curve: Curves.easeOutCubic,
                 padding: const EdgeInsets.symmetric(
                   horizontal: 7,
                   vertical: 3,
@@ -846,13 +947,22 @@ class BlowoutPieceInspectorCard extends StatelessWidget {
                 constraints: const BoxConstraints(maxWidth: 240, maxHeight: 240),
                 child: AspectRatio(
                   aspectRatio: 1,
-                  child: CustomPaint(
-                    painter: PlateMiniMapPainter(
-                      plate: plate,
-                      meshes: plan.meshes,
-                      bedSizeMm: plan.bedSizeMm,
-                      highlightItemIndex: piece.itemIndex,
-                      highlightComponentIndex: piece.componentIndex,
+                  child: TweenAnimationBuilder<double>(
+                    key: ValueKey(
+                      '${piece.plateId}|${piece.itemIndex}|${piece.componentIndex ?? -1}',
+                    ),
+                    tween: Tween<double>(begin: 0.0, end: 1.0),
+                    duration: const Duration(milliseconds: 240),
+                    curve: Curves.easeOutCubic,
+                    builder: (context, hiT, _) => CustomPaint(
+                      painter: PlateMiniMapPainter(
+                        plate: plate,
+                        meshes: plan.meshes,
+                        bedSizeMm: plan.bedSizeMm,
+                        highlightItemIndex: piece.itemIndex,
+                        highlightComponentIndex: piece.componentIndex,
+                        highlightIntensity: hiT,
+                      ),
                     ),
                   ),
                 ),
@@ -931,8 +1041,10 @@ class _AssemblySchemaPainter extends CustomPainter {
   final double ox;
   final double oy;
   final double zoom;
-  final String? hoveredId;
-  final String? pinnedId;
+  final Map<String, double> fromFocusWeights;
+  final Map<String, double> toFocusWeights;
+  final double focusT;
+  final double anyFocusWeight;
   final bool showGluePoints;
 
   _AssemblySchemaPainter({
@@ -946,10 +1058,18 @@ class _AssemblySchemaPainter extends CustomPainter {
     required this.ox,
     required this.oy,
     required this.zoom,
-    required this.hoveredId,
-    required this.pinnedId,
+    required this.fromFocusWeights,
+    required this.toFocusWeights,
+    required this.focusT,
+    required this.anyFocusWeight,
     required this.showGluePoints,
   });
+
+  double _focusWeightFor(String id) {
+    final f = fromFocusWeights[id] ?? 0.0;
+    final t = toFocusWeights[id] ?? 0.0;
+    return (f + (t - f) * focusT).clamp(0.0, 1.0);
+  }
 
   static _PieceStackRole _roleFor(BlowoutPiece p, AssemblyLayerFilter f) {
     if (f.includesPiece(p)) return _PieceStackRole.active;
@@ -1072,8 +1192,8 @@ class _AssemblySchemaPainter extends CustomPainter {
     final t = transitionT.clamp(0.0, 1.0);
 
     final contextDrawQueue = <({BlowoutPiece piece, double opacity, double activeWeight, double liftMm})>[];
-    final activeDrawQueue = <({BlowoutPiece piece, double opacity, double activeWeight, double liftMm, double badgeAlpha, bool isFocus})>[];
-    final focusedDrawQueue = <({BlowoutPiece piece, double opacity, double activeWeight, double liftMm, double badgeAlpha, bool isFocus})>[];
+    final activeDrawQueue = <({BlowoutPiece piece, double opacity, double activeWeight, double liftMm, double badgeAlpha, double focusWeight})>[];
+    final focusedDrawQueue = <({BlowoutPiece piece, double opacity, double activeWeight, double liftMm, double badgeAlpha, double focusWeight})>[];
 
     for (final piece in allOrderedPieces) {
       final fromRole = _roleFor(piece, prevLayerFilter);
@@ -1133,8 +1253,7 @@ class _AssemblySchemaPainter extends CustomPainter {
       if (opacity <= 0.01) continue;
 
       final isTargetActive = toRole == _PieceStackRole.active;
-      final isFocus = isTargetActive &&
-          (piece.id == hoveredId || piece.id == pinnedId);
+      final focusWeight = isTargetActive ? _focusWeightFor(piece.id) : 0.0;
 
       if (toRole == _PieceStackRole.context ||
           (toRole == _PieceStackRole.hidden &&
@@ -1145,14 +1264,14 @@ class _AssemblySchemaPainter extends CustomPainter {
           activeWeight: activeWeight,
           liftMm: liftMm,
         ));
-      } else if (isFocus) {
+      } else if (focusWeight > 0.01) {
         focusedDrawQueue.add((
           piece: piece,
           opacity: opacity,
           activeWeight: activeWeight,
           liftMm: liftMm,
           badgeAlpha: badgeAlpha,
-          isFocus: true,
+          focusWeight: focusWeight,
         ));
       } else {
         activeDrawQueue.add((
@@ -1161,10 +1280,13 @@ class _AssemblySchemaPainter extends CustomPainter {
           activeWeight: activeWeight,
           liftMm: liftMm,
           badgeAlpha: badgeAlpha,
-          isFocus: false,
+          focusWeight: 0.0,
         ));
       }
     }
+
+    // Paint less-focused (fading out) pieces beneath more-focused (fading in) pieces
+    focusedDrawQueue.sort((a, b) => a.focusWeight.compareTo(b.focusWeight));
 
     canvas.save();
     canvas.translate(ox, oy);
@@ -1174,7 +1296,7 @@ class _AssemblySchemaPainter extends CustomPainter {
       _drawAnimatedCadPieceMm(
         canvas,
         item.piece,
-        isFocus: false,
+        focusWeight: 0.0,
         opacity: item.opacity,
         activeWeight: item.activeWeight,
         liftMm: item.liftMm,
@@ -1186,7 +1308,7 @@ class _AssemblySchemaPainter extends CustomPainter {
       _drawAnimatedCadPieceMm(
         canvas,
         item.piece,
-        isFocus: false,
+        focusWeight: 0.0,
         opacity: item.opacity,
         activeWeight: item.activeWeight,
         liftMm: item.liftMm,
@@ -1198,7 +1320,7 @@ class _AssemblySchemaPainter extends CustomPainter {
       _drawAnimatedCadPieceMm(
         canvas,
         item.piece,
-        isFocus: true,
+        focusWeight: item.focusWeight,
         opacity: item.opacity,
         activeWeight: item.activeWeight,
         liftMm: item.liftMm,
@@ -1240,16 +1362,16 @@ class _AssemblySchemaPainter extends CustomPainter {
       }
     }
 
-    // 4. Draw crisp scale-compensated `P#` badges (smoothly fading with layers)
-    final hasAnyFocus = hoveredId != null || pinnedId != null;
+    // 4. Draw crisp scale-compensated `P#` badges (smoothly fading with layers & focus)
+    final siblingBadgeDim = 1.0 - 0.35 * anyFocusWeight;
     for (final item in activeDrawQueue) {
       if (item.badgeAlpha <= 0.02) continue;
       _drawPieceBadge(
         canvas,
         item.piece,
         col: item.piece.highlightColor,
-        isFocus: false,
-        dimFactor: (hasAnyFocus ? 0.65 : 1.0) * item.badgeAlpha,
+        focusWeight: 0.0,
+        dimFactor: siblingBadgeDim * item.badgeAlpha,
         liftMm: item.liftMm,
         invZoom: invZoom,
         labelInvScale: labelInvScale,
@@ -1257,12 +1379,15 @@ class _AssemblySchemaPainter extends CustomPainter {
     }
     for (final item in focusedDrawQueue) {
       if (item.badgeAlpha <= 0.02) continue;
+      final badgeDim =
+          (siblingBadgeDim + (1.0 - siblingBadgeDim) * item.focusWeight) *
+              item.badgeAlpha;
       _drawPieceBadge(
         canvas,
         item.piece,
         col: item.piece.highlightColor,
-        isFocus: true,
-        dimFactor: item.badgeAlpha,
+        focusWeight: item.focusWeight,
+        dimFactor: badgeDim,
         liftMm: item.liftMm,
         invZoom: invZoom,
         labelInvScale: labelInvScale,
@@ -1272,20 +1397,21 @@ class _AssemblySchemaPainter extends CustomPainter {
 
   /// Renders a CAD piece smoothly interpolated between muted grayed-out lower
   /// stack context (`activeWeight = 0.0`) and vivid active color
-  /// (`activeWeight = 1.0`), with optional fade (`opacity`) and stack lift
-  /// (`liftMm`) while guaranteeing ZERO internal triangle wireframe lines!
+  /// (`activeWeight = 1.0`), with animated hover/selection highlight border
+  /// (`focusWeight`), fade (`opacity`), and stack lift (`liftMm`) while
+  /// guaranteeing ZERO internal triangle wireframe lines!
   void _drawAnimatedCadPieceMm(
     Canvas canvas,
     BlowoutPiece piece, {
-    required bool isFocus,
+    required double focusWeight,
     required double opacity,
     required double activeWeight,
     required double liftMm,
     required double mmPerScreenPx,
   }) {
-    final hasAnyFocus = hoveredId != null || pinnedId != null;
     final col = piece.highlightColor;
-    final dimFactor = (!hasAnyFocus || isFocus) ? 1.0 : 0.72;
+    final fw = focusWeight.clamp(0.0, 1.0);
+    final dimFactor = 1.0 - 0.28 * anyFocusWeight * (1.0 - fw);
     final path = piece.meshPathMm;
     final aw = activeWeight.clamp(0.0, 1.0);
 
@@ -1293,7 +1419,7 @@ class _AssemblySchemaPainter extends CustomPainter {
     final needsTranslate = liftMm.abs() > 0.01;
 
     if (needsLayer) {
-      final pad = isFocus ? 12.0 * mmPerScreenPx : 4.0 * mmPerScreenPx;
+      final pad = (4.0 + 8.0 * fw) * mmPerScreenPx;
       final layerBounds = piece.assembledBoundsMm
           .shift(Offset(0, liftMm))
           .inflate(pad);
@@ -1307,27 +1433,33 @@ class _AssemblySchemaPainter extends CustomPainter {
       canvas.translate(0, liftMm);
     }
 
-    // 1. Luminous halo glow behind focused active CAD silhouette
-    if (isFocus && aw > 0.1) {
+    // 1. Animated luminous halo glow behind focused active CAD silhouette
+    if (fw > 0.01 && aw > 0.05) {
       canvas.drawPath(
         path,
         Paint()
-          ..color = col.withValues(alpha: 0.68 * aw)
+          ..color = col.withValues(alpha: 0.68 * aw * fw)
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 6.5 * mmPerScreenPx
+          ..strokeWidth = (2.0 + 4.8 * fw) * mmPerScreenPx
           ..strokeJoin = StrokeJoin.round
-          ..maskFilter = MaskFilter.blur(BlurStyle.normal, 4.5 * mmPerScreenPx),
+          ..maskFilter = MaskFilter.blur(
+            BlurStyle.normal,
+            (1.5 + 3.2 * fw) * mmPerScreenPx,
+          ),
       );
     }
 
-    // 2. Outer contour drawn UNDERNEATH the opaque fill (interpolates cleanly
-    //    between muted context hairline and dark separation / white focus ring)
+    // 2. Animated outer contour drawn UNDERNEATH the opaque fill (interpolates
+    //    smoothly between muted context hairline, dark separation, and luminous
+    //    white highlight border on hover/selection)
     final contextStrokeColor = const Color(0xFFCBD5E1).withValues(alpha: 0.28);
-    final activeStrokeColor = isFocus
-        ? Colors.white.withValues(alpha: 0.94)
-        : const Color(0xFF141211).withValues(alpha: 0.90);
+    final activeStrokeColor = Color.lerp(
+      const Color(0xFF141211).withValues(alpha: 0.90),
+      Colors.white.withValues(alpha: 0.96),
+      fw,
+    )!;
     final strokeColor = Color.lerp(contextStrokeColor, activeStrokeColor, aw)!;
-    final activeStrokeW = isFocus ? 2.6 : 1.8;
+    final activeStrokeW = 1.8 + 0.95 * fw;
     final strokeW = (1.2 + (activeStrokeW - 1.2) * aw) * mmPerScreenPx;
 
     canvas.drawPath(
@@ -1346,9 +1478,11 @@ class _AssemblySchemaPainter extends CustomPainter {
       const Color(0xFF9CA3AF),
       0.20,
     )!;
-    final activeFillColor = isFocus
-        ? col
-        : Color.lerp(const Color(0xFF1A1715), col, 0.90 * dimFactor)!;
+    final activeFillColor = Color.lerp(
+      Color.lerp(const Color(0xFF1A1715), col, 0.90 * dimFactor)!,
+      col,
+      fw,
+    )!;
     final fillColor = Color.lerp(contextFillColor, activeFillColor, aw)!;
 
     canvas.drawPath(
@@ -1371,20 +1505,21 @@ class _AssemblySchemaPainter extends CustomPainter {
     Canvas canvas,
     BlowoutPiece piece, {
     required Color col,
-    required bool isFocus,
+    required double focusWeight,
     required double dimFactor,
     double liftMm = 0.0,
     required double invZoom,
     required double labelInvScale,
   }) {
+    final fw = focusWeight.clamp(0.0, 1.0);
     final rectPx = _rectToPx(piece.assembledBoundsMm);
     final widthZoomPx = rectPx.width * zoom;
     final heightZoomPx = rectPx.height * zoom;
     final effectiveSizePx = math.max(widthZoomPx, heightZoomPx);
-    if (!isFocus && effectiveSizePx < 22) return;
+    if (fw < 0.05 && effectiveSizePx < 22) return;
 
     final isNarrowVertical = heightZoomPx > widthZoomPx * 1.45 && widthZoomPx < 74;
-    final showFullLabel = isFocus ||
+    final showFullLabel = fw > 0.35 ||
         (!isNarrowVertical &&
             ((piece.layer == AssemblyLayer.inner && widthZoomPx >= 64) ||
                 (widthZoomPx >= 110 && heightZoomPx >= 26)));
@@ -1394,15 +1529,15 @@ class _AssemblySchemaPainter extends CustomPainter {
         : piece.plateBadge;
 
     final alpha = dimFactor.clamp(0.0, 1.0);
-    final fontSize = (isFocus ? 10.0 : 8.5) * labelInvScale;
+    final fontSize = (8.5 + 1.5 * fw) * labelInvScale;
+    final textCol = Color.lerp(Colors.white, const Color(0xFF141211), fw)!;
     final tp = TextPainter(
       text: TextSpan(
         text: text,
         style: TextStyle(
           fontSize: fontSize,
           fontWeight: FontWeight.w800,
-          color: (isFocus ? const Color(0xFF141211) : Colors.white)
-              .withValues(alpha: alpha),
+          color: textCol.withValues(alpha: alpha),
         ),
       ),
       textDirection: TextDirection.ltr,
@@ -1411,7 +1546,7 @@ class _AssemblySchemaPainter extends CustomPainter {
     final padX = 5.0 * labelInvScale;
     final padY = 2.0 * labelInvScale;
     final dotR = 2.5 * labelInvScale;
-    final dotGap = isFocus ? 0.0 : (dotR * 2 + 3.2 * labelInvScale);
+    final dotGap = (1.0 - fw) * (dotR * 2 + 3.2 * labelInvScale);
     final pillW = tp.width + padX * 2 + dotGap;
     final pillH = tp.height + padY * 2;
     final centerPx = _toPx(piece.labelAnchorMm + Offset(0, liftMm));
@@ -1425,27 +1560,34 @@ class _AssemblySchemaPainter extends CustomPainter {
       Radius.circular(4.2 * labelInvScale),
     );
 
+    final pillBg = Color.lerp(
+      const Color(0xFF141211).withValues(alpha: 0.90),
+      col,
+      fw,
+    )!;
+    final pillBorder = Color.lerp(
+      col.withValues(alpha: 0.85),
+      Colors.white.withValues(alpha: 0.96),
+      fw,
+    )!;
+
     canvas.drawRRect(
       rrect,
-      Paint()
-        ..color = isFocus
-            ? col.withValues(alpha: alpha)
-            : const Color(0xFF141211).withValues(alpha: 0.90 * alpha),
+      Paint()..color = pillBg.withValues(alpha: pillBg.a * alpha),
     );
     canvas.drawRRect(
       rrect,
       Paint()
-        ..color = (isFocus ? Colors.white : col)
-            .withValues(alpha: (isFocus ? 0.95 : 0.85) * alpha)
+        ..color = pillBorder.withValues(alpha: pillBorder.a * alpha)
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.0 * invZoom,
+        ..strokeWidth = (1.0 + 0.45 * fw) * invZoom,
     );
 
-    if (!isFocus) {
+    if (fw < 0.95) {
       canvas.drawCircle(
         Offset(pillRect.left + padX + dotR, pillRect.center.dy),
-        dotR,
-        Paint()..color = col.withValues(alpha: alpha),
+        dotR * (1.0 - 0.5 * fw),
+        Paint()..color = col.withValues(alpha: alpha * (1.0 - fw)),
       );
     }
 
@@ -1469,7 +1611,9 @@ class _AssemblySchemaPainter extends CustomPainter {
       old.ox != ox ||
       old.oy != oy ||
       old.zoom != zoom ||
-      old.hoveredId != hoveredId ||
-      old.pinnedId != pinnedId ||
+      old.fromFocusWeights != fromFocusWeights ||
+      old.toFocusWeights != toFocusWeights ||
+      old.focusT != focusT ||
+      old.anyFocusWeight != anyFocusWeight ||
       old.showGluePoints != showGluePoints;
 }

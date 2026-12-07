@@ -1096,27 +1096,33 @@ class _AssemblySchemaPainter extends CustomPainter {
 
   /// Renders a lower-stack layer piece in muted neutral architectural gray so
   /// the active colored layer sits visibly around/over the already-built stack
-  /// without visual clutter, labels, or competing colors.
+  /// without visual clutter, internal mesh lines, labels, or competing colors.
   void _drawContextCadPieceMm(
     Canvas canvas,
     BlowoutPiece piece, {
     required double mmPerScreenPx,
   }) {
     final path = piece.meshPathMm;
-    canvas.drawPath(
-      path,
-      Paint()
-        ..color = const Color(0xFF9CA3AF).withValues(alpha: 0.16)
-        ..style = PaintingStyle.fill
-        ..isAntiAlias = true,
-    );
+    // Subtle outer hairline drawn UNDER an opaque fill so internal tessellation
+    // triangle edges are 100% hidden while the outer silhouette stays crisp.
     canvas.drawPath(
       path,
       Paint()
         ..color = const Color(0xFFCBD5E1).withValues(alpha: 0.28)
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 0.65 * mmPerScreenPx
+        ..strokeWidth = 1.2 * mmPerScreenPx
         ..strokeJoin = StrokeJoin.round
+        ..isAntiAlias = true,
+    );
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = Color.lerp(
+          const Color(0xFF1A1715),
+          const Color(0xFF9CA3AF),
+          0.20,
+        )!
+        ..style = PaintingStyle.fill
         ..isAntiAlias = true,
     );
   }
@@ -1132,52 +1138,45 @@ class _AssemblySchemaPainter extends CustomPainter {
     final dimFactor = (!hasAnyFocus || isFocus) ? 1.0 : 0.72;
     final path = piece.meshPathMm;
 
-    // Luminous halo glow behind focused real CAD piece
+    // 1. Luminous halo glow behind focused real CAD silhouette
     if (isFocus) {
       canvas.drawPath(
         path,
         Paint()
-          ..color = col.withValues(alpha: 0.65)
+          ..color = col.withValues(alpha: 0.68)
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 5.5 * mmPerScreenPx
+          ..strokeWidth = 6.5 * mmPerScreenPx
           ..strokeJoin = StrokeJoin.round
-          ..maskFilter = MaskFilter.blur(BlurStyle.normal, 4.0 * mmPerScreenPx),
+          ..maskFilter = MaskFilter.blur(BlurStyle.normal, 4.5 * mmPerScreenPx),
       );
     }
 
-    // Crisp dark casing underneath so interlocking adjacent CAD teeth & seams
-    // separate cleanly instead of bleeding together!
+    // 2. Outer contour drawn UNDERNEATH the opaque fill:
+    //    - Focused piece: crisp outer white outline (only outer edge shows!)
+    //    - Normal piece: dark separation casing so adjacent pieces stay crisp
+    //    Because step 3 paints a 100% opaque fill on top, ZERO internal
+    //    triangle tessellation lines ever appear inside the shape!
     canvas.drawPath(
       path,
       Paint()
-        ..color = const Color(0xFF141211).withValues(
-          alpha: isFocus ? 0.95 : 0.85 * dimFactor,
-        )
+        ..color = isFocus
+            ? Colors.white.withValues(alpha: 0.94)
+            : const Color(0xFF141211).withValues(alpha: 0.90)
         ..style = PaintingStyle.stroke
-        ..strokeWidth = (isFocus ? 2.4 : 1.6) * mmPerScreenPx
+        ..strokeWidth = (isFocus ? 2.6 : 1.8) * mmPerScreenPx
         ..strokeJoin = StrokeJoin.round
         ..isAntiAlias = true,
     );
 
-    // Real 3D CAD solid fill highlighted in this piece's own distinct color!
+    // 3. Solid opaque CAD fill on top — completely occludes internal mesh edges
+    final fillColor = isFocus
+        ? col
+        : Color.lerp(const Color(0xFF1A1715), col, 0.90 * dimFactor)!;
     canvas.drawPath(
       path,
       Paint()
-        ..color = col.withValues(alpha: isFocus ? 1.0 : 0.90 * dimFactor)
+        ..color = fillColor
         ..style = PaintingStyle.fill
-        ..isAntiAlias = true,
-    );
-
-    // Subtle crisp bevel edge (or bright white outline when hovered/pinned)
-    canvas.drawPath(
-      path,
-      Paint()
-        ..color = Colors.white.withValues(
-          alpha: isFocus ? 0.90 : 0.20 * dimFactor,
-        )
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = (isFocus ? 1.2 : 0.65) * mmPerScreenPx
-        ..strokeJoin = StrokeJoin.round
         ..isAntiAlias = true,
     );
   }

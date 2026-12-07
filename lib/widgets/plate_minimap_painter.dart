@@ -83,14 +83,19 @@ class PlateMiniMapPainter extends CustomPainter {
         : baseCol;
 
     final normalFill = Paint()
-      ..color = drawCol.withValues(alpha: _hasHighlight ? 0.24 : 0.92)
+      ..color = Color.lerp(
+        const Color(0xFF171615),
+        drawCol,
+        _hasHighlight ? 0.28 : 0.92,
+      )!
       ..style = PaintingStyle.fill
       ..isAntiAlias = true;
-    final normalEdge = Paint()
+    final normalOuterEdge = Paint()
       ..color = Colors.white
-          .withValues(alpha: _hasHighlight ? 0.07 : (lum < 0.08 ? 0.22 : 0.10))
+          .withValues(alpha: _hasHighlight ? 0.12 : (lum < 0.08 ? 0.26 : 0.14))
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 0.4
+      ..strokeWidth = 0.8
+      ..strokeJoin = StrokeJoin.round
       ..isAntiAlias = true;
 
     final hiFill = Paint()
@@ -98,15 +103,17 @@ class PlateMiniMapPainter extends CustomPainter {
       ..style = PaintingStyle.fill
       ..isAntiAlias = true;
     final hiGlow = Paint()
-      ..color = const Color(0xFFFFD166).withValues(alpha: 0.55)
+      ..color = const Color(0xFFFFD166).withValues(alpha: 0.58)
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 3.5
+      ..strokeWidth = 4.0
+      ..strokeJoin = StrokeJoin.round
       ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 4)
       ..isAntiAlias = true;
-    final hiEdge = Paint()
+    final hiOuterEdge = Paint()
       ..color = Colors.white.withValues(alpha: 0.92)
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 0.9
+      ..strokeWidth = 1.6
+      ..strokeJoin = StrokeJoin.round
       ..isAntiAlias = true;
 
     Path buildRangePath(
@@ -177,8 +184,9 @@ class PlateMiniMapPainter extends CustomPainter {
       final hi = isItemHighlighted(i);
       if (!hi) {
         final p = buildRangePath(item, mesh, 0, mesh.triangles.length);
+        // Draw outer edge underneath opaque fill so internal mesh edges stay hidden
+        canvas.drawPath(p, normalOuterEdge);
         canvas.drawPath(p, normalFill);
-        canvas.drawPath(p, normalEdge);
       } else if (highlightComponentIndex != null &&
           i == highlightItemIndex &&
           mesh.componentSlices.length > 1) {
@@ -190,8 +198,8 @@ class PlateMiniMapPainter extends CustomPainter {
             highlightedPaths.add(buildRangePath(item, mesh, start, end));
           } else {
             final p = buildRangePath(item, mesh, start, end);
+            canvas.drawPath(p, normalOuterEdge);
             canvas.drawPath(p, normalFill);
-            canvas.drawPath(p, normalEdge);
           }
         }
       } else {
@@ -200,11 +208,12 @@ class PlateMiniMapPainter extends CustomPainter {
       }
     }
 
-    // Pass 2: Highlight target piece(s) directly with glow & crisp fill.
+    // Pass 2: Highlight target piece(s) cleanly — glow & outer edge underneath,
+    // opaque fill on top so ZERO internal triangle wireframe lines show!
     for (final path in highlightedPaths) {
       canvas.drawPath(path, hiGlow);
+      canvas.drawPath(path, hiOuterEdge);
       canvas.drawPath(path, hiFill);
-      canvas.drawPath(path, hiEdge);
     }
 
     canvas.restore();

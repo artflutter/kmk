@@ -6,6 +6,7 @@ import 'package:kmk/engine/assembly_blowout_builder.dart';
 import 'package:kmk/engine/kumiko_grid.dart';
 import 'package:kmk/engine/makerworld_automator.dart';
 import 'package:kmk/engine/panel_calculator.dart';
+import 'package:kmk/engine/threemf_exporter.dart';
 import 'package:kmk/models/kumiko_project.dart';
 
 void main() {
@@ -203,5 +204,241 @@ void main() {
       p11Pieces.map((p) => p.componentIndex).toSet(),
       equals({0, 1, 2, 3, 4, 5}),
     );
+  });
+
+  test('Outer borders & structural frames connect end-to-end with 0 gap & 0 overlap across Small 5x4, 5x5, 6x6, 7x7, 8x8 and Medium 8x8, 12x14, 16x14 (including shuffled plate order)', () {
+    void verifyPerimeterInvariants({
+      required PanelConfig config,
+      required Uint8List frameBytes,
+      required String label,
+      bool reversePlates = false,
+    }) {
+      final grid = KumikoGrid.fromConfig(config);
+      final project = KumikoProject(
+        id: 'perim_$label',
+        name: 'Perim $label',
+        createdAt: DateTime(2026),
+        updatedAt: DateTime(2026),
+        config: config,
+      );
+      final calc = PanelCalculator.calculate(config, const {});
+      var res = MakerWorldAutomator.compile(
+        project: project,
+        frameTemplateBytes: frameBytes,
+        insertsTemplateBytes: bytesInserts,
+        encodeZip: false,
+      );
+      if (reversePlates) {
+        final reversed = [
+          for (final pl in res.plates.reversed)
+            BuildPlatePlan(
+              plateId: pl.plateId,
+              name: pl.name,
+              category: pl.category,
+              filamentColor: pl.filamentColor,
+              filamentName: pl.filamentName,
+              settings: pl.settings,
+              items: pl.items.reversed.toList(),
+            ),
+        ];
+        res = ThreeMfExportResult(
+          bytes: res.bytes,
+          plates: reversed,
+          meshes: res.meshes,
+          bedSizeMm: res.bedSizeMm,
+          filamentHexes: res.filamentHexes,
+          totalObjectInstances: res.totalObjectInstances,
+          uniqueMeshCount: res.uniqueMeshCount,
+        );
+      }
+
+      final plan = AssemblyBlowoutBuilder.build(
+        project: project,
+        grid: grid,
+        calc: calc,
+        exportResult: res,
+      );
+
+      final frontOuter = plan.piecesForLayer(AssemblyLayerFilter.outerFrame);
+
+      // Helper to verify an edge's contiguous intervals [start .. end]
+      void checkBorderEdge({
+        required String edgeName,
+        required double startCoord,
+        required double endCoord,
+        required List<(double, double)> railIntervals,
+      }) {
+        final sorted = List<(double, double)>.from(railIntervals)
+          ..sort((a, b) => a.$1.compareTo(b.$1));
+        if (sorted.isEmpty) {
+          expect(
+            (endCoord - startCoord).abs(),
+            lessThanOrEqualTo(0.5),
+            reason: '$label $edgeName border gap without rails: $startCoord..$endCoord',
+          );
+          return;
+        }
+        expect(
+          (sorted.first.$1 - startCoord).abs(),
+          lessThanOrEqualTo(0.5),
+          reason: '$label $edgeName first border rail start mismatch (${sorted.first.$1} vs $startCoord)',
+        );
+        for (var i = 0; i + 1 < sorted.length; i++) {
+          expect(
+            (sorted[i + 1].$1 - sorted[i].$2).abs(),
+            lessThanOrEqualTo(0.5),
+            reason: '$label $edgeName border rails $i..${i + 1} gap/overlap (${sorted[i].$2} vs ${sorted[i + 1].$1})',
+          );
+        }
+        expect(
+          (sorted.last.$2 - endCoord).abs(),
+          lessThanOrEqualTo(0.5),
+          reason: '$label $edgeName last border rail end mismatch (${sorted.last.$2} vs $endCoord)',
+        );
+      }
+
+      BlowoutPiece cornerBy(BlowoutPartRole role, BlowoutSide side) =>
+          frontOuter.firstWhere((p) => p.role == role && p.side == side);
+
+      final tlB = cornerBy(BlowoutPartRole.cornerBorder, BlowoutSide.topLeft).assembledBoundsMm;
+      final trB = cornerBy(BlowoutPartRole.cornerBorder, BlowoutSide.topRight).assembledBoundsMm;
+      final blB = cornerBy(BlowoutPartRole.cornerBorder, BlowoutSide.bottomLeft).assembledBoundsMm;
+      final brB = cornerBy(BlowoutPartRole.cornerBorder, BlowoutSide.bottomRight).assembledBoundsMm;
+
+      final leftVB = frontOuter
+          .where((p) => p.role == BlowoutPartRole.vertBorder && p.side == BlowoutSide.left)
+          .map((p) => (p.assembledBoundsMm.top, p.assembledBoundsMm.bottom))
+          .toList();
+      final rightVB = frontOuter
+          .where((p) => p.role == BlowoutPartRole.vertBorder && p.side == BlowoutSide.right)
+          .map((p) => (p.assembledBoundsMm.top, p.assembledBoundsMm.bottom))
+          .toList();
+      final topHB = frontOuter
+          .where((p) => p.role == BlowoutPartRole.horizBorder && p.side == BlowoutSide.top)
+          .map((p) => (p.assembledBoundsMm.left, p.assembledBoundsMm.right))
+          .toList();
+      final botHB = frontOuter
+          .where((p) => p.role == BlowoutPartRole.horizBorder && p.side == BlowoutSide.bottom)
+          .map((p) => (p.assembledBoundsMm.left, p.assembledBoundsMm.right))
+          .toList();
+
+      checkBorderEdge(edgeName: 'Left', startCoord: tlB.bottom, endCoord: blB.top, railIntervals: leftVB);
+      checkBorderEdge(edgeName: 'Right', startCoord: trB.bottom, endCoord: brB.top, railIntervals: rightVB);
+      checkBorderEdge(edgeName: 'Top', startCoord: tlB.right, endCoord: trB.left, railIntervals: topHB);
+      checkBorderEdge(edgeName: 'Bottom', startCoord: blB.right, endCoord: brB.left, railIntervals: botHB);
+
+      // Structural frame mating datum checks (1.6915mm corner miter overhang)
+      const frameOverhang = 1.6915;
+      final tlF = cornerBy(BlowoutPartRole.cornerFrame, BlowoutSide.topLeft).assembledBoundsMm;
+      final trF = cornerBy(BlowoutPartRole.cornerFrame, BlowoutSide.topRight).assembledBoundsMm;
+      final blF = cornerBy(BlowoutPartRole.cornerFrame, BlowoutSide.bottomLeft).assembledBoundsMm;
+      final brF = cornerBy(BlowoutPartRole.cornerFrame, BlowoutSide.bottomRight).assembledBoundsMm;
+
+      void checkFrameEdge({
+        required String edgeName,
+        required double startDatum,
+        required double endDatum,
+        required List<(double, double)> railIntervals,
+      }) {
+        final sorted = List<(double, double)>.from(railIntervals)
+          ..sort((a, b) => a.$1.compareTo(b.$1));
+        if (sorted.isEmpty) {
+          expect(
+            (endDatum - startDatum).abs(),
+            lessThanOrEqualTo(0.8),
+            reason: '$label $edgeName frame datum gap without rails: $startDatum..$endDatum',
+          );
+          return;
+        }
+        expect(
+          (sorted.first.$1 - startDatum).abs(),
+          lessThanOrEqualTo(0.8),
+          reason: '$label $edgeName first frame rail mismatch (${sorted.first.$1} vs $startDatum)',
+        );
+        for (var i = 0; i + 1 < sorted.length; i++) {
+          expect(
+            (sorted[i + 1].$1 - sorted[i].$2).abs(),
+            lessThanOrEqualTo(0.8),
+            reason: '$label $edgeName frame rails $i..${i + 1} gap/overlap',
+          );
+        }
+        expect(
+          (sorted.last.$2 - endDatum).abs(),
+          lessThanOrEqualTo(0.8),
+          reason: '$label $edgeName last frame rail mismatch (${sorted.last.$2} vs $endDatum)',
+        );
+      }
+
+      final leftVF = frontOuter
+          .where((p) => p.role == BlowoutPartRole.vertFrame && p.side == BlowoutSide.left)
+          .map((p) => (p.assembledBoundsMm.top, p.assembledBoundsMm.bottom))
+          .toList();
+      final rightVF = frontOuter
+          .where((p) => p.role == BlowoutPartRole.vertFrame && p.side == BlowoutSide.right)
+          .map((p) => (p.assembledBoundsMm.top, p.assembledBoundsMm.bottom))
+          .toList();
+      final topHF = frontOuter
+          .where((p) => p.role == BlowoutPartRole.horizFrame && p.side == BlowoutSide.top)
+          .map((p) => (p.assembledBoundsMm.left, p.assembledBoundsMm.right))
+          .toList();
+      final botHF = frontOuter
+          .where((p) => p.role == BlowoutPartRole.horizFrame && p.side == BlowoutSide.bottom)
+          .map((p) => (p.assembledBoundsMm.left, p.assembledBoundsMm.right))
+          .toList();
+
+      checkFrameEdge(
+        edgeName: 'Left',
+        startDatum: tlF.bottom - frameOverhang,
+        endDatum: blF.top + frameOverhang,
+        railIntervals: leftVF,
+      );
+      checkFrameEdge(
+        edgeName: 'Right',
+        startDatum: trF.bottom - frameOverhang,
+        endDatum: brF.top + frameOverhang,
+        railIntervals: rightVF,
+      );
+      checkFrameEdge(
+        edgeName: 'Top',
+        startDatum: tlF.right - frameOverhang,
+        endDatum: trF.left + frameOverhang,
+        railIntervals: topHF,
+      );
+      checkFrameEdge(
+        edgeName: 'Bottom',
+        startDatum: blF.right - frameOverhang,
+        endDatum: brF.left + frameOverhang,
+        railIntervals: botHF,
+      );
+    }
+
+    for (final (w, h) in const [(5, 4), (5, 5), (6, 6), (7, 7), (8, 8)]) {
+      final cfg = PanelConfig(
+        widthTriangles: w,
+        heightTriangles: h,
+        bedPreset: PrinterBedPreset.small180,
+      );
+      verifyPerimeterInvariants(config: cfg, frameBytes: bytes180, label: 'Small_${w}x$h');
+      verifyPerimeterInvariants(
+        config: cfg,
+        frameBytes: bytes180,
+        label: 'Small_${w}x${h}_rev',
+        reversePlates: true,
+      );
+    }
+    for (final (w, h) in const [(8, 8), (12, 14), (16, 14)]) {
+      final cfg = PanelConfig(
+        widthTriangles: w,
+        heightTriangles: h,
+        bedPreset: PrinterBedPreset.medium250,
+      );
+      verifyPerimeterInvariants(config: cfg, frameBytes: bytes250, label: 'Medium_${w}x$h');
+      verifyPerimeterInvariants(
+        config: cfg,
+        frameBytes: bytes250,
+        label: 'Medium_${w}x${h}_rev',
+        reversePlates: true,
+      );
+    }
   });
 }

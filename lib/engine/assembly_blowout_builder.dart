@@ -928,6 +928,116 @@ class AssemblyBlowoutBuilder {
     );
   }
 
+  /// Exact bounded subset-sum partition of straight perimeter rails/bars into
+  /// two opposite edges ([targetA] vs [targetB]) using nominal CAD lengths.
+  ///
+  /// Completely order-independent: packing order or shuffled plate lists always
+  /// produce an exact length-matched assignment (`sumA ≈ targetA`, `sumB ≈ targetB`).
+  /// Among equally exact solutions, prefers pieces whose source plate matches
+  /// the preferred side (-1 = side A, +1 = side B).
+  static ({List<T> sideA, List<T> sideB}) _partitionRailsByExactSpan<T>({
+    required List<T> items,
+    required double Function(T item) lengthOf,
+    required double targetA,
+    required double targetB,
+    int Function(T item)? preferredSide,
+  }) {
+    if (items.isEmpty) {
+      return (sideA: <T>[], sideB: <T>[]);
+    }
+    if (targetA <= 0.5 && targetB > 0.5) {
+      return (sideA: <T>[], sideB: List<T>.from(items));
+    }
+    if (targetB <= 0.5 && targetA > 0.5) {
+      return (sideA: List<T>.from(items), sideB: <T>[]);
+    }
+
+    final n = items.length;
+    final lengths = [for (final it in items) lengthOf(it)];
+    final prefs = [for (final it in items) preferredSide?.call(it) ?? 0];
+    final totalLen = lengths.fold<double>(0.0, (a, b) => a + b);
+
+    // Quantize lengths to 0.5mm units for exact bounded subset-sum DP
+    const unitMm = 0.5;
+    final qLens = [for (final l in lengths) (l / unitMm).round()];
+    final maxUnits = qLens.fold<int>(0, (a, b) => a + b);
+
+    // dp[i][u] = best preference score achievable with first i items summing to u
+    // Track choice bit via parent table for deterministic reconstruction.
+    const negInf = -1000000000;
+    final dp = List.generate(n + 1, (_) => Int32List(maxUnits + 1)..fillRange(0, maxUnits + 1, negInf));
+    final take = List.generate(n + 1, (_) => Uint8List(maxUnits + 1));
+    dp[0][0] = 0;
+
+    for (var i = 0; i < n; i++) {
+      final w = qLens[i];
+      final prefA = -prefs[i]; // +1 if prefers A, -1 if prefers B
+      final prefB = prefs[i];  // +1 if prefers B, -1 if prefers A
+      final prev = dp[i];
+      final cur = dp[i + 1];
+      final chosen = take[i + 1];
+
+      for (var u = 0; u <= maxUnits; u++) {
+        final base = prev[u];
+        if (base == negInf) continue;
+
+        // Option 1: assign item i to side B
+        final scoreB = base + prefB;
+        if (scoreB > cur[u]) {
+          cur[u] = scoreB;
+          chosen[u] = 0;
+        }
+
+        // Option 2: assign item i to side A
+        final nu = u + w;
+        if (nu <= maxUnits) {
+          final scoreA = base + prefA;
+          if (scoreA > cur[nu]) {
+            cur[nu] = scoreA;
+            chosen[nu] = 1;
+          }
+        }
+      }
+    }
+
+    // Pick reachable sum u minimizing exact gap error |sumA - targetA| + |sumB - targetB|,
+    // breaking ties within 0.6mm tolerance by preference score.
+    var bestU = 0;
+    var bestErr = double.infinity;
+    var bestPref = negInf;
+    final last = dp[n];
+
+    for (var u = 0; u <= maxUnits; u++) {
+      if (last[u] == negInf) continue;
+      final sumA = u * unitMm;
+      final sumB = totalLen - sumA;
+      final err = (sumA - targetA).abs() + (sumB - targetB).abs();
+      final isBetter = err < bestErr - 0.6 ||
+          ((err - bestErr).abs() <= 0.6 && last[u] > bestPref);
+      if (isBetter) {
+        bestErr = err;
+        bestPref = last[u];
+        bestU = u;
+      }
+    }
+
+    final sideA = <T>[];
+    final sideB = <T>[];
+    var curU = bestU;
+    for (var i = n - 1; i >= 0; i--) {
+      if (take[i + 1][curU] == 1) {
+        sideA.add(items[i]);
+        curU -= qLens[i];
+      } else {
+        sideB.add(items[i]);
+      }
+    }
+    return (
+      sideA: sideA.reversed.toList(),
+      sideB: sideB.reversed.toList(),
+    );
+  }
+
   static AssemblyBlowoutPlan build({
     required KumikoProject project,
     required KumikoGrid grid,
@@ -1528,6 +1638,11 @@ class AssemblyBlowoutBuilder {
     }
 
     // 3c. Straight Horizontal Frame Rails & Border Bars
+    // Structural corner frames extend 1.6915mm past each nominal mating datum
+    // (3.383mm total miter overlap when corners meet directly); plain outer
+    // borders have 0.0mm overhang and butt flush at exact bounding-box edges.
+    const frameDatumOverhangMm = 1.6915;
+
     void emitHorizRails(
       List<_RawPhysicalPart> list, {
       required bool isBorder,
@@ -1536,36 +1651,83 @@ class AssemblyBlowoutBuilder {
       required String hint,
     }) {
       if (list.isEmpty) return;
-      final topList = <_RawPhysicalPart>[];
-      final botList = <_RawPhysicalPart>[];
-      for (var i = 0; i < list.length; i++) {
-        (i.isEven ? topList : botList).add(list[i]);
-      }
+      final overhang = isBorder ? 0.0 : frameDatumOverhangMm;
+      final boundsMap = isBorder ? cornerBorderBounds : cornerFrameBounds;
 
-      void emitEdge(List<_RawPhysicalPart> edgeParts, bool isTop) {
+      final topStart =
+          (boundsMap[BlowoutSide.topLeft]?.right ?? (isBorder ? outerLeft : frameLeft)) -
+              overhang;
+      final topEnd =
+          (boundsMap[BlowoutSide.topRight]?.left ?? (isBorder ? outerRight : frameRight)) +
+              overhang;
+      final botStart =
+          (boundsMap[BlowoutSide.bottomLeft]?.right ?? (isBorder ? outerLeft : frameLeft)) -
+              overhang;
+      final botEnd =
+          (boundsMap[BlowoutSide.bottomRight]?.left ?? (isBorder ? outerRight : frameRight)) +
+              overhang;
+
+      final topGap = math.max(0.0, topEnd - topStart);
+      final botGap = math.max(0.0, botEnd - botStart);
+
+      final partitioned = _partitionRailsByExactSpan<_RawPhysicalPart>(
+        items: list,
+        lengthOf: (rp) => math.max(rp.widthMm, rp.depthMm),
+        targetA: topGap,
+        targetB: botGap,
+        preferredSide: (rp) {
+          if (rp.sourcePlateId == 3 || rp.sourcePlateId == 5) return -1;
+          if (rp.sourcePlateId == 8 || rp.sourcePlateId == 10) return 1;
+          return 0;
+        },
+      );
+
+      void emitEdge(
+        List<_RawPhysicalPart> edgeParts,
+        bool isTop,
+        double startDatum,
+        double endDatum,
+      ) {
         if (edgeParts.isEmpty) return;
         final side = isTop ? BlowoutSide.top : BlowoutSide.bottom;
-        final leftRect = (isBorder ? cornerBorderBounds : cornerFrameBounds)[
-            isTop ? BlowoutSide.topLeft : BlowoutSide.bottomLeft];
-        final rightRect = (isBorder ? cornerBorderBounds : cornerFrameBounds)[
-            isTop ? BlowoutSide.topRight : BlowoutSide.bottomRight];
-        final spanStart =
-            leftRect?.right ?? (isBorder ? outerLeft : frameLeft);
-        final spanEnd =
-            rightRect?.left ?? (isBorder ? outerRight : frameRight);
-        final spanW = math.max(20.0, spanEnd - spanStart);
 
-        for (var i = 0; i < edgeParts.length; i++) {
-          final rp = edgeParts[i];
-          final base = projectedFor(rp.meshKey, rp.componentIndex);
-          final oriented = _orientEdgePiece(
-            base: base,
-            side: side,
-            mirrorX: isBorder,
-          );
+        // Deterministic ordering: full-length P11 bars first, shorter end bars last
+        final ordered = List<_RawPhysicalPart>.from(edgeParts)
+          ..sort((a, b) {
+            final lenCmp = math
+                .max(b.widthMm, b.depthMm)
+                .compareTo(math.max(a.widthMm, a.depthMm));
+            if (lenCmp != 0) return lenCmp;
+            final spCmp = a.sourcePlateId.compareTo(b.sourcePlateId);
+            if (spCmp != 0) return spCmp;
+            return a.itemIndex.compareTo(b.itemIndex);
+          });
+
+        final orientedItems = [
+          for (final rp in ordered)
+            (
+              rp: rp,
+              oriented: _orientEdgePiece(
+                base: projectedFor(rp.meshKey, rp.componentIndex),
+                side: side,
+                mirrorX: isBorder,
+              ),
+            ),
+        ];
+
+        final totalSpan = orientedItems.fold<double>(
+          0.0,
+          (sum, it) => sum + it.oriented.mesh.width,
+        );
+        final availSpan = endDatum - startDatum;
+        var cursorX = startDatum + (availSpan - totalSpan) * 0.5;
+
+        for (var i = 0; i < orientedItems.length; i++) {
+          final rp = orientedItems[i].rp;
+          final oriented = orientedItems[i].oriented;
           final m = oriented.mesh;
-          final slotCx = spanStart + spanW * ((i + 0.5) / edgeParts.length);
-          final left = slotCx - m.width * 0.5;
+          final left = cursorX;
+          cursorX += m.width;
           final top = isTop
               ? (isBorder ? outerTop : frameTop)
               : ((isBorder ? outerBottom : frameBottom) - m.height);
@@ -1573,7 +1735,7 @@ class AssemblyBlowoutBuilder {
           pieces.add(makePiece(
             id: 'outer_h_${pieceSeq++}',
             title:
-                '${isTop ? "Top" : "Bottom"} $roleTitle${edgeParts.length > 1 ? " (${i + 1}/${edgeParts.length})" : ""}',
+                '${isTop ? "Top" : "Bottom"} $roleTitle${orientedItems.length > 1 ? " (${i + 1}/${orientedItems.length})" : ""}',
             shortLabel: shortLabel,
             orientationHint: hint,
             rp: rp,
@@ -1584,13 +1746,13 @@ class AssemblyBlowoutBuilder {
             rotStepsCw: oriented.rotStepsCw,
             mirrorX: oriented.mirrorX,
             stripIndex: i,
-            stripCount: edgeParts.length,
+            stripCount: orientedItems.length,
           ));
         }
       }
 
-      emitEdge(topList, true);
-      emitEdge(botList, false);
+      emitEdge(partitioned.sideA, true, topStart, topEnd);
+      emitEdge(partitioned.sideB, false, botStart, botEnd);
     }
 
     emitHorizRails(
@@ -1609,6 +1771,8 @@ class AssemblyBlowoutBuilder {
     );
 
     // 3d. Straight Vertical Frame Rails & Border Bars
+    // Assigns rails to Left vs Right by exact subset-sum matching to the true
+    // corner-to-corner mating gaps, then packs them cumulatively end-to-end!
     void emitVertRails(
       List<_RawPhysicalPart> list, {
       required bool isBorder,
@@ -1617,48 +1781,84 @@ class AssemblyBlowoutBuilder {
       required String hint,
     }) {
       if (list.isEmpty) return;
-      final leftList = <_RawPhysicalPart>[];
-      final rightList = <_RawPhysicalPart>[];
-      for (var i = 0; i < list.length; i++) {
-        final rp = list[i];
-        // Respect corner-plate provenance when a vertical frame rail was bundled on a side plate
-        if (rp.sourcePlateId == 5 || rp.sourcePlateId == 8) {
-          rightList.add(rp);
-        } else if (rp.sourcePlateId == 3 || rp.sourcePlateId == 10) {
-          if (leftList.length <= rightList.length) {
-            leftList.add(rp);
-          } else {
-            rightList.add(rp);
-          }
-        } else {
-          (leftList.length <= rightList.length ? leftList : rightList).add(rp);
-        }
-      }
+      final overhang = isBorder ? 0.0 : frameDatumOverhangMm;
+      final boundsMap = isBorder ? cornerBorderBounds : cornerFrameBounds;
 
-      void emitSide(List<_RawPhysicalPart> sideParts, bool isLeft) {
+      final leftStart =
+          (boundsMap[BlowoutSide.topLeft]?.bottom ?? (isBorder ? outerTop : frameTop)) -
+              overhang;
+      final leftEnd =
+          (boundsMap[BlowoutSide.bottomLeft]?.top ?? (isBorder ? outerBottom : frameBottom)) +
+              overhang;
+      final rightStart =
+          (boundsMap[BlowoutSide.topRight]?.bottom ?? (isBorder ? outerTop : frameTop)) -
+              overhang;
+      final rightEnd =
+          (boundsMap[BlowoutSide.bottomRight]?.top ?? (isBorder ? outerBottom : frameBottom)) +
+              overhang;
+
+      final leftGap = math.max(0.0, leftEnd - leftStart);
+      final rightGap = math.max(0.0, rightEnd - rightStart);
+
+      final partitioned = _partitionRailsByExactSpan<_RawPhysicalPart>(
+        items: list,
+        lengthOf: (rp) => math.max(rp.widthMm, rp.depthMm),
+        targetA: leftGap,
+        targetB: rightGap,
+        preferredSide: (rp) {
+          if (rp.sourcePlateId == 3 || rp.sourcePlateId == 10) return -1;
+          if (rp.sourcePlateId == 5 || rp.sourcePlateId == 8) return 1;
+          return 0;
+        },
+      );
+
+      void emitSide(
+        List<_RawPhysicalPart> sideParts,
+        bool isLeft,
+        double startDatum,
+        double endDatum,
+      ) {
         if (sideParts.isEmpty) return;
         final side = isLeft ? BlowoutSide.left : BlowoutSide.right;
-        final topRect = (isBorder ? cornerBorderBounds : cornerFrameBounds)[
-            isLeft ? BlowoutSide.topLeft : BlowoutSide.topRight];
-        final botRect = (isBorder ? cornerBorderBounds : cornerFrameBounds)[
-            isLeft ? BlowoutSide.bottomLeft : BlowoutSide.bottomRight];
-        final spanStart =
-            topRect?.bottom ?? (isBorder ? outerTop : frameTop);
-        final spanEnd =
-            botRect?.top ?? (isBorder ? outerBottom : frameBottom);
-        final spanH = math.max(20.0, spanEnd - spanStart);
 
-        for (var i = 0; i < sideParts.length; i++) {
-          final rp = sideParts[i];
-          final base = projectedFor(rp.meshKey, rp.componentIndex);
-          final oriented = _orientEdgePiece(
-            base: base,
-            side: side,
-            mirrorX: isBorder,
-          );
+        // Deterministic ordering: full-length P12/P13 rails on top, shorter
+        // bottom-supplemental rails adjacent to BL/BR corner!
+        final ordered = List<_RawPhysicalPart>.from(sideParts)
+          ..sort((a, b) {
+            final lenCmp = math
+                .max(b.widthMm, b.depthMm)
+                .compareTo(math.max(a.widthMm, a.depthMm));
+            if (lenCmp != 0) return lenCmp;
+            final spCmp = a.sourcePlateId.compareTo(b.sourcePlateId);
+            if (spCmp != 0) return spCmp;
+            return a.itemIndex.compareTo(b.itemIndex);
+          });
+
+        final orientedItems = [
+          for (final rp in ordered)
+            (
+              rp: rp,
+              oriented: _orientEdgePiece(
+                base: projectedFor(rp.meshKey, rp.componentIndex),
+                side: side,
+                mirrorX: isBorder,
+              ),
+            ),
+        ];
+
+        final totalSpan = orientedItems.fold<double>(
+          0.0,
+          (sum, it) => sum + it.oriented.mesh.height,
+        );
+        final availSpan = endDatum - startDatum;
+        var cursorY = startDatum + (availSpan - totalSpan) * 0.5;
+
+        for (var i = 0; i < orientedItems.length; i++) {
+          final rp = orientedItems[i].rp;
+          final oriented = orientedItems[i].oriented;
           final m = oriented.mesh;
-          final slotCy = spanStart + spanH * ((i + 0.5) / sideParts.length);
-          final top = slotCy - m.height * 0.5;
+          final top = cursorY;
+          cursorY += m.height;
           final left = isLeft
               ? (isBorder ? outerLeft : frameLeft)
               : ((isBorder ? outerRight : frameRight) - m.width);
@@ -1670,7 +1870,7 @@ class AssemblyBlowoutBuilder {
           pieces.add(makePiece(
             id: 'outer_v_${pieceSeq++}',
             title:
-                '${isLeft ? "Left" : "Right"} $roleTitle${sideParts.length > 1 ? " (${i + 1}/${sideParts.length})" : ""}',
+                '${isLeft ? "Left" : "Right"} $roleTitle${orientedItems.length > 1 ? " (${i + 1}/${orientedItems.length})" : ""}',
             shortLabel: shortLabel,
             orientationHint: hint,
             rp: rp,
@@ -1682,13 +1882,13 @@ class AssemblyBlowoutBuilder {
             mirrorX: oriented.mirrorX,
             preferredLocalLabel: prefLabel,
             stripIndex: i,
-            stripCount: sideParts.length,
+            stripCount: orientedItems.length,
           ));
         }
       }
 
-      emitSide(leftList, true);
-      emitSide(rightList, false);
+      emitSide(partitioned.sideA, true, leftStart, leftEnd);
+      emitSide(partitioned.sideB, false, rightStart, rightEnd);
     }
 
     emitVertRails(

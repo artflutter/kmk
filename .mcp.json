@@ -86,6 +86,21 @@
         "@xctrace-analyzer/mcp-server@0.1.7"
       ],
       "env": {}
+    },
+    "vscode-browser": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "${HOME}/.integrated-browser-mcp/mcp-server.mjs"
+      ],
+      "env": {}
+    },
+    "vscode": {
+      "type": "http",
+      "url": "${VSCODE_MCP_URL:-http://host.docker.internal:9876/mcp}",
+      "headers": {
+        "Authorization": "Bearer ${VSCODE_MCP_TOKEN:-}"
+      }
     }
   }
 }

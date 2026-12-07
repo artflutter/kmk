@@ -617,6 +617,15 @@ class _DesignerScreenState extends State<DesignerScreen> {
                         showSubpanelOverlay: ctrl.showSubpanelOverlay,
                         showCornerHoverGuide:
                             ctrl.toolMode == DesignerToolMode.paint,
+                        previewPatternId: ctrl.activePatternId,
+                        previewColor: ctrl.activeColor,
+                        previewMirrored: ctrl.activeMirrored,
+                        previewMirrorX:
+                            ctrl.symmetryMode == SymmetryMode.horizontal ||
+                                ctrl.symmetryMode == SymmetryMode.fourWay,
+                        previewMirrorY:
+                            ctrl.symmetryMode == SymmetryMode.vertical ||
+                                ctrl.symmetryMode == SymmetryMode.fourWay,
                         onCellInteract: (
                           cell, {
                           required clickMm,

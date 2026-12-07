@@ -23,6 +23,11 @@ class KumikoPanelCanvas extends StatefulWidget {
   final bool showGluePoints;
   final bool interactive;
   final bool showCornerHoverGuide;
+  final String? previewPatternId;
+  final Color? previewColor;
+  final bool previewMirrored;
+  final bool previewMirrorX;
+  final bool previewMirrorY;
   final String? highlightPatternId;
   final String? highlightColorHex;
   final void Function(
@@ -45,6 +50,11 @@ class KumikoPanelCanvas extends StatefulWidget {
     this.showGluePoints = false,
     this.interactive = true,
     this.showCornerHoverGuide = false,
+    this.previewPatternId,
+    this.previewColor,
+    this.previewMirrored = false,
+    this.previewMirrorX = false,
+    this.previewMirrorY = false,
     this.highlightPatternId,
     this.highlightColorHex,
     this.onCellInteract,
@@ -64,6 +74,7 @@ class _KumikoPanelCanvasState extends State<KumikoPanelCanvas> {
   bool? _dragSelectState;
   String? _hoverCellKey;
   int? _hoverRotation;
+  Offset? _hoverMm;
   Duration? _currentPointerDownTime;
   Duration? _lastTapTime;
   String? _lastTapCellKey;
@@ -96,7 +107,10 @@ class _KumikoPanelCanvasState extends State<KumikoPanelCanvas> {
       setState(() {
         _hoverCellKey = nextKey;
         _hoverRotation = nextRot;
+        _hoverMm = hit != null ? mm : null;
       });
+    } else if (hit != null) {
+      _hoverMm = mm;
     }
   }
 
@@ -200,6 +214,12 @@ class _KumikoPanelCanvasState extends State<KumikoPanelCanvas> {
             highlightColorHex: widget.highlightColorHex,
             hoverCellKey: widget.showCornerHoverGuide ? _hoverCellKey : null,
             hoverRotation: widget.showCornerHoverGuide ? _hoverRotation : null,
+            hoverMm: widget.showCornerHoverGuide ? _hoverMm : null,
+            previewPatternId: widget.previewPatternId,
+            previewColor: widget.previewColor,
+            previewMirrored: widget.previewMirrored,
+            previewMirrorX: widget.previewMirrorX,
+            previewMirrorY: widget.previewMirrorY,
           ),
         );
 
@@ -212,6 +232,7 @@ class _KumikoPanelCanvasState extends State<KumikoPanelCanvas> {
               setState(() {
                 _hoverCellKey = null;
                 _hoverRotation = null;
+                _hoverMm = null;
               });
             }
           },
@@ -266,6 +287,12 @@ class _KumikoPanelPainter extends CustomPainter {
   final String? highlightColorHex;
   final String? hoverCellKey;
   final int? hoverRotation;
+  final Offset? hoverMm;
+  final String? previewPatternId;
+  final Color? previewColor;
+  final bool previewMirrored;
+  final bool previewMirrorX;
+  final bool previewMirrorY;
 
   _KumikoPanelPainter({
     required this.grid,
@@ -279,6 +306,12 @@ class _KumikoPanelPainter extends CustomPainter {
     required this.highlightColorHex,
     this.hoverCellKey,
     this.hoverRotation,
+    this.hoverMm,
+    this.previewPatternId,
+    this.previewColor,
+    this.previewMirrored = false,
+    this.previewMirrorX = false,
+    this.previewMirrorY = false,
   });
 
   @override
@@ -536,38 +569,96 @@ class _KumikoPanelPainter extends CustomPainter {
       }
     }
 
-    // 7. Live Corner-Orientation Hover Guide (shows which corner the infill will aim at!)
+    // 7. Live Full-Shape Hover Projection (projects the exact rotated/mirrored
+    //    pattern into the hovered triangle & any active symmetry twins!)
     if (hoverCellKey != null && hoverRotation != null) {
-      final cell = grid.cellByKey[hoverCellKey];
-      if (cell != null) {
-        final corner = cell.cornerForRotation(hoverRotation!);
-        final dir = corner - cell.centroid;
-        final insetCorner = cell.centroid + dir * 0.72;
-        final triPath = Path()
-          ..moveTo(cell.outlineVertices[0].dx, cell.outlineVertices[0].dy)
-          ..lineTo(cell.outlineVertices[1].dx, cell.outlineVertices[1].dy)
-          ..lineTo(cell.outlineVertices[2].dx, cell.outlineVertices[2].dy)
-          ..close();
-        canvas.drawPath(
-          triPath,
-          Paint()
-            ..color = const Color(0xFFFFD166).withValues(alpha: 0.75)
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = gridStrokeW * 0.7,
-        );
-        canvas.drawLine(
-          cell.centroid,
-          insetCorner,
-          Paint()
-            ..color = const Color(0xFFFFD166).withValues(alpha: 0.85)
-            ..strokeWidth = gridStrokeW * 0.65
-            ..strokeCap = StrokeCap.round,
-        );
-        canvas.drawCircle(
-          insetCorner,
-          gridStrokeW * 1.25,
-          Paint()..color = const Color(0xFFFFD166),
-        );
+      final hoveredCell = grid.cellByKey[hoverCellKey];
+      if (hoveredCell != null) {
+        final targets = (previewMirrorX || previewMirrorY) && hoverMm != null
+            ? grid.symmetricTargets(
+                hoveredCell,
+                hoverMm!,
+                mirrorHorizontal: previewMirrorX,
+                mirrorVertical: previewMirrorY,
+              )
+            : [(cell: hoveredCell, mirroredPoint: hoveredCell.cornerForRotation(hoverRotation!))];
+
+        final pat = previewPatternId != null
+            ? kKumikoPatternById[previewPatternId]
+            : null;
+        final isClearMode = previewPatternId == 'empty';
+        final ghostColor =
+            (previewColor ?? const Color(0xFFFFD166)).withValues(alpha: 0.88);
+        final outlineColor = isClearMode
+            ? const Color(0xFFFF7043).withValues(alpha: 0.85)
+            : const Color(0xFFFFD166).withValues(alpha: 0.85);
+
+        for (final t in targets) {
+          final cell = t.cell;
+          final rot = t.cell.key == hoveredCell.key
+              ? hoverRotation!
+              : cell.rotationForPoint(t.mirroredPoint);
+          final triPath = Path()
+            ..moveTo(cell.outlineVertices[0].dx, cell.outlineVertices[0].dy)
+            ..lineTo(cell.outlineVertices[1].dx, cell.outlineVertices[1].dy)
+            ..lineTo(cell.outlineVertices[2].dx, cell.outlineVertices[2].dy)
+            ..close();
+
+          final design = cells[cell.key];
+          final bgCol = backlightPreview
+              ? Color.lerp(
+                  design?.bgColor ?? cfg.defaultBgColor,
+                  const Color(0xFFFFF1D0),
+                  0.72,
+                )!
+              : (design?.bgColor ?? cfg.defaultBgColor);
+
+          canvas.save();
+          canvas.clipPath(triPath);
+          // Softly veil any existing pattern underneath so the projected shape reads cleanly
+          canvas.drawPath(
+            triPath,
+            Paint()..color = bgCol.withValues(alpha: isClearMode ? 0.82 : 0.72),
+          );
+
+          if (!isClearMode && pat != null && !pat.isEmpty) {
+            final pieces = KumikoGrid.transformedCanonicalPieces(
+              pat,
+              rotationSteps: rot,
+              mirrored: previewMirrored,
+              halfKind: cell.halfKind,
+            );
+            final ghostPaint = Paint()
+              ..color = ghostColor
+              ..style = PaintingStyle.fill
+              ..isAntiAlias = true;
+            for (final pc in pieces) {
+              if (pc.points.length < 3) continue;
+              final pPath = Path();
+              final p0 = cell.canonicalToGrid(pc.points[0].dx, pc.points[0].dy);
+              pPath.moveTo(p0.dx, p0.dy);
+              for (var i = 1; i < pc.points.length; i++) {
+                final pt =
+                    cell.canonicalToGrid(pc.points[i].dx, pc.points[i].dy);
+                pPath.lineTo(pt.dx, pt.dy);
+              }
+              pPath.close();
+              canvas.drawPath(pPath, ghostPaint);
+            }
+          }
+          canvas.restore();
+
+          // Re-draw crisp lattice frame + highlight outline around the projected cell
+          canvas.drawPath(triPath, gridPaint);
+          canvas.drawPath(
+            triPath,
+            Paint()
+              ..color = outlineColor
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = gridStrokeW * 0.75
+              ..strokeJoin = StrokeJoin.round,
+          );
+        }
       }
     }
 

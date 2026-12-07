@@ -135,7 +135,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
     void markStart() {
       _isCompiling = true;
       _compileProgress = 0.03;
-      _compileStatus = 'Building packed plate blowout schema...';
+      _compileStatus = 'Building color-coded assembly schema...';
       _compileError = null;
     }
 
@@ -193,6 +193,8 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
     required String title,
     String? subtitle,
     Set<int>? highlightItemIndices,
+    int? highlightItemIndex,
+    int? highlightComponentIndex,
   }) {
     final res = _exportResult;
     if (res == null) return;
@@ -268,6 +270,8 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
                           plate: plate,
                           meshes: res.meshes,
                           bedSizeMm: res.bedSizeMm,
+                          highlightItemIndex: highlightItemIndex,
+                          highlightComponentIndex: highlightComponentIndex,
                           highlightItemIndices: highlightItemIndices,
                         ),
                       ),
@@ -515,7 +519,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
                     const SizedBox(width: 8),
                     const Expanded(
                       child: Text(
-                        'Preparing Blowout Assembly Schema',
+                        'Preparing Assembly Schema',
                         style: TextStyle(
                           fontWeight: FontWeight.w700,
                           fontSize: 14,
@@ -586,14 +590,14 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
                 _instructionCard(
                   'Inner Layer — Arrange ${calc.subpanels.length} Subpanels (${calc.nCols} cols × ${calc.nRows} rows)',
                   [
-                    'Hover any subpanel on the blowout schema to see its exact packed Plate (P#) preview with that piece highlighted in gold.',
+                    'Hover or tap any colored subpanel on the assembly schema (pinch to zoom) to see its exact packed Plate (P#) preview with that piece highlighted in gold.',
                     'CRITICAL ORIENTATION: Large dovetails on TL & TR subpanels MUST point UP ↑. Large dovetails on BL & BR subpanels MUST point DOWN ↓.',
                     'Snap each horizontal row together first (left to right) before joining rows vertically.',
                     'Your bottom-right (BR) subpanel is ${calc.lastColWidth} wide × ${calc.lastRowHeight} tall.',
                   ],
                 ),
                 const SizedBox(height: 12),
-                _layerPlateSummaryCard(AssemblyLayer.inner),
+                _layerPlateSummaryCard(AssemblyLayerFilter.inner),
                 const SizedBox(height: 12),
                 Wrap(
                   spacing: 8,
@@ -638,7 +642,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
                 _instructionCard(
                   'Outer Frame Layer — Borders, Corner Frames & Glue Joints',
                   [
-                    'Hover any corner frame, L-border, or straight rail around the blowout perimeter to see exactly which packed plate (P#) to pick it from.',
+                    'Each corner frame, L-border, and straight rail is highlighted in its own color around the panel perimeter. Pinch to zoom and hover/tap any piece to see its exact packed plate (P#).',
                     'Fit the 4 Corner Frames (TL, TR, BL, BR) and straight horizontal/vertical Frame Rails first, then slide the outer Border trim bars over them.',
                     'Apply a small drop of super glue at each RED dot shown between vertical subpanel rows (place scrap cardboard underneath first).',
                     if (calc.hasUnsupportedBrCorner)
@@ -648,7 +652,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
                   ],
                 ),
                 const SizedBox(height: 12),
-                _layerPlateSummaryCard(AssemblyLayer.outerFrame),
+                _layerPlateSummaryCard(AssemblyLayerFilter.outerFrame),
               ],
             ),
           ),
@@ -676,14 +680,14 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
                 _instructionCard(
                   'Seam Covers Layer — Snap In Front Joint Seams',
                   [
-                    'Hover any vertical zigzag seam, horizontal seam, or edge seam on the blowout schema to inspect its exact location on your printed plates.',
+                    'Each vertical zigzag seam, horizontal seam, and edge seam is color-coded directly on its joint line. Pinch to zoom and hover/tap any seam to see its exact printed plate (P#).',
                     'Press each 6mm seam cover strip into the front joint grooves between subpanels to hide every seam seamlessly.',
                     'Top-row and bottom-row seams are mirror images — if a seam does not drop in cleanly, flip it to the opposite edge.',
                     'Optional: add a tiny dab of super glue under each seam once satisfied with the fit.',
                   ],
                 ),
                 const SizedBox(height: 12),
-                _layerPlateSummaryCard(AssemblyLayer.seamCovers),
+                _layerPlateSummaryCard(AssemblyLayerFilter.seamCovers),
               ],
             ),
           ),
@@ -727,7 +731,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
           canvas: _buildBlowoutOrFallback(
             ctrl: ctrl,
             calc: calc,
-            initialLayer: AssemblyLayerFilter.outerFrame,
+            initialLayer: AssemblyLayerFilter.rearMount,
             focusRearParts: true,
             fallbackCanvas: KumikoPanelCanvas(
               grid: ctrl.grid,
@@ -745,12 +749,14 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
                   'Flip Panel, Rear Wall Hangers, Border Standoffs & LEDs',
                   [
                     'Carefully flip the completed panel face-down onto a soft surface (support the center with cardboard/wood for wide panels).',
-                    'Hover the rear hangers & 3mm border standoff rails on the blowout schema to grab them from their exact packed plates.',
+                    'Hover or tap any colored rear wall hanger or 3mm border standoff rail on the rear assembly schema to locate it on its exact packed plate (P#).',
                     'Attach the TL Wall Hanger at the top-left rear corner and the ${calc.wallHangerVariant} TR Wall Hanger at the top-right rear corner (auto-selected for width W=${ctrl.config.widthTriangles}).',
                     'Snap in the remaining 3mm Border Background standoff rails around the back perimeter.',
                     'Optional LED Backlighting: route an LED strip inside the Border Background channel starting from the bottom center. Total perimeter: ${ctrl.config.perimeterMeters.toStringAsFixed(2)} m${calc.needsLongLedStrip ? " (>5m: daisy-chain two strips!)" : " (fits a single 5m LED strip!)"}.',
                   ],
                 ),
+                const SizedBox(height: 12),
+                _layerPlateSummaryCard(AssemblyLayerFilter.rearMount),
               ],
             ),
           ),
@@ -765,7 +771,8 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
           canvas: _buildBlowoutOrFallback(
             ctrl: ctrl,
             calc: calc,
-            initialLayer: AssemblyLayerFilter.all,
+            initialLayer: AssemblyLayerFilter.rearMount,
+            focusRearParts: true,
             fallbackCanvas: KumikoPanelCanvas(
               grid: ctrl.grid,
               calc: calc,
@@ -781,7 +788,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
                   '  • Width: ${wMm.toStringAsFixed(1)} mm (${(wMm / 10).toStringAsFixed(1)} cm / ${(wMm / 25.4).toStringAsFixed(2)}")\n'
                   '  • Height: ${hMm.toStringAsFixed(1)} mm (${(hMm / 10).toStringAsFixed(1)} cm / ${(hMm / 25.4).toStringAsFixed(2)}")\n'
                   '  • Total Depth: ${ctrl.config.totalDepthMm.toStringAsFixed(0)} mm',
-              'Hover the TL & TR Wall Cleats and 0.4mm Drill Templates at the top of the blowout schema to locate them on your printed plates.',
+              'Hover or tap the color-coded TL & TR Wall Cleats and 0.4mm Drill Templates at the top of the assembly schema to locate them on your printed plates.',
               'Use a spirit level to mark the top-left and top-right corners on your wall, then hold the marking templates against those marks to mark screw centers.',
               'Drill, insert drywall anchors, and screw both wall cleats firmly into the wall.',
               'Lift the panel evenly and engage ALL rungs of both French cleats (never hang only by the top rung!).',
@@ -791,14 +798,19 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
     }
   }
 
-  Widget _layerPlateSummaryCard(AssemblyLayer layer) {
+  Widget _layerPlateSummaryCard(AssemblyLayerFilter filter) {
     final plan = _blowoutPlan;
     if (plan == null) return const SizedBox.shrink();
-    final layerPieces = [
-      for (final p in plan.pieces)
-        if (p.layer == layer) p,
-    ];
+    final layerPieces = plan.piecesForLayer(filter);
     if (layerPieces.isEmpty) return const SizedBox.shrink();
+
+    final accentColor = switch (filter) {
+      AssemblyLayerFilter.inner => AssemblyLayer.inner.accentColor,
+      AssemblyLayerFilter.outerFrame => AssemblyLayer.outerFrame.accentColor,
+      AssemblyLayerFilter.seamCovers => AssemblyLayer.seamCovers.accentColor,
+      AssemblyLayerFilter.rearMount => const Color(0xFFF472B6),
+      AssemblyLayerFilter.all => const Color(0xFFD99B5E),
+    };
 
     final countByPlate = <int, int>{};
     for (final p in layerPieces) {
@@ -811,7 +823,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
       decoration: BoxDecoration(
         color: const Color(0xFF211E1C),
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: layer.accentColor.withValues(alpha: 0.4)),
+        border: Border.all(color: accentColor.withValues(alpha: 0.4)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -822,14 +834,14 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
                 width: 9,
                 height: 9,
                 decoration: BoxDecoration(
-                  color: layer.accentColor,
+                  color: accentColor,
                   shape: BoxShape.circle,
                 ),
               ),
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  '${layer.label} Layer Plates (${layerPieces.length} pieces)',
+                  '${filter.label} Plates (${layerPieces.length} pieces)',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
@@ -856,7 +868,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
                     };
                     _showPlatePreviewDialog(
                       plate: plate,
-                      title: '${layer.label} pieces on Plate P$pid',
+                      title: '${filter.label} pieces on Plate P$pid',
                       subtitle: plate.name,
                       highlightItemIndices: hiIndices,
                     );
@@ -881,6 +893,65 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
                         fontWeight: FontWeight.w700,
                         color: Color(0xFFFFD166),
                       ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          const Divider(height: 1),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final p in layerPieces)
+                InkWell(
+                  onTap: () {
+                    final plate = plan.plateById[p.plateId];
+                    if (plate == null) return;
+                    _showPlatePreviewDialog(
+                      plate: plate,
+                      title: p.title,
+                      subtitle: plate.name,
+                      highlightItemIndex: p.itemIndex,
+                      highlightComponentIndex: p.componentIndex,
+                    );
+                  },
+                  borderRadius: BorderRadius.circular(6),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 3,
+                    ),
+                    decoration: BoxDecoration(
+                      color: p.highlightColor.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(
+                        color: p.highlightColor.withValues(alpha: 0.55),
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: 7,
+                          height: 7,
+                          decoration: BoxDecoration(
+                            color: p.highlightColor,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 5),
+                        Text(
+                          '${p.shortLabel} · P${p.plateId}',
+                          style: const TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w700,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
@@ -1002,7 +1073,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
               children: [
                 Expanded(
                   child: Text(
-                    'Check off each packed Bambu Studio plate (P1–P${plates.length}) as it finishes printing. Every piece in the Blowout Schema links directly to these exact plate numbers!',
+                    'Check off each packed Bambu Studio plate (P1–P${plates.length}) as it finishes printing. Every piece in the Assembly Schema links directly to these exact plate numbers!',
                     style: TextStyle(
                       fontSize: 13,
                       color: Colors.white.withValues(alpha: 0.75),

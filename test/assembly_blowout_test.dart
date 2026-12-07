@@ -86,6 +86,43 @@ void main() {
     // Verify BG triangles & pattern inserts also have exact plate references
     expect(plan.bgLocationsByColorHex, isNotEmpty, reason: label);
     expect(plan.insertLocationsByGroupKey, isNotEmpty, reason: label);
+
+    // Verify front vs rear separation and tight assembled bounds (no giant radial orbits)
+    final frontOuter = plan.piecesForLayer(AssemblyLayerFilter.outerFrame);
+    final rearParts = plan.piecesForLayer(AssemblyLayerFilter.rearMount);
+    expect(frontOuter, isNotEmpty, reason: '$label front outer empty');
+    expect(frontOuter.every((p) => !p.isRearPart), isTrue, reason: label);
+    expect(rearParts.every((p) => p.isRearPart), isTrue, reason: label);
+
+    final frontBounds = plan.sceneBoundsFor(AssemblyLayerFilter.all);
+    expect(
+      frontBounds.width,
+      lessThan(plan.panelWidthMm * 1.9),
+      reason: '$label front schema width should stay compact around panel',
+    );
+
+    // Verify distinct per-part highlight colors & exact L-corner polygon hit-testing
+    final distinctColors = frontOuter.map((p) => p.highlightColor).toSet();
+    expect(distinctColors.length, greaterThanOrEqualTo(4), reason: label);
+
+    final tlCorner = frontOuter
+        .where((p) =>
+            p.role == BlowoutPartRole.cornerFrame &&
+            p.side == BlowoutSide.topLeft &&
+            p.polygonMm.length == 6)
+        .firstOrNull;
+    if (tlCorner != null) {
+      expect(
+        tlCorner.containsPointMm(tlCorner.labelAnchorMm),
+        isTrue,
+        reason: '$label TL L-corner should hit its arm anchor',
+      );
+      expect(
+        tlCorner.containsPointMm(const Offset(18, 18)),
+        isFalse,
+        reason: '$label TL L-corner must NOT capture interior panel space',
+      );
+    }
   }
 
   test('Blowout schema classifies all 3 layers & links 1-to-1 to packed plates across Small 5x4, Small 7x7 (multi-component P11!), and Medium 16x14', () {

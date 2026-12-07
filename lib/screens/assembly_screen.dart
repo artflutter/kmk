@@ -1028,7 +1028,13 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
 
   Widget _bgColorPlateTile(
     String colorHex,
-    ({Color color, int fullCount, int halfCount}) info,
+    ({
+      Color color,
+      int fullCount,
+      int halfCount,
+      int leftHalfCount,
+      int rightHalfCount,
+    }) info,
   ) {
     final locs = _blowoutPlan?.bgLocationsByColorHex[colorHex] ?? const [];
     return Card(

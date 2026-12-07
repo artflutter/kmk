@@ -364,6 +364,7 @@ class _FrameTemplateIndex {
 class _InsertsTemplateIndex {
   final Map<String, ArchiveFile> files;
   final Map<int, List<_RootComponent>> rootComponentMap;
+  final Map<int, Vec3> sourceOffsetByRootId;
   final Map<(String, int), _RawMesh> subMeshes = {};
   final Set<String> parsedSubPaths = {};
   final Map<int, _RawMesh> resolvedMeshes = {};
@@ -371,7 +372,11 @@ class _InsertsTemplateIndex {
   _InsertsTemplateIndex({
     required this.files,
     required this.rootComponentMap,
+    required this.sourceOffsetByRootId,
   });
+
+  Vec3 sourceOffsetFor(int rootId) =>
+      sourceOffsetByRootId[rootId] ?? const Vec3(0, 0, 0);
 
   _RawMesh? resolveInsert(int rootId) {
     final cached = resolvedMeshes[rootId];
@@ -625,9 +630,42 @@ class MakerWorldAutomator {
       }
       rootComponentMap[rootId] = comps;
     }
+
+    // Parse per-object source_offset_x/y/z from Metadata/model_settings.config
+    // so every insert & BG mesh is restored to the exact shared MakerWorld CAD
+    // equilateral triangle frame (centroid C = (7.216878365, 0)).
+    final sourceOffsetByRootId = <int, Vec3>{};
+    final msFile = files['Metadata/model_settings.config'];
+    if (msFile != null) {
+      final msDoc = XmlDocument.parse(utf8.decode(msFile.content as List<int>));
+      for (final obj in msDoc.rootElement.findElements('object')) {
+        final rootId = int.tryParse(obj.getAttribute('id') ?? '');
+        if (rootId == null) continue;
+        final part = obj.findElements('part').firstOrNull;
+        if (part == null) continue;
+        var ox = 0.0;
+        var oy = 0.0;
+        var oz = 0.0;
+        for (final md in part.findElements('metadata')) {
+          final k = md.getAttribute('key');
+          final v = double.tryParse(md.getAttribute('value') ?? '');
+          if (v == null) continue;
+          if (k == 'source_offset_x') {
+            ox = v;
+          } else if (k == 'source_offset_y') {
+            oy = v;
+          } else if (k == 'source_offset_z') {
+            oz = v;
+          }
+        }
+        sourceOffsetByRootId[rootId] = Vec3(ox, oy, oz);
+      }
+    }
+
     final idx = _InsertsTemplateIndex(
       files: files,
       rootComponentMap: rootComponentMap,
+      sourceOffsetByRootId: sourceOffsetByRootId,
     );
     _insertsIndexCache[key] = idx;
     return idx;
@@ -1186,38 +1224,65 @@ class MakerWorldAutomator {
     required int Function(String hex) registerFilament,
     required List<_FinalPlate> finalPlates,
   }) {
-    final rawBg =
-        insertsIdx.resolveInsert(MakerWorldInsertsSpec.bgTriangleObjectId);
+    final bgOid = MakerWorldInsertsSpec.bgTriangleObjectId;
+    final rawBg = insertsIdx.resolveInsert(bgOid);
     if (rawBg == null) {
       throw StateError(
-        'Official Inserts.3mf is missing BG triangle oid=${MakerWorldInsertsSpec.bgTriangleObjectId}.',
+        'Official Inserts.3mf is missing BG triangle oid=$bgOid.',
       );
     }
     final bgScaleZ = config.bgInsertThicknessMm / 0.6;
-    final fullBgMesh = _scaleAndNormalizeMesh(
+    final bgAligned = _buildAlignedInsertMesh(
       rawBg,
+      sourceOffset: insertsIdx.sourceOffsetFor(bgOid),
+      makerWorldNumber: 0,
       name: 'BG_Triangle_Full',
       scaleXY: scaleXY,
       scaleZ: bgScaleZ,
     );
-    final halfBgMesh = clipMeshByYPlane(
-      fullBgMesh,
+    final fullBgMesh = _recenterMeshXY(bgAligned, name: 'BG_Triangle_Full');
+    final halfBgLeftMesh = clipMeshByYPlane(
+      bgAligned,
       keepPositiveY: true,
-      name: 'BG_Triangle_Half',
+      name: 'BG_Triangle_HalfL',
+    );
+    final halfBgRightMesh = clipMeshByYPlane(
+      bgAligned,
+      keepPositiveY: false,
+      name: 'BG_Triangle_HalfR',
     );
     insertMeshes['bg_full'] = fullBgMesh;
-    insertMeshes['bg_half'] = halfBgMesh;
+    insertMeshes['bg_half_left'] = halfBgLeftMesh;
+    insertMeshes['bg_half_right'] = halfBgRightMesh;
 
     for (final entry in calc.bgColorCounts.entries) {
       final colorHex = entry.key;
       final data = entry.value;
       final extIdx = registerFilament(colorHex);
       final colorName = nearestFilamentName(data.color);
+      // Preserve both scalene 30-60-90 BG hands separately so the 0.4mm raised
+      // perimeter rim always faces +Z without ever flipping a BG piece upside down.
+      final leftCount = (data.leftHalfCount == 0 && data.rightHalfCount == 0)
+          ? data.halfCount
+          : data.leftHalfCount;
+      final rightCount = (data.leftHalfCount == 0 && data.rightHalfCount == 0)
+          ? 0
+          : data.rightHalfCount;
       final toPack = <({String key, String name, Mesh3D mesh})>[
         for (var i = 0; i < data.fullCount; i++)
           (key: 'bg_full', name: 'BG_Full_${i + 1}', mesh: fullBgMesh),
-        for (var i = 0; i < data.halfCount; i++)
-          (key: 'bg_half', name: 'BG_Half_${i + 1}', mesh: halfBgMesh),
+        for (var i = 0; i < leftCount; i++)
+          (
+            key: 'bg_half_left',
+            name: 'BG_HalfL_${i + 1}',
+            mesh: halfBgLeftMesh,
+          ),
+        for (var i = 0; i < rightCount; i++)
+          (
+            key: 'bg_half_right',
+            name: 'BG_HalfR_${i + 1}',
+            mesh: halfBgRightMesh,
+          ),
       ];
       final packedBeds = _packTrianglesInterleaved(
         items: toPack,
@@ -1239,6 +1304,166 @@ class MakerWorldAutomator {
           isFramePlate: false,
           insertInstances: packedBeds[p],
         ));
+      }
+    }
+  }
+
+  static void _collectPatternInsertPackItems({
+    required _InsertsTemplateIndex insertsIdx,
+    required InsertGroupSummary group,
+    required double scaleXY,
+    required double scaleZ,
+    required Map<String, Mesh3D> insertMeshes,
+    required List<({String key, String name, Mesh3D mesh})> toPack,
+  }) {
+    final pat = kKumikoPatternById[group.patternId];
+    if (pat == null || pat.makerWorldNumber <= 0) return;
+    final mwNum = pat.makerWorldNumber;
+    final insertOid = MakerWorldInsertsSpec.patternObjectIds[mwNum];
+    final rawMesh =
+        insertOid != null ? insertsIdx.resolveInsert(insertOid) : null;
+    if (rawMesh == null || insertOid == null) return;
+    final srcOffset = insertsIdx.sourceOffsetFor(insertOid);
+    final safePatLabel = _sanitizeBambuName(pat.makerWorldLabel);
+
+    // Full inserts: chiral patterns (#32) preserve explicit mirrored variants;
+    // bilaterally symmetric patterns share one canonical full mesh.
+    final isChiral = MakerWorldInsertsSpec.chiralPatternNumbers.contains(mwNum);
+    final mirFullCount = isChiral ? group.mirroredFullCount : 0;
+    final normFullCount = math.max(0, group.fullCount - mirFullCount);
+
+    if (normFullCount > 0) {
+      final fullKey = 'mw_insert_${mwNum}_full';
+      final fullMesh = insertMeshes.putIfAbsent(
+        fullKey,
+        () => _recenterMeshXY(
+          _buildAlignedInsertMesh(
+            rawMesh,
+            sourceOffset: srcOffset,
+            makerWorldNumber: mwNum,
+            name: 'Insert_${mwNum}_Full',
+            scaleXY: scaleXY,
+            scaleZ: scaleZ,
+          ),
+          name: 'Insert_${mwNum}_Full',
+        ),
+      );
+      for (var i = 0; i < normFullCount; i++) {
+        toPack.add((
+          key: fullKey,
+          name: '${safePatLabel}_Full_${i + 1}',
+          mesh: fullMesh,
+        ));
+      }
+    }
+
+    if (mirFullCount > 0) {
+      final mirFullKey = 'mw_insert_${mwNum}_full_m';
+      final mirFullMesh = insertMeshes.putIfAbsent(
+        mirFullKey,
+        () => _recenterMeshXY(
+          _buildAlignedInsertMesh(
+            rawMesh,
+            sourceOffset: srcOffset,
+            makerWorldNumber: mwNum,
+            name: 'Insert_${mwNum}_FullM',
+            scaleXY: scaleXY,
+            scaleZ: scaleZ,
+            mirrored: true,
+          ),
+          name: 'Insert_${mwNum}_FullM',
+        ),
+      );
+      for (var i = 0; i < mirFullCount; i++) {
+        toPack.add((
+          key: mirFullKey,
+          name: '${safePatLabel}_FullM_${i + 1}',
+          mesh: mirFullMesh,
+        ));
+      }
+    }
+
+    // Half inserts: aggregate per canonicalized (halfKind, rotationSteps, mirrored)
+    // variant so each half-cell is sliced along its exact 30-60-90 altitude!
+    final effectiveVariants = <InsertHalfVariant, int>{};
+    if (group.halfVariants.isNotEmpty) {
+      for (final entry in group.halfVariants.entries) {
+        if (entry.value <= 0) continue;
+        final v = entry.key;
+        final canon = MakerWorldInsertsSpec.canonicalizeHalfTransform(
+          mwNum,
+          rotationSteps: v.rotationSteps,
+          mirrored: v.mirrored,
+        );
+        final eff = InsertHalfVariant(
+          halfKind: v.halfKind,
+          rotationSteps: canon.rotationSteps,
+          mirrored: canon.mirrored,
+        );
+        effectiveVariants[eff] = (effectiveVariants[eff] ?? 0) + entry.value;
+      }
+    } else {
+      // Fallback for manually constructed InsertGroupSummary without halfVariants
+      if (group.leftHalfCount > 0) {
+        effectiveVariants[const InsertHalfVariant(
+          halfKind: CellHalfKind.leftHalf,
+          rotationSteps: 0,
+        )] = group.leftHalfCount;
+      }
+      if (group.rightHalfCount > 0) {
+        effectiveVariants[const InsertHalfVariant(
+          halfKind: CellHalfKind.rightHalf,
+          rotationSteps: 0,
+        )] = group.rightHalfCount;
+      }
+    }
+
+    // Deterministic order: leftHalf then rightHalf, then rot 0/1/2, then mirrored
+    final sortedVariants = effectiveVariants.entries.toList()
+      ..sort((a, b) {
+        final hk = a.key.halfKind.index.compareTo(b.key.halfKind.index);
+        if (hk != 0) return hk;
+        final r = a.key.rotationSteps.compareTo(b.key.rotationSteps);
+        if (r != 0) return r;
+        return (a.key.mirrored ? 1 : 0).compareTo(b.key.mirrored ? 1 : 0);
+      });
+
+    for (final entry in sortedVariants) {
+      final v = entry.key;
+      final count = entry.value;
+      final isLeft = v.halfKind == CellHalfKind.leftHalf;
+      final sideTag = isLeft ? 'half_l' : 'half_r';
+      final sideLabel = isLeft ? 'HalfL' : 'HalfR';
+      final mirTag = v.mirrored ? '_m' : '';
+      final mirLabel = v.mirrored ? 'M' : '';
+      final rotTag = v.rotationSteps == 0 ? '' : '_r${v.rotationSteps}';
+      final rotLabel = v.rotationSteps == 0 ? '' : '_R${v.rotationSteps}';
+      final meshKey = 'mw_insert_${mwNum}_$sideTag$rotTag$mirTag';
+      final mesh = insertMeshes.putIfAbsent(meshKey, () {
+        final aligned = _buildAlignedInsertMesh(
+          rawMesh,
+          sourceOffset: srcOffset,
+          makerWorldNumber: mwNum,
+          name: 'Insert_${mwNum}_${sideLabel}_Aligned',
+          scaleXY: scaleXY,
+          scaleZ: scaleZ,
+          rotationSteps: v.rotationSteps,
+          mirrored: v.mirrored,
+        );
+        return clipMeshByYPlane(
+          aligned,
+          keepPositiveY: isLeft,
+          name: 'Insert_${mwNum}_$sideLabel$rotLabel$mirLabel',
+        );
+      });
+      if (!mesh.isEmpty) {
+        for (var i = 0; i < count; i++) {
+          toPack.add((
+            key: meshKey,
+            name: '${safePatLabel}_$sideLabel$rotLabel${mirLabel}_${i + 1}',
+            mesh: mesh,
+          ));
+        }
       }
     }
   }
@@ -1267,73 +1492,14 @@ class MakerWorldAutomator {
 
       final toPack = <({String key, String name, Mesh3D mesh})>[];
       for (final g in groups) {
-        final pat = kKumikoPatternById[g.patternId];
-        if (pat == null || pat.makerWorldNumber <= 0) continue;
-        final mwNum = pat.makerWorldNumber;
-        final insertOid = MakerWorldInsertsSpec.patternObjectIds[mwNum];
-        final rawMesh =
-            insertOid != null ? insertsIdx.resolveInsert(insertOid) : null;
-        if (rawMesh == null) continue;
-
-        final fullKey = 'mw_insert_${mwNum}_full';
-        final fullMesh = insertMeshes.putIfAbsent(
-          fullKey,
-          () => _scaleAndNormalizeMesh(
-            rawMesh,
-            name: 'Insert_${mwNum}_Full',
-            scaleXY: scaleXY,
-            scaleZ: scaleZ,
-          ),
+        _collectPatternInsertPackItems(
+          insertsIdx: insertsIdx,
+          group: g,
+          scaleXY: scaleXY,
+          scaleZ: scaleZ,
+          insertMeshes: insertMeshes,
+          toPack: toPack,
         );
-
-        final safePatLabel = _sanitizeBambuName(pat.makerWorldLabel);
-        for (var i = 0; i < g.fullCount; i++) {
-          toPack.add((
-            key: fullKey,
-            name: '${safePatLabel}_Full_${i + 1}',
-            mesh: fullMesh,
-          ));
-        }
-        if (g.leftHalfCount > 0) {
-          final leftKey = 'mw_insert_${mwNum}_half_a';
-          final leftMesh = insertMeshes.putIfAbsent(
-            leftKey,
-            () => clipMeshByYPlane(
-              fullMesh,
-              keepPositiveY: true,
-              name: 'Insert_${mwNum}_HalfA',
-            ),
-          );
-          if (!leftMesh.isEmpty) {
-            for (var i = 0; i < g.leftHalfCount; i++) {
-              toPack.add((
-                key: leftKey,
-                name: '${safePatLabel}_HalfA_${i + 1}',
-                mesh: leftMesh,
-              ));
-            }
-          }
-        }
-        if (g.rightHalfCount > 0) {
-          final rightKey = 'mw_insert_${mwNum}_half_b';
-          final rightMesh = insertMeshes.putIfAbsent(
-            rightKey,
-            () => clipMeshByYPlane(
-              fullMesh,
-              keepPositiveY: false,
-              name: 'Insert_${mwNum}_HalfB',
-            ),
-          );
-          if (!rightMesh.isEmpty) {
-            for (var i = 0; i < g.rightHalfCount; i++) {
-              toPack.add((
-                key: rightKey,
-                name: '${safePatLabel}_HalfB_${i + 1}',
-                mesh: rightMesh,
-              ));
-            }
-          }
-        }
       }
 
       if (toPack.isEmpty) continue;
@@ -1776,75 +1942,14 @@ $configAssembleBuf  </assemble>
       final toPack = <({String key, String name, Mesh3D mesh})>[];
       for (final g in groups) {
         await maybeYield();
-        final pat = kKumikoPatternById[g.patternId];
-        if (pat == null || pat.makerWorldNumber <= 0) continue;
-        final mwNum = pat.makerWorldNumber;
-        final insertOid = MakerWorldInsertsSpec.patternObjectIds[mwNum];
-        final rawMesh =
-            insertOid != null ? insertsIdx.resolveInsert(insertOid) : null;
-        if (rawMesh == null) continue;
-
-        final fullKey = 'mw_insert_${mwNum}_full';
-        final fullMesh = insertMeshes.putIfAbsent(
-          fullKey,
-          () => _scaleAndNormalizeMesh(
-            rawMesh,
-            name: 'Insert_${mwNum}_Full',
-            scaleXY: scaleXY,
-            scaleZ: scaleZ,
-          ),
+        _collectPatternInsertPackItems(
+          insertsIdx: insertsIdx,
+          group: g,
+          scaleXY: scaleXY,
+          scaleZ: scaleZ,
+          insertMeshes: insertMeshes,
+          toPack: toPack,
         );
-
-        final safePatLabel = _sanitizeBambuName(pat.makerWorldLabel);
-        for (var i = 0; i < g.fullCount; i++) {
-          toPack.add((
-            key: fullKey,
-            name: '${safePatLabel}_Full_${i + 1}',
-            mesh: fullMesh,
-          ));
-        }
-        if (g.leftHalfCount > 0) {
-          await maybeYield();
-          final leftKey = 'mw_insert_${mwNum}_half_a';
-          final leftMesh = insertMeshes.putIfAbsent(
-            leftKey,
-            () => clipMeshByYPlane(
-              fullMesh,
-              keepPositiveY: true,
-              name: 'Insert_${mwNum}_HalfA',
-            ),
-          );
-          if (!leftMesh.isEmpty) {
-            for (var i = 0; i < g.leftHalfCount; i++) {
-              toPack.add((
-                key: leftKey,
-                name: '${safePatLabel}_HalfA_${i + 1}',
-                mesh: leftMesh,
-              ));
-            }
-          }
-        }
-        if (g.rightHalfCount > 0) {
-          await maybeYield();
-          final rightKey = 'mw_insert_${mwNum}_half_b';
-          final rightMesh = insertMeshes.putIfAbsent(
-            rightKey,
-            () => clipMeshByYPlane(
-              fullMesh,
-              keepPositiveY: false,
-              name: 'Insert_${mwNum}_HalfB',
-            ),
-          );
-          if (!rightMesh.isEmpty) {
-            for (var i = 0; i < g.rightHalfCount; i++) {
-              toPack.add((
-                key: rightKey,
-                name: '${safePatLabel}_HalfB_${i + 1}',
-                mesh: rightMesh,
-              ));
-            }
-          }
-        }
         processedGroups++;
         onProgress?.call(
           0.80 + (processedGroups / totalGroups) * 0.08,
@@ -2290,21 +2395,99 @@ $configAssembleBuf  </assemble>
     );
   }
 
-  /// Normalizes a raw mesh from `Inserts.3mf` so `z_min = 0` and XY center is `(0, 0)`
-  /// while preserving the symmetry plane `y = 0`!
-  static Mesh3D _scaleAndNormalizeMesh(
+  /// Restores a raw mesh from `Inserts.3mf` into the exact shared CAD
+  /// equilateral triangle frame centered at the full triangle centroid
+  /// `(0, 0)` (with `y = 0` matching canonical `u = 125`), then applies:
+  /// 1) the pattern's verified base phase alignment (`+240°` for `#14,#16-#21`),
+  /// 2) canonical `mirrored` (`y -> -y` + triangle winding reversal), and
+  /// 3) canonical `rotationSteps` (`-rotationSteps * 120°` in physical XY
+  ///    since the canonical-to-front map `Q0` has `det = -1`).
+  ///
+  /// The resulting mesh sits with `z_min = 0` and the exact canonical cut
+  /// altitude on `y = 0` (`y >= 0` = `leftHalf`, `y <= 0` = `rightHalf`).
+  static Mesh3D _buildAlignedInsertMesh(
     _RawMesh raw, {
+    required Vec3 sourceOffset,
+    required int makerWorldNumber,
     required String name,
     required double scaleXY,
     required double scaleZ,
+    int rotationSteps = 0,
+    bool mirrored = false,
   }) {
+    const cadCx = MakerWorldInsertsSpec.cadTriangleCentroidXMm;
+    final baseRad =
+        MakerWorldInsertsSpec.basePhaseDegFor(makerWorldNumber) * math.pi / 180.0;
+    final cb = math.cos(baseRad);
+    final sb = math.sin(baseRad);
+    final normRot = ((rotationSteps % 3) + 3) % 3;
+    final rotRad = -normRot * (2.0 * math.pi / 3.0);
+    final cr = math.cos(rotRad);
+    final sr = math.sin(rotRad);
+
+    var minZ = double.infinity;
+    for (final v in raw.vertices) {
+      if (v.z < minZ) minZ = v.z;
+    }
+
+    var minX = double.infinity;
+    var maxX = double.negativeInfinity;
+    var minY = double.infinity;
+    var maxY = double.negativeInfinity;
+    var maxZ = double.negativeInfinity;
+
+    final verts = <Vec3>[];
+    for (final v in raw.vertices) {
+      final px = v.x + sourceOffset.x - cadCx;
+      final py = v.y + sourceOffset.y;
+      final ax = px * cb - py * sb;
+      var ay = px * sb + py * cb;
+      if (mirrored) ay = -ay;
+      final rx = (ax * cr - ay * sr) * scaleXY;
+      final ry = (ax * sr + ay * cr) * scaleXY;
+      final rz = (v.z - minZ) * scaleZ;
+      if (rx < minX) minX = rx;
+      if (rx > maxX) maxX = rx;
+      if (ry < minY) minY = ry;
+      if (ry > maxY) maxY = ry;
+      if (rz > maxZ) maxZ = rz;
+      verts.add(Vec3(rx, ry, rz));
+    }
+
+    final tris = mirrored
+        ? [for (final t in raw.triangles) Tri3(t.v1, t.v3, t.v2)]
+        : raw.triangles;
+
+    return Mesh3D(
+      name: name,
+      vertices: verts,
+      triangles: tris,
+      widthMm: verts.isEmpty ? 0.0 : maxX - minX,
+      depthMm: verts.isEmpty ? 0.0 : maxY - minY,
+      heightMm: verts.isEmpty ? 0.0 : maxZ,
+    );
+  }
+
+  /// Recenters a mesh's XY bounding box around `(0, 0)` (keeping `z_min = 0`)
+  /// for clean plate packing and top-down preview rendering.
+  static Mesh3D _recenterMeshXY(Mesh3D mesh, {required String name}) {
+    if (mesh.vertices.isEmpty) {
+      return Mesh3D(
+        name: name,
+        vertices: const [],
+        triangles: const [],
+        widthMm: 0,
+        depthMm: 0,
+        heightMm: 0,
+      );
+    }
     var minX = double.infinity;
     var maxX = double.negativeInfinity;
     var minY = double.infinity;
     var maxY = double.negativeInfinity;
     var minZ = double.infinity;
     var maxZ = double.negativeInfinity;
-    for (final v in raw.vertices) {
+    for (final v in mesh.vertices) {
       if (v.x < minX) minX = v.x;
       if (v.x > maxX) maxX = v.x;
       if (v.y < minY) minY = v.y;
@@ -2312,34 +2495,36 @@ $configAssembleBuf  </assemble>
       if (v.z < minZ) minZ = v.z;
       if (v.z > maxZ) maxZ = v.z;
     }
-    // Keep y = 0 intact (Inserts.3mf symmetry plane is y = 0); center X around bbox mid
     final cx = (minX + maxX) * 0.5;
-    final verts = [
-      for (final v in raw.vertices)
-        Vec3((v.x - cx) * scaleXY, v.y * scaleXY, (v.z - minZ) * scaleZ),
-    ];
+    final cy = (minY + maxY) * 0.5;
     return Mesh3D(
       name: name,
-      vertices: verts,
-      triangles: raw.triangles,
-      widthMm: (maxX - minX) * scaleXY,
-      depthMm: (maxY - minY) * scaleXY,
-      heightMm: (maxZ - minZ) * scaleZ,
+      vertices: [
+        for (final v in mesh.vertices) Vec3(v.x - cx, v.y - cy, v.z - minZ),
+      ],
+      triangles: mesh.triangles,
+      widthMm: maxX - minX,
+      depthMm: maxY - minY,
+      heightMm: maxZ - minZ,
     );
   }
 
-  /// Watertight 3D half-plane clipper along `y = 0` for real official `Inserts.3mf`
-  /// vertical-prism meshes (`keepPositiveY = true` keeps `y >= 0`, `false` keeps `y <= 0`).
+  /// Watertight 3D half-plane clipper along `y = 0` for aligned official
+  /// `Inserts.3mf` meshes (`keepPositiveY = true` keeps `y >= 0` = canonical
+  /// `leftHalf`, `false` keeps `y <= 0` = canonical `rightHalf`).
   ///
-  /// Clips every triangle cleanly against `y = 0`, collects all boundary segments
-  /// created on `y = 0`, and seals the cut plane with exact outward-facing cap
-  /// triangles so the half-insert / half-BG mesh is 100% manifold & watertight.
+  /// Uses a single consistent plane classification tolerance (`1e-5 mm`),
+  /// derives the exact cut-plane cap loops directly from all unmatched directed
+  /// boundary edges of the retained mesh (handling coplanar edges cleanly),
+  /// ear-clips every closed loop with collinear-boundary support (zero
+  /// T-junctions), and seals outward-facing cap triangles so all 40 patterns
+  /// × 3 rotations × 2 mirrors × 2 halves + BG halves are 100% manifold.
   static Mesh3D clipMeshByYPlane(
     Mesh3D mesh, {
     required bool keepPositiveY,
     required String name,
   }) {
-    const eps = 1e-6;
+    const eps = 1e-5;
     final sign = keepPositiveY ? 1.0 : -1.0;
 
     final outVerts = <Vec3>[];
@@ -2347,8 +2532,7 @@ $configAssembleBuf  </assemble>
     final vertCache = <String, int>{};
 
     int addVert(Vec3 p) {
-      // Snap tiny y values directly onto the cut plane
-      final y = p.y.abs() < 1e-5 ? 0.0 : p.y;
+      final y = p.y.abs() < eps ? 0.0 : p.y;
       final key =
           '${(p.x * 10000).round()}_${(y * 10000).round()}_${(p.z * 10000).round()}';
       return vertCache.putIfAbsent(key, () {
@@ -2365,85 +2549,72 @@ $configAssembleBuf  </assemble>
       return Vec3(a.x + (b.x - a.x) * t, 0.0, a.z + (b.z - a.z) * t);
     }
 
-    // Track cut-plane directed edges (in XZ) from clipped triangles to seal cut face
-    // Each entry: (pA, pB) on y = 0
-    final cutSegments = <(Vec3, Vec3)>[];
+    int classify(Vec3 pt) {
+      if (pt.y.abs() < eps) return 0;
+      return pt.y * sign > 0 ? 1 : -1;
+    }
 
     for (final tri in mesh.triangles) {
-      final p = [
-        mesh.vertices[tri.v1],
-        mesh.vertices[tri.v2],
-        mesh.vertices[tri.v3],
-      ];
-      final d = [p[0].y * sign, p[1].y * sign, p[2].y * sign];
-      final inside = [d[0] >= -eps, d[1] >= -eps, d[2] >= -eps];
-      final inCount = (inside[0] ? 1 : 0) +
-          (inside[1] ? 1 : 0) +
-          (inside[2] ? 1 : 0);
+      final p0 = mesh.vertices[tri.v1];
+      final p1 = mesh.vertices[tri.v2];
+      final p2 = mesh.vertices[tri.v3];
+      final c0 = classify(p0);
+      final c1 = classify(p1);
+      final c2 = classify(p2);
 
-      if (inCount == 0) continue;
+      // Drop triangles completely outside OR strictly coplanar on y = 0
+      // (the cap sealer reconstructs the exact cut-plane face cleanly).
+      if (c0 <= 0 && c1 <= 0 && c2 <= 0) continue;
 
-      if (inCount == 3) {
-        final a = addVert(p[0]);
-        final b = addVert(p[1]);
-        final c = addVert(p[2]);
+      if (c0 >= 0 && c1 >= 0 && c2 >= 0) {
+        final a = addVert(p0);
+        final b = addVert(p1);
+        final c = addVert(p2);
         if (a != b && b != c && c != a) {
           outTris.add(Tri3(a, b, c));
         }
         continue;
       }
 
-      // Sutherland-Hodgman clip of single triangle against y*sign >= 0
+      // Sutherland-Hodgman clip against y*sign >= 0
+      final pts = [p0, p1, p2];
+      final cls = [c0, c1, c2];
       final clipped = <Vec3>[];
-      Vec3? enterPt;
-      Vec3? exitPt;
       for (var i = 0; i < 3; i++) {
         final j = (i + 1) % 3;
-        final pi = p[i];
-        final pj = p[j];
-        final inI = inside[i];
-        final inJ = inside[j];
-        if (inI) clipped.add(pi);
-        if (inI != inJ) {
-          final inter = intersectY0(pi, pj);
-          clipped.add(inter);
-          if (inI && !inJ) {
-            exitPt = inter;
-          } else {
-            enterPt = inter;
-          }
+        final ci = cls[i];
+        final cj = cls[j];
+        if (ci >= 0) clipped.add(pts[i]);
+        if ((ci > 0 && cj < 0) || (ci < 0 && cj > 0)) {
+          clipped.add(intersectY0(pts[i], pts[j]));
         }
       }
 
-      if (clipped.length >= 3) {
-        final v0 = addVert(clipped[0]);
-        for (var k = 1; k + 1 < clipped.length; k++) {
-          final vk = addVert(clipped[k]);
-          final vk1 = addVert(clipped[k + 1]);
+      final ids = <int>[];
+      for (final pt in clipped) {
+        final vid = addVert(pt);
+        if (ids.isEmpty || ids.last != vid) ids.add(vid);
+      }
+      if (ids.length >= 2 && ids.first == ids.last) ids.removeLast();
+
+      if (ids.length >= 3) {
+        final v0 = ids[0];
+        for (var k = 1; k + 1 < ids.length; k++) {
+          final vk = ids[k];
+          final vk1 = ids[k + 1];
           if (v0 != vk && vk != vk1 && vk1 != v0) {
             outTris.add(Tri3(v0, vk, vk1));
           }
         }
       }
-
-      if (exitPt != null && enterPt != null) {
-        final dx = enterPt.x - exitPt.x;
-        final dz = enterPt.z - exitPt.z;
-        if (dx * dx + dz * dz > 1e-8) {
-          // On the clipped triangle, edge goes exitPt -> enterPt;
-          // so the cap polygon traverses enterPt -> exitPt for matching manifold winding!
-          cutSegments.add((enterPt, exitPt));
-        }
-      }
     }
 
-    // Seal the cut plane (y = 0) by chaining cutSegments into closed XZ loops
-    // and ear-clip triangulating each loop!
-    _sealCutPlane(
-      cutSegments: cutSegments,
-      keepPositiveY: keepPositiveY,
-      addVert: addVert,
+    // Seal the cut plane (y = 0) directly from all unmatched directed edges
+    // of the retained triangles!
+    _sealCutPlaneFromBoundaryEdges(
+      outVerts: outVerts,
       outTris: outTris,
+      keepPositiveY: keepPositiveY,
     );
 
     if (outVerts.isEmpty || outTris.isEmpty) {
@@ -2488,75 +2659,79 @@ $configAssembleBuf  </assemble>
     );
   }
 
-  static void _sealCutPlane({
-    required List<(Vec3, Vec3)> cutSegments,
-    required bool keepPositiveY,
-    required int Function(Vec3) addVert,
+  static void _sealCutPlaneFromBoundaryEdges({
+    required List<Vec3> outVerts,
     required List<Tri3> outTris,
+    required bool keepPositiveY,
   }) {
-    if (cutSegments.isEmpty) return;
+    if (outTris.isEmpty) return;
 
-    // Chain segments by exact vertex-cache key into closed loops in XZ plane
-    String ptKey(Vec3 p) =>
-        '${(p.x * 10000).round()}_${(p.z * 10000).round()}';
-
-    final adj = <String, List<(Vec3, Vec3)>>{};
-    for (final seg in cutSegments) {
-      adj.putIfAbsent(ptKey(seg.$1), () => []).add(seg);
+    // Count every directed half-edge (u -> v) in retained triangles.
+    final edgeCount = <(int, int), int>{};
+    for (final t in outTris) {
+      edgeCount[(t.v1, t.v2)] = (edgeCount[(t.v1, t.v2)] ?? 0) + 1;
+      edgeCount[(t.v2, t.v3)] = (edgeCount[(t.v2, t.v3)] ?? 0) + 1;
+      edgeCount[(t.v3, t.v1)] = (edgeCount[(t.v3, t.v1)] ?? 0) + 1;
     }
 
-    final visited = <int>{};
-    // Index segments so each is consumed at most once
-    final segList = cutSegments;
-    final byStart = <String, List<int>>{};
-    for (var i = 0; i < segList.length; i++) {
-      byStart.putIfAbsent(ptKey(segList[i].$1), () => []).add(i);
-    }
-
-    for (var startIdx = 0; startIdx < segList.length; startIdx++) {
-      if (visited.contains(startIdx)) continue;
-      final loop = <Vec3>[];
-      var curIdx = startIdx;
-      var guard = 0;
-      while (guard++ < segList.length + 2) {
-        if (visited.contains(curIdx)) break;
-        visited.add(curIdx);
-        final seg = segList[curIdx];
-        loop.add(seg.$1);
-        final nextKey = ptKey(seg.$2);
-        final cands = byStart[nextKey];
-        int? nextIdx;
-        if (cands != null) {
-          for (final ci in cands) {
-            if (!visited.contains(ci)) {
-              nextIdx = ci;
-              break;
-            }
-          }
+    // Any unmatched edge (u -> v) on y = 0 needs cap boundary edge (v -> u).
+    final adj = <int, List<int>>{};
+    for (final entry in edgeCount.entries) {
+      final u = entry.key.$1;
+      final v = entry.key.$2;
+      final diff = entry.value - (edgeCount[(v, u)] ?? 0);
+      if (diff > 0 &&
+          outVerts[u].y.abs() < 1e-4 &&
+          outVerts[v].y.abs() < 1e-4) {
+        final list = adj.putIfAbsent(v, () => []);
+        for (var k = 0; k < diff; k++) {
+          list.add(u);
         }
-        if (nextIdx == null) break;
-        curIdx = nextIdx;
       }
+    }
 
-      // Preserve ALL boundary vertices (do NOT drop collinear vertices!) so
-      // cap edges match clipped side-wall edges 1-to-1 with ZERO T-junctions.
-      final poly2D = _dedupeLoopXZ(loop);
-      if (poly2D.length < 3) continue;
+    // Trace all closed vertex-ID loops on y = 0 (preserving every boundary
+    // vertex so cap triangles match retained side walls with zero T-junctions).
+    final loops = <List<int>>[];
+    while (true) {
+      int? start;
+      for (final e in adj.entries) {
+        if (e.value.isNotEmpty) {
+          start = e.key;
+          break;
+        }
+      }
+      if (start == null) break;
+      final loop = <int>[start];
+      var cur = adj[start]!.removeLast();
+      var guard = outVerts.length + 16;
+      while (cur != start && guard-- > 0) {
+        loop.add(cur);
+        final nexts = adj[cur];
+        if (nexts == null || nexts.isEmpty) break;
+        cur = nexts.removeLast();
+      }
+      if (loop.length >= 3) {
+        loops.add(loop);
+      }
+    }
 
+    for (final loop in loops) {
+      final poly2D = [
+        for (final idx in loop) Offset(outVerts[idx].x, outVerts[idx].z),
+      ];
       final signedArea = KumikoGrid.polygonSignedArea(poly2D);
-      final ccwPoly = signedArea < 0 ? poly2D.reversed.toList() : poly2D;
-      final earTris = _earClip2D(ccwPoly);
+      final workLoop = signedArea < 0 ? loop.reversed.toList() : loop;
+      final workPoly = signedArea < 0 ? poly2D.reversed.toList() : poly2D;
+      final earTris = _earClip2D(workPoly);
 
       // In XZ (x right, z up), CCW normal points in -Y (since X × Z = -Y).
-      // For keepPositiveY (y >= 0), outward cap normal must point in -Y (CCW in XZ)!
-      // For !keepPositiveY (y <= 0), outward cap normal must point in +Y (CW in XZ)!
+      // For keepPositiveY (y >= 0), outward cap normal must point in -Y (CCW)!
+      // For !keepPositiveY (y <= 0), outward cap normal must point in +Y (CW)!
       for (var i = 0; i + 2 < earTris.length; i += 3) {
-        final a = ccwPoly[earTris[i]];
-        final b = ccwPoly[earTris[i + 1]];
-        final c = ccwPoly[earTris[i + 2]];
-        final ia = addVert(Vec3(a.dx, 0.0, a.dy));
-        final ib = addVert(Vec3(b.dx, 0.0, b.dy));
-        final ic = addVert(Vec3(c.dx, 0.0, c.dy));
+        final ia = workLoop[earTris[i]];
+        final ib = workLoop[earTris[i + 1]];
+        final ic = workLoop[earTris[i + 2]];
         if (ia == ib || ib == ic || ic == ia) continue;
         if (keepPositiveY) {
           outTris.add(Tri3(ia, ib, ic));
@@ -2565,20 +2740,6 @@ $configAssembleBuf  </assemble>
         }
       }
     }
-  }
-
-  static List<Offset> _dedupeLoopXZ(List<Vec3> loop) {
-    final pts = <Offset>[];
-    for (final v in loop) {
-      final o = Offset(v.x, v.z);
-      if (pts.isEmpty || (pts.last - o).distance > 1e-5) {
-        pts.add(o);
-      }
-    }
-    if (pts.length >= 2 && (pts.first - pts.last).distance < 1e-5) {
-      pts.removeLast();
-    }
-    return pts;
   }
 
   static List<int> _earClip2D(List<Offset> poly) {
@@ -2605,32 +2766,41 @@ $configAssembleBuf  </assemble>
     while (indices.length > 3 && guard-- > 0) {
       var clipped = false;
       final m = indices.length;
-      for (var i = 0; i < m; i++) {
-        final iPrev = indices[(i - 1 + m) % m];
-        final iCurr = indices[i];
-        final iNext = indices[(i + 1) % m];
-        final a = poly[iPrev];
-        final b = poly[iCurr];
-        final c = poly[iNext];
-        final cross =
-            (b.dx - a.dx) * (c.dy - a.dy) - (b.dy - a.dy) * (c.dx - a.dx);
-        if (cross <= 1e-7) continue;
+      // Pass 1: strict convex ears (cross > 1e-7).
+      // Pass 2: allow collinear subdivided boundary vertices (cross >= -1e-7)
+      // so every boundary vertex is consumed cleanly without T-junctions.
+      for (final allowCollinear in const [false, true]) {
+        for (var i = 0; i < m; i++) {
+          final iPrev = indices[(i - 1 + m) % m];
+          final iCurr = indices[i];
+          final iNext = indices[(i + 1) % m];
+          final a = poly[iPrev];
+          final b = poly[iCurr];
+          final c = poly[iNext];
+          final cross =
+              (b.dx - a.dx) * (c.dy - a.dy) - (b.dy - a.dy) * (c.dx - a.dx);
+          if (!allowCollinear && cross <= 1e-7) continue;
+          if (allowCollinear && cross < -1e-7) continue;
 
-        var anyInside = false;
-        for (var j = 0; j < m; j++) {
-          final idx = indices[j];
-          if (idx == iPrev || idx == iCurr || idx == iNext) continue;
-          if (pointInTri(poly[idx], a, b, c)) {
-            anyInside = true;
+          var anyInside = false;
+          if (cross > 1e-7) {
+            for (var j = 0; j < m; j++) {
+              final idx = indices[j];
+              if (idx == iPrev || idx == iCurr || idx == iNext) continue;
+              if (pointInTri(poly[idx], a, b, c)) {
+                anyInside = true;
+                break;
+              }
+            }
+          }
+          if (!anyInside) {
+            result.addAll([iPrev, iCurr, iNext]);
+            indices.removeAt(i);
+            clipped = true;
             break;
           }
         }
-        if (!anyInside) {
-          result.addAll([iPrev, iCurr, iNext]);
-          indices.removeAt(i);
-          clipped = true;
-          break;
-        }
+        if (clipped) break;
       }
       if (!clipped) break;
     }
@@ -2640,24 +2810,27 @@ $configAssembleBuf  </assemble>
     return result;
   }
 
-  /// Returns true if a mesh fits strictly inside a left-pointing equilateral
-  /// triangle envelope (`|y| <= (x - minX) * tan(30°) + tol`), meaning alternating
-  /// `90° / 270°` copies (even across different patterns of the same size) can
-  /// safely nest at `0.5 * base + 1.18 * spacing`.
+  /// Returns true if a mesh fits strictly inside a left-pointing triangle cone
+  /// (`|y| <= (x - minX) * min(tan(30°), depth / (2 * width)) + tol`), meaning
+  /// alternating `90° / 270°` copies can safely nest at `0.5 * footW + 1.22 * spacing`.
   static bool _canSafelyInterleaveTriangle(Mesh3D mesh) {
-    if (mesh.vertices.isEmpty) return false;
+    if (mesh.vertices.isEmpty || mesh.widthMm <= 10.0 || mesh.depthMm <= 1.0) {
+      return false;
+    }
     var minX = double.infinity;
     var maxX = double.negativeInfinity;
     for (final v in mesh.vertices) {
       if (v.x < minX) minX = v.x;
       if (v.x > maxX) maxX = v.x;
     }
-    final tan30 = math.tan(math.pi / 6.0);
+    final width = maxX - minX;
+    if (width <= 10.0) return false;
+    final slope = math.min(math.tan(math.pi / 6.0), mesh.depthMm / (2.0 * width));
     for (final v in mesh.vertices) {
-      final maxHalfY = (v.x - minX) * tan30 + 0.15;
+      final maxHalfY = (v.x - minX) * slope + 0.15;
       if (v.y.abs() > maxHalfY) return false;
     }
-    return (maxX - minX) > 10.0;
+    return true;
   }
 
   /// Checks whether a centered half-triangle mesh lies cleanly on one side of its
@@ -2735,9 +2908,13 @@ $configAssembleBuf  </assemble>
       prevRotDeg = 90.0;
     }
 
+    final meshByKey = <String, Mesh3D>{
+      for (final item in items) item.key: item.mesh,
+    };
+
     void newPlate() {
       if (current.isNotEmpty) {
-        plates.add(_centerInsertPlate(current, bedSizeMm));
+        plates.add(_centerInsertPlate(current, meshByKey, bedSizeMm));
         current = [];
       }
       cursorX = edgeMarginMm;
@@ -2890,13 +3067,14 @@ $configAssembleBuf  </assemble>
     }
 
     if (current.isNotEmpty) {
-      plates.add(_centerInsertPlate(current, bedSizeMm));
+      plates.add(_centerInsertPlate(current, meshByKey, bedSizeMm));
     }
     return plates;
   }
 
   static List<PlacedPlateItem> _centerInsertPlate(
     List<PlacedPlateItem> items,
+    Map<String, Mesh3D> meshByKey,
     double bedSize,
   ) {
     if (items.isEmpty) return items;
@@ -2905,10 +3083,25 @@ $configAssembleBuf  </assemble>
     var mnY = double.infinity;
     var mxY = double.negativeInfinity;
     for (final it in items) {
-      if (it.xMm < mnX) mnX = it.xMm;
-      if (it.xMm > mxX) mxX = it.xMm;
-      if (it.yMm < mnY) mnY = it.yMm;
-      if (it.yMm > mxY) mxY = it.yMm;
+      final mesh = meshByKey[it.meshKey];
+      if (mesh == null || mesh.vertices.isEmpty) {
+        if (it.xMm < mnX) mnX = it.xMm;
+        if (it.xMm > mxX) mxX = it.xMm;
+        if (it.yMm < mnY) mnY = it.yMm;
+        if (it.yMm > mxY) mxY = it.yMm;
+        continue;
+      }
+      final rad = it.rotZDeg * math.pi / 180.0;
+      final ca = math.cos(rad);
+      final sa = math.sin(rad);
+      for (final v in mesh.vertices) {
+        final wx = it.xMm + v.x * ca - v.y * sa;
+        final wy = it.yMm + v.x * sa + v.y * ca;
+        if (wx < mnX) mnX = wx;
+        if (wx > mxX) mxX = wx;
+        if (wy < mnY) mnY = wy;
+        if (wy > mxY) mxY = wy;
+      }
     }
     final dx = bedSize * 0.5 - (mnX + mxX) * 0.5;
     final dy = bedSize * 0.5 - (mnY + mxY) * 0.5;

@@ -75,6 +75,31 @@ class FramePlateRequirement {
   });
 }
 
+/// Exact geometric variant of a half-cut pattern insert cell so 3D export
+/// slices along the exact rotated/mirrored 30-60-90 altitude matching the
+/// 2D designer canvas.
+class InsertHalfVariant {
+  final CellHalfKind halfKind;
+  final int rotationSteps;
+  final bool mirrored;
+
+  const InsertHalfVariant({
+    required this.halfKind,
+    required this.rotationSteps,
+    this.mirrored = false,
+  });
+
+  @override
+  bool operator ==(Object other) =>
+      other is InsertHalfVariant &&
+      other.halfKind == halfKind &&
+      other.rotationSteps == rotationSteps &&
+      other.mirrored == mirrored;
+
+  @override
+  int get hashCode => Object.hash(halfKind, rotationSteps, mirrored);
+}
+
 class InsertGroupSummary {
   final String patternId;
   final String patternName;
@@ -83,8 +108,10 @@ class InsertGroupSummary {
   final Color color;
   final String colorHex;
   final int fullCount;
+  final int mirroredFullCount;
   final int leftHalfCount;
   final int rightHalfCount;
+  final Map<InsertHalfVariant, int> halfVariants;
 
   const InsertGroupSummary({
     required this.patternId,
@@ -94,8 +121,10 @@ class InsertGroupSummary {
     required this.color,
     required this.colorHex,
     required this.fullCount,
+    this.mirroredFullCount = 0,
     required this.leftHalfCount,
     required this.rightHalfCount,
+    this.halfVariants = const {},
   });
 
   int get totalCount => fullCount + leftHalfCount + rightHalfCount;
@@ -136,7 +165,15 @@ class PanelCalculationResult {
   final String wallHangerVariant; // 'Even Width' or 'Odd Width'
   final List<FramePlateRequirement> framePlates;
   final List<InsertGroupSummary> insertGroups;
-  final Map<String, ({Color color, int fullCount, int halfCount})> bgColorCounts;
+  final Map<
+      String,
+      ({
+        Color color,
+        int fullCount,
+        int halfCount,
+        int leftHalfCount,
+        int rightHalfCount,
+      })> bgColorCounts;
   final List<FilamentEstimate> filamentEstimates;
   final MakerWorldPanelPlan makerWorldPlan;
   final int totalDesignedInserts;
@@ -353,7 +390,15 @@ class PanelCalculator {
 
     // Tally BG triangles & Pattern Inserts from the actual grid!
     final grid = KumikoGrid.fromConfig(config);
-    final bgMap = <String, ({Color color, int fullCount, int halfCount})>{};
+    final bgMap = <
+        String,
+        ({
+          Color color,
+          int fullCount,
+          int halfCount,
+          int leftHalfCount,
+          int rightHalfCount,
+        })>{};
     final insertBuckets = <String, _InsertBucket>{};
     var designedCount = 0;
     var emptyCount = 0;
@@ -367,6 +412,10 @@ class PanelCalculator {
         color: bgCol,
         fullCount: (prevBg?.fullCount ?? 0) + (cell.isHalf ? 0 : 1),
         halfCount: (prevBg?.halfCount ?? 0) + (cell.isHalf ? 1 : 0),
+        leftHalfCount: (prevBg?.leftHalfCount ?? 0) +
+            (cell.halfKind == CellHalfKind.leftHalf ? 1 : 0),
+        rightHalfCount: (prevBg?.rightHalfCount ?? 0) +
+            (cell.halfKind == CellHalfKind.rightHalf ? 1 : 0),
       );
 
       if (design == null || design.isEmpty) {
@@ -386,13 +435,27 @@ class PanelCalculator {
         key,
         () => _InsertBucket(pat: pat, color: design.color, colorHex: colHex),
       );
+      final normRot = ((design.rotationSteps % 3) + 3) % 3;
       switch (cell.halfKind) {
         case CellHalfKind.full:
           bucket.full++;
+          if (design.mirrored) bucket.mirroredFull++;
         case CellHalfKind.leftHalf:
           bucket.leftHalf++;
+          final v = InsertHalfVariant(
+            halfKind: CellHalfKind.leftHalf,
+            rotationSteps: normRot,
+            mirrored: design.mirrored,
+          );
+          bucket.halfVariants[v] = (bucket.halfVariants[v] ?? 0) + 1;
         case CellHalfKind.rightHalf:
           bucket.rightHalf++;
+          final v = InsertHalfVariant(
+            halfKind: CellHalfKind.rightHalf,
+            rotationSteps: normRot,
+            mirrored: design.mirrored,
+          );
+          bucket.halfVariants[v] = (bucket.halfVariants[v] ?? 0) + 1;
       }
     }
 
@@ -406,8 +469,10 @@ class PanelCalculator {
             color: b.color,
             colorHex: b.colorHex,
             fullCount: b.full,
+            mirroredFullCount: b.mirroredFull,
             leftHalfCount: b.leftHalf,
             rightHalfCount: b.rightHalf,
+            halfVariants: Map.unmodifiable(b.halfVariants),
           ),
         )
         .toList()
@@ -505,8 +570,10 @@ class _InsertBucket {
   final Color color;
   final String colorHex;
   int full = 0;
+  int mirroredFull = 0;
   int leftHalf = 0;
   int rightHalf = 0;
+  final Map<InsertHalfVariant, int> halfVariants = {};
   _InsertBucket({
     required this.pat,
     required this.color,

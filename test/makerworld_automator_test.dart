@@ -9,6 +9,7 @@ import 'package:kmk/data/kumiko_patterns.dart';
 import 'package:kmk/data/makerworld_templates.dart';
 import 'package:kmk/engine/kumiko_grid.dart';
 import 'package:kmk/engine/makerworld_automator.dart';
+import 'package:kmk/engine/mesh_builder.dart';
 import 'package:kmk/engine/plate_packer.dart';
 import 'package:kmk/engine/threemf_exporter.dart';
 import 'package:kmk/models/kumiko_project.dart';
@@ -518,6 +519,211 @@ void main() {
         ),
         throwsA(isA<PackCancelledException>()),
       );
+    });
+
+    test('Rotated half-inserts (Small 5x5 BR Sakura Pink fan) + ALL 38 patterns x 3 rot x 2 half x 2 mirror + BG hands are 100% manifold and properly aligned', () {
+      // Helper: verify closed 2-manifold topology (0 boundary edges, 0 non-manifold edges, positive volume)
+      // and return connected component count.
+      ({int boundaryEdges, int nonManifoldEdges, double volumeMm3, int components})
+          inspectManifold(Mesh3D mesh) {
+        final edgeCount = <(int, int), int>{};
+        final parent = List<int>.generate(mesh.vertices.length, (i) => i);
+        int find(int x) {
+          var r = x;
+          while (parent[r] != r) {
+            parent[r] = parent[parent[r]];
+            r = parent[r];
+          }
+          return r;
+        }
+        final used = <int>{};
+        var vol6 = 0.0;
+        for (final t in mesh.triangles) {
+          used..add(t.v1)..add(t.v2)..add(t.v3);
+          final r1 = find(t.v1);
+          parent[find(t.v2)] = r1;
+          parent[find(t.v3)] = r1;
+          edgeCount[(t.v1, t.v2)] = (edgeCount[(t.v1, t.v2)] ?? 0) + 1;
+          edgeCount[(t.v2, t.v3)] = (edgeCount[(t.v2, t.v3)] ?? 0) + 1;
+          edgeCount[(t.v3, t.v1)] = (edgeCount[(t.v3, t.v1)] ?? 0) + 1;
+          final a = mesh.vertices[t.v1];
+          final b = mesh.vertices[t.v2];
+          final c = mesh.vertices[t.v3];
+          vol6 += a.x * (b.y * c.z - b.z * c.y) +
+              a.y * (b.z * c.x - b.x * c.z) +
+              a.z * (b.x * c.y - b.y * c.x);
+        }
+        var boundary = 0;
+        var nonMan = 0;
+        for (final e in edgeCount.entries) {
+          if (e.value > 1) nonMan++;
+          if ((edgeCount[(e.key.$2, e.key.$1)] ?? 0) != e.value) boundary++;
+        }
+        final comps = {for (final v in used) find(v)}.length;
+        return (
+          boundaryEdges: boundary,
+          nonManifoldEdges: nonMan,
+          volumeMm3: vol6 / 6.0,
+          components: comps,
+        );
+      }
+
+      // 1) Exact user regression case: Small 5x5 with Sakura Pink fan (#20 rindoasanoha)
+      //    in 2 full cells + 2 bottom-border half-cells (c2_bot rot=2, c3_bot rot=1).
+      const cfg5x5 = PanelConfig(
+        widthTriangles: 5,
+        heightTriangles: 5,
+        bedPreset: PrinterBedPreset.small180,
+      );
+      const sakuraPink = Color(0xFFE8AFCF);
+      final projFan = KumikoProject(
+        id: 'fan-5x5-regression',
+        name: 'Fan 5x5',
+        createdAt: DateTime(2026),
+        updatedAt: DateTime(2026),
+        config: cfg5x5,
+        cells: const {
+          'c2_L3': TriangleCellDesign(patternId: 'rindoasanoha', color: sakuraPink, rotationSteps: 0),
+          'c3_R3': TriangleCellDesign(patternId: 'rindoasanoha', color: sakuraPink, rotationSteps: 0),
+          'c2_bot': TriangleCellDesign(patternId: 'rindoasanoha', color: sakuraPink, rotationSteps: 2),
+          'c3_bot': TriangleCellDesign(patternId: 'rindoasanoha', color: sakuraPink, rotationSteps: 1),
+        },
+      );
+      final resFan = MakerWorldAutomator.compile(
+        project: projFan,
+        frameTemplateBytes: bytes180,
+        insertsTemplateBytes: bytesInserts,
+        encodeZip: false,
+      );
+
+      // Verify both chiral BG half-hands exist and are manifold
+      final bgHalfL = resFan.meshes['bg_half_left']!;
+      final bgHalfR = resFan.meshes['bg_half_right']!;
+      final bgLStats = inspectManifold(bgHalfL);
+      final bgRStats = inspectManifold(bgHalfR);
+      expect(bgLStats.boundaryEdges, 0);
+      expect(bgLStats.nonManifoldEdges, 0);
+      expect(bgLStats.volumeMm3, greaterThan(100.0));
+      expect(bgRStats.boundaryEdges, 0);
+      expect(bgRStats.nonManifoldEdges, 0);
+      expect(bgRStats.volumeMm3, greaterThan(100.0));
+
+      // Verify Sakura Pink fan plate has 2 full + 2 single-component connected half-fans!
+      final fanPlate = resFan.plates.firstWhere(
+        (p) => p.category == 'Pattern Inserts',
+      );
+      expect(fanPlate.items.length, 4);
+      final fullFan = resFan.meshes['mw_insert_20_full']!;
+      final halfFanL = resFan.meshes['mw_insert_20_half_l_r1']!;
+      final halfFanR = resFan.meshes['mw_insert_20_half_r_r2']!;
+
+      // Full fan aligned horizontally (width ~38.80mm, symmetric Y depth ~26.2mm)
+      expect(fullFan.widthMm, closeTo(38.80, 0.25));
+      expect(fullFan.depthMm, lessThan(27.0));
+      // BOTH half fans must be 1 single connected piece (NO 3 disconnected sticks!)
+      final halfLStats = inspectManifold(halfFanL);
+      final halfRStats = inspectManifold(halfFanR);
+      expect(halfLStats.components, 1, reason: 'c3_bot half-fan must be 1 connected piece');
+      expect(halfRStats.components, 1, reason: 'c2_bot half-fan must be 1 connected piece');
+      expect(halfLStats.boundaryEdges, 0);
+      expect(halfLStats.nonManifoldEdges, 0);
+      expect(halfLStats.volumeMm3, greaterThan(400.0));
+      expect(halfRStats.boundaryEdges, 0);
+      expect(halfRStats.nonManifoldEdges, 0);
+      expect(halfRStats.volumeMm3, greaterThan(400.0));
+      // Mirror-symmetric half fans have identical bounding dimensions
+      expect(halfFanL.widthMm, closeTo(halfFanR.widthMm, 0.05));
+      expect(halfFanL.depthMm, closeTo(halfFanR.depthMm, 0.05));
+
+      // Verify every packed item on the fan plate sits strictly inside [edgeMargin, bed - edgeMargin]
+      for (final item in fanPlate.items) {
+        final mesh = resFan.meshes[item.meshKey]!;
+        final rad = item.rotZDeg * math.pi / 180.0;
+        final ca = math.cos(rad);
+        final sa = math.sin(rad);
+        for (final v in mesh.vertices) {
+          final wx = item.xMm + v.x * ca - v.y * sa;
+          final wy = item.yMm + v.x * sa + v.y * ca;
+          expect(wx, greaterThanOrEqualTo(10.0));
+          expect(wx, lessThanOrEqualTo(170.0));
+          expect(wy, greaterThanOrEqualTo(10.0));
+          expect(wy, lessThanOrEqualTo(170.0));
+        }
+      }
+
+      // 2) Exhaustive manifold sweep across ALL 38 catalog patterns x 3 rotations x 2 mirror x both half-hands
+      //    (explicitly exercising #9 curved2 cap-sealing regression & #32 chiral Ryuso!)
+      final allPats = kKumikoPatterns.where((p) => p.makerWorldNumber > 0).toList();
+      final sweepCells = <String, TriangleCellDesign>{};
+      const cfgSweep = PanelConfig(
+        widthTriangles: 10,
+        heightTriangles: 5,
+        bedPreset: PrinterBedPreset.medium250,
+      );
+      final gridSweep = KumikoGrid.fromConfig(cfgSweep);
+      final leftHalfCells = gridSweep.cells.where((c) => c.halfKind == CellHalfKind.leftHalf).toList();
+      final rightHalfCells = gridSweep.cells.where((c) => c.halfKind == CellHalfKind.rightHalf).toList();
+      // Batch in chunks of 10 patterns per compile so every (pat, rot, mirror, halfKind) is compiled & checked!
+      for (final rot in const [0, 1, 2]) {
+        for (final mir in const [false, true]) {
+          for (var start = 0; start < allPats.length; start += leftHalfCells.length) {
+            sweepCells.clear();
+            final end = math.min(allPats.length, start + leftHalfCells.length);
+            for (var i = start; i < end; i++) {
+              final p = allPats[i];
+              final slot = i - start;
+              sweepCells[leftHalfCells[slot].key] = TriangleCellDesign(
+                patternId: p.id,
+                color: const Color(0xFFAE835B),
+                rotationSteps: rot,
+                mirrored: mir,
+              );
+              sweepCells[rightHalfCells[slot].key] = TriangleCellDesign(
+                patternId: p.id,
+                color: const Color(0xFFAE835B),
+                rotationSteps: rot,
+                mirrored: mir,
+              );
+            }
+            final res = MakerWorldAutomator.compile(
+              project: KumikoProject(
+                id: 'sweep_${rot}_${mir}_$start',
+                name: 'Sweep',
+                createdAt: DateTime(2026),
+                updatedAt: DateTime(2026),
+                config: cfgSweep,
+                cells: sweepCells,
+              ),
+              frameTemplateBytes: bytes250,
+              insertsTemplateBytes: bytesInserts,
+              options: const ThreeMfExportOptions(
+                includeBackgroundTriangles: false,
+                includePatternInserts: true,
+              ),
+              encodeZip: false,
+            );
+            for (final entry in res.meshes.entries) {
+              if (!entry.key.contains('half')) continue;
+              final st = inspectManifold(entry.value);
+              expect(
+                st.boundaryEdges,
+                0,
+                reason: '${entry.key} (rot=$rot, mir=$mir) has open boundary edges',
+              );
+              expect(
+                st.nonManifoldEdges,
+                0,
+                reason: '${entry.key} (rot=$rot, mir=$mir) has non-manifold edges',
+              );
+              expect(
+                st.volumeMm3,
+                greaterThan(200.0),
+                reason: '${entry.key} (rot=$rot, mir=$mir) has non-positive volume',
+              );
+            }
+          }
+        }
+      }
     });
   });
 }

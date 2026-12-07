@@ -425,6 +425,49 @@ class MakerWorldInsertsSpec {
   /// Official Full Background Triangle (`38.80 × 44.80 × 0.60 mm`).
   static const int bgTriangleObjectId = 84;
 
+  /// Exact nominal CAD equilateral triangle centroid X coordinate (mm) in
+  /// `Inserts.3mf` once each root object's `Metadata/model_settings.config`
+  /// `source_offset_x/y` is restored (`50 * sqrt(3) / 12`).
+  static const double cadTriangleCentroidXMm = 7.216878364870322;
+
+  /// Official `Inserts.3mf` directional (`D1`) patterns whose symmetry axis in
+  /// the restored CAD frame sits at `-60°` (pointing toward corner `E1`) instead
+  /// of `180°` (corner `E2`, canonical `(125, 216.5)`). Rotating by `+240°`
+  /// (`-120°`) around the triangle centroid aligns them to canonical `rot = 0`.
+  static const Set<int> phase240PatternNumbers = {14, 16, 17, 18, 19, 20, 21};
+
+  /// Official `Inserts.3mf` chiral (`C3`, 3-fold rotational, non-mirror)
+  /// pattern numbers (`#32` Ryūsō). All other patterns outside
+  /// [phase240PatternNumbers] have exact `D3` symmetry (`< 0.05 mm`).
+  static const Set<int> chiralPatternNumbers = {32};
+
+  /// Base phase rotation (degrees CCW in CAD XY) to align raw CAD pattern
+  /// [makerWorldNumber] to the canonical `rotationSteps == 0` frame where the
+  /// canonical apex `(125, 216.5)` sits at `E2` (`180°`, `-X`).
+  static double basePhaseDegFor(int makerWorldNumber) =>
+      phase240PatternNumbers.contains(makerWorldNumber) ? 240.0 : 0.0;
+
+  /// Normalizes `(rotationSteps, mirrored)` to the minimal equivalent pair for
+  /// [makerWorldNumber]'s verified symmetry group (`D3`, `D1`, or `C3`) so
+  /// physically identical half-cut meshes share one sub-model and pack together.
+  static ({int rotationSteps, bool mirrored}) canonicalizeHalfTransform(
+    int makerWorldNumber, {
+    required int rotationSteps,
+    required bool mirrored,
+  }) {
+    final normRot = ((rotationSteps % 3) + 3) % 3;
+    if (phase240PatternNumbers.contains(makerWorldNumber)) {
+      // D1 symmetric across canonical u = 125: mirroring before rotation is a no-op.
+      return (rotationSteps: normRot, mirrored: false);
+    }
+    if (chiralPatternNumbers.contains(makerWorldNumber)) {
+      // C3 rotationally invariant under 120°, but mirror changes chirality.
+      return (rotationSteps: 0, mirrored: mirrored);
+    }
+    // D3 symmetric: all 6 dihedral transforms produce the exact same full motif.
+    return (rotationSteps: 0, mirrored: false);
+  }
+
   /// Official MakerWorld pattern number (`1..40`) -> root `objectId` in `Inserts.3mf`.
   static const Map<int, int> patternObjectIds = {
     1: 4,

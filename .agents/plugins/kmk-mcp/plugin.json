@@ -1,0 +1,6 @@
+{
+  "name": "kmk-mcp",
+  "displayName": "kmk MCP servers",
+  "version": "1.0.0",
+  "description": "Repo-scoped MCP servers copied from flutter_ports."
+}

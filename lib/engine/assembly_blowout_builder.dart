@@ -1124,6 +1124,32 @@ class _MeshTriCache {
       aabbs: Float64List.fromList(tmpAabbs),
     );
   }
+
+  /// Fast exact point-in-CCW-triangle-mesh test in local coordinates.
+  bool containsPoint(double x, double y) {
+    for (var i = 0; i < count; i++) {
+      final ib = i * 4;
+      if (x < aabbs[ib] - 1e-6 ||
+          x > aabbs[ib + 2] + 1e-6 ||
+          y < aabbs[ib + 1] - 1e-6 ||
+          y > aabbs[ib + 3] + 1e-6) {
+        continue;
+      }
+      final ic = i * 6;
+      final ax = coords[ic];
+      final ay = coords[ic + 1];
+      final bx = coords[ic + 2];
+      final by = coords[ic + 3];
+      final cx = coords[ic + 4];
+      final cy = coords[ic + 5];
+      if ((bx - ax) * (y - ay) - (by - ay) * (x - ax) >= -1e-9 &&
+          (cx - bx) * (y - by) - (cy - by) * (x - bx) >= -1e-9 &&
+          (ax - cx) * (y - cy) - (ay - cy) * (x - cx) >= -1e-9) {
+        return true;
+      }
+    }
+    return false;
+  }
 }
 
 class _SeamCandidate {
@@ -3049,6 +3075,99 @@ class AssemblyBlowoutBuilder {
       });
     }
 
+    // Build lattice-vertex incidence tables + cached uncovered miter-junction
+    // area evaluator so the solver picks matching long+short miter chiralities
+    // (eliminating ~3.5mm / 10.6mm² collinear short+short diamond gaps!).
+    int vKeyOf(Offset p) =>
+        ((p.dx * 10.0).round() + 20000) * 40000 + ((p.dy * 10.0).round() + 20000);
+    final vertexPos = <int, Offset>{};
+    final vertexBits = <int, List<int>>{};
+    for (var bit = 0; bit < jointCount; bit++) {
+      final e = edgeGraph.jointEdgeAt(bit);
+      for (final p in [e.a, e.b]) {
+        final k = vKeyOf(p);
+        vertexPos[k] = p;
+        (vertexBits[k] ??= <int>[]).add(bit);
+      }
+    }
+    final candVerts = <List<int>>[
+      for (final c in allCandidates)
+        {
+          for (final bit in c.jointBits) ...[
+            vKeyOf(edgeGraph.jointEdgeAt(bit).a),
+            vKeyOf(edgeGraph.jointEdgeAt(bit).b),
+          ],
+        }.toList(growable: false),
+    ];
+
+    // Open area (mm²) of the 3mm joint-strut strips meeting at a lattice vertex
+    // (r = 3.6mm) not covered by [cands]. <= 0.2mm² = designed CAD clearance;
+    // ~1.5mm² = T-sliver, ~6.7mm² = split bend, ~10.6mm² = short+short diamond.
+    final gapCache = <String, double>{};
+    double junctionGapMm2(int vKey, List<int> cands) {
+      if (cands.length < 2) return 0.0;
+      final sorted = List<int>.from(cands)..sort();
+      final key = '$vKey|${sorted.join(',')}';
+      final hit = gapCache[key];
+      if (hit != null) return hit;
+
+      final v = vertexPos[vKey]!;
+      final dirs = <Offset>[];
+      for (final cIdx in sorted) {
+        for (final bit in allCandidates[cIdx].jointBits) {
+          final e = edgeGraph.jointEdgeAt(bit);
+          final Offset o;
+          if (vKeyOf(e.a) == vKey) {
+            o = e.b;
+          } else if (vKeyOf(e.b) == vKey) {
+            o = e.a;
+          } else {
+            continue;
+          }
+          final d = o - v;
+          dirs.add(d / d.distance);
+        }
+      }
+
+      const r = 3.6;
+      const step = 0.15;
+      final half = gridT * 0.5;
+      final n = (r / step).floor();
+      var open = 0.0;
+      for (var i = -n; i <= n; i++) {
+        final x = i * step;
+        for (var j = -n; j <= n; j++) {
+          final y = j * step;
+          if (x * x + y * y > r * r) continue;
+          var inStrip = false;
+          for (var dIdx = 0; dIdx < dirs.length; dIdx++) {
+            final d = dirs[dIdx];
+            if (x * d.dx + y * d.dy >= 0.0 &&
+                (y * d.dx - x * d.dy).abs() <= half) {
+              inStrip = true;
+              break;
+            }
+          }
+          if (!inStrip) continue;
+          final px = v.dx + x;
+          final py = v.dy + y;
+          var covered = false;
+          for (var k = 0; k < sorted.length; k++) {
+            final sc = allCandidates[sorted[k]];
+            if (sc.triCache.containsPoint(
+              px - sc.topLeft.dx,
+              py - sc.topLeft.dy,
+            )) {
+              covered = true;
+              break;
+            }
+          }
+          if (!covered) open += step * step;
+        }
+      }
+      return gapCache[key] = open;
+    }
+
     // 4c. Precompute exact pairwise 2D geometric conflict graph (AABB + exact
     //     Sutherland-Hodgman triangle clipping > 1e-4 mm²). Only pairs with
     //     disjoint edge masks and overlapping AABBs need narrow-phase clipping.
@@ -3164,6 +3283,37 @@ class AssemblyBlowoutBuilder {
       words[bit >> 5] &= ~(1 << (bit & 31));
     }
 
+    final placedAtVertex = <int, List<int>>{};
+    var bestGapMm2 = double.infinity;
+    var bestWorstJunctionMm2 = double.infinity;
+    const gapFreeJunctionMm2 = 0.5; // > designed-clearance residual (<= 0.2mm²)
+
+    ({double sum, double worst}) closedJunctionGap() {
+      var sum = 0.0;
+      var worst = 0.0;
+      placedAtVertex.forEach((vk, list) {
+        if (list.length < 2) return;
+        for (final b in vertexBits[vk]!) {
+          if (!isBitSet(usedMask, b) && !isBitSet(skippedMask, b)) return;
+        }
+        final g = junctionGapMm2(vk, list);
+        sum += g;
+        if (g > worst) worst = g;
+      });
+      return (sum: sum, worst: worst);
+    }
+
+    double localJunctionGap(int cIdx) {
+      var s = 0.0;
+      for (final vk in candVerts[cIdx]) {
+        final l = placedAtVertex[vk];
+        if (l != null && l.isNotEmpty) {
+          s += junctionGapMm2(vk, [...l, cIdx]);
+        }
+      }
+      return s;
+    }
+
     if (jointCount > 0 && seamParts.isNotEmpty) {
       final minUnavoidableSkips =
           math.max(0, jointCount - initialMaxPieceEdges);
@@ -3182,6 +3332,11 @@ class AssemblyBlowoutBuilder {
         var nodesAfterHit = 0;
         final passNodeBudget = maxSkips <= 2 ? 120000 : 30000;
 
+        bool searchDone() =>
+            bestCovered >= jointCount - maxSkips &&
+            nodesAfterHit > 300 &&
+            bestWorstJunctionMm2 <= gapFreeJunctionMm2;
+
         void search(
           int coveredEdges,
           int skippedEdges,
@@ -3189,9 +3344,7 @@ class AssemblyBlowoutBuilder {
           double tieSum,
         ) {
           if (nodesVisited >= passNodeBudget) return;
-          if (bestCovered >= jointCount - maxSkips && nodesAfterHit > 300) {
-            return;
-          }
+          if (searchDone()) return;
           nodesVisited++;
           if (bestCovered >= jointCount - maxSkips) nodesAfterHit++;
 
@@ -3199,6 +3352,12 @@ class AssemblyBlowoutBuilder {
           final targetMin = math.max(bestCovered, jointCount - maxSkips);
           if (jointCount - skippedEdges < targetMin) return;
           if (coveredEdges + remPieceEdges < targetMin) return;
+
+          final closed = closedJunctionGap();
+          if (jointCount - skippedEdges == bestCovered &&
+              closed.sum >= bestGapMm2 - 1e-9) {
+            return;
+          }
 
           // Scan uncovered, unskipped joint edges:
           // - Count ALL 0-option dead edges for instant multi-edge pruning!
@@ -3249,15 +3408,31 @@ class AssemblyBlowoutBuilder {
 
           if (mrvBit == -1) {
             if (coveredEdges > bestCovered ||
-                (coveredEdges == bestCovered && tieSum > bestTieScore)) {
+                (coveredEdges == bestCovered &&
+                    (closed.sum < bestGapMm2 - 1e-9 ||
+                        ((closed.sum - bestGapMm2).abs() <= 1e-9 &&
+                            tieSum > bestTieScore)))) {
               bestCovered = coveredEdges;
+              bestGapMm2 = closed.sum;
+              bestWorstJunctionMm2 = closed.worst;
               bestTieScore = tieSum;
               bestChoice = List<int>.from(currentChoice);
             }
             return;
           }
 
-          for (final cIdx in mrvOptions!) {
+          // Order MRV options by lowest local miter-junction gap first (stable on ties)
+          final ranked = [
+            for (var k = 0; k < mrvOptions!.length; k++)
+              (
+                c: mrvOptions[k],
+                g: (localJunctionGap(mrvOptions[k]) * 10.0).round(),
+                k: k,
+              ),
+          ]..sort((a, b) => a.g != b.g ? a.g.compareTo(b.g) : a.k.compareTo(b.k));
+
+          for (final r in ranked) {
+            final cIdx = r.c;
             final c = allCandidates[cIdx];
             remainingType[c.typeIndex]--;
             toggleUsed(c.maskWords);
@@ -3266,6 +3441,9 @@ class AssemblyBlowoutBuilder {
               geoBlockedCount[conflicts[k]]++;
             }
             currentChoice.add(cIdx);
+            for (final vk in candVerts[cIdx]) {
+              (placedAtVertex[vk] ??= <int>[]).add(cIdx);
+            }
 
             search(
               coveredEdges + c.edgeCount,
@@ -3274,19 +3452,21 @@ class AssemblyBlowoutBuilder {
               tieSum + c.tieBreakScore,
             );
 
+            for (final vk in candVerts[cIdx]) {
+              placedAtVertex[vk]!.removeLast();
+            }
             currentChoice.removeLast();
             for (var k = 0; k < conflicts.length; k++) {
               geoBlockedCount[conflicts[k]]--;
             }
             toggleUsed(c.maskWords);
             remainingType[c.typeIndex]++;
-            if (bestCovered >= jointCount - maxSkips && nodesAfterHit > 300) {
-              return;
-            }
+            if (searchDone()) return;
           }
 
           if (skippedEdges + 1 <= maxSkips &&
-              bestCovered < jointCount - maxSkips) {
+              (bestCovered < jointCount - maxSkips ||
+                  bestWorstJunctionMm2 > gapFreeJunctionMm2)) {
             setBit(skippedMask, mrvBit);
             search(coveredEdges, skippedEdges + 1, remPieceEdges, tieSum);
             clearBit(skippedMask, mrvBit);

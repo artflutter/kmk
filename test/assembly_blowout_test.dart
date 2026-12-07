@@ -207,9 +207,11 @@ void main() {
   });
 
   test('Small Plate 11 (6-component root 27) splits cleanly into Outer Frame (4) + Seam Covers (2)', () {
+    // Use 7x8 (rowIdx = 2) so both top & bottom borders use 1-row 29.73mm seams
+    // (requiring both Plate 11's top-handed & bottom-handed seam components!).
     const cfg = PanelConfig(
       widthTriangles: 7,
-      heightTriangles: 7,
+      heightTriangles: 8,
       bedPreset: PrinterBedPreset.small180,
     );
     final grid = KumikoGrid.fromConfig(cfg);
@@ -553,8 +555,8 @@ void main() {
           exportResult: res,
         );
 
-        // Reconstruct diagonal lattice edges from grid (with unit normals!)
-        final edges = <({Offset p25, Offset p50, Offset p75, Offset n})>[];
+        // Reconstruct diagonal lattice edges from grid (with endpoints & unit normals!)
+        final edges = <({Offset a, Offset b, Offset p25, Offset p50, Offset p75, Offset n})>[];
         final seen = <String>{};
         String pk(Offset p) => '${(p.dx * 10).round()},${(p.dy * 10).round()}';
         for (final c in grid.cells) {
@@ -568,6 +570,8 @@ void main() {
             final dy = w.dy - u.dy;
             final len = math.sqrt(dx * dx + dy * dy);
             edges.add((
+              a: u,
+              b: w,
               p25: Offset.lerp(u, w, 0.25)!,
               p50: Offset.lerp(u, w, 0.50)!,
               p75: Offset.lerp(u, w, 0.75)!,
@@ -611,11 +615,13 @@ void main() {
         expect(placed, isNotEmpty, reason: '$label should place seams');
 
         final coveredJoints = <int>{};
+        final coverBy = <int, int>{};
         var nonJointHits = 0;
         var overlapHits = 0;
         var offCenterHits = 0;
 
-        for (final s in placed) {
+        for (var sIdx = 0; sIdx < placed.length; sIdx++) {
+          final s = placed[sIdx];
           // Physical rigid-only invariant: NO optional mirrorX reflection!
           expect(
             s.mirrorX,
@@ -651,6 +657,8 @@ void main() {
                 nonJointHits++;
               } else if (!coveredJoints.add(i)) {
                 overlapHits++;
+              } else {
+                coverBy[i] = sIdx;
               }
             }
           }
@@ -689,6 +697,66 @@ void main() {
           }
         }
 
+        // Exact miter-junction gap invariant: at EVERY lattice vertex where >= 2
+        // seams meet, uncovered area inside the 3mm strut strips (r = 3.6mm) must
+        // stay <= 0.50 mm² (only the designed 0.025-0.05mm CAD clearance — ZERO
+        // 1.5mm² slivers, 6.7mm² split bends, or 10.6mm² collinear diamond gaps!).
+        final vertexEdges = <String, ({Offset pos, List<int> eIdxs, Set<int> sIdxs})>{};
+        for (final eIdx in coveredJoints) {
+          final e = edges[eIdx];
+          final sIdx = coverBy[eIdx]!;
+          for (final p in [e.a, e.b]) {
+            final vk = pk(p);
+            final entry = vertexEdges.putIfAbsent(
+              vk,
+              () => (pos: p, eIdxs: <int>[], sIdxs: <int>{}),
+            );
+            entry.eIdxs.add(eIdx);
+            entry.sIdxs.add(sIdx);
+          }
+        }
+        var maxJunctionGapMm2 = 0.0;
+        String worstVertex = '';
+        const jRadius = 3.6;
+        const jStep = 0.15;
+        final jHalf = config.gridThicknessMm * 0.5;
+        final jSteps = (jRadius / jStep).floor();
+        for (final entry in vertexEdges.values) {
+          if (entry.sIdxs.length < 2) continue;
+          final v = entry.pos;
+          final dirs = <Offset>[];
+          for (final eIdx in entry.eIdxs) {
+            final e = edges[eIdx];
+            final o = pk(e.a) == pk(v) ? e.b : e.a;
+            final d = o - v;
+            dirs.add(d / d.distance);
+          }
+          var open = 0.0;
+          for (var ix = -jSteps; ix <= jSteps; ix++) {
+            final x = ix * jStep;
+            for (var iy = -jSteps; iy <= jSteps; iy++) {
+              final y = iy * jStep;
+              if (x * x + y * y > jRadius * jRadius) continue;
+              final inStrip = dirs.any(
+                (d) => x * d.dx + y * d.dy >= 0.0 && (y * d.dx - x * d.dy).abs() <= jHalf,
+              );
+              if (!inStrip) continue;
+              final q = Offset(v.dx + x, v.dy + y);
+              final covered = entry.sIdxs.any(
+                (si) => pointInTris(placed[si].assembledTriPtsMm, q),
+              );
+              if (!covered) open += jStep * jStep;
+            }
+          }
+          if (open > maxJunctionGapMm2) {
+            maxJunctionGapMm2 = open;
+            worstVertex = '(${v.dx.toStringAsFixed(1)}, ${v.dy.toStringAsFixed(1)})';
+          }
+        }
+
+        expect(maxJunctionGapMm2, lessThanOrEqualTo(0.50),
+            reason:
+                '$label must have ZERO visible miter-junction gaps (worst vertex $worstVertex = ${maxJunctionGapMm2.toStringAsFixed(2)} mm² > 0.50 mm²)');
         expect(offCenterHits, equals(0),
             reason: '$label must align every seam strut dead-center (< 0.05mm) on the Kumiko lattice');
         expect(maxPairOverlapMm2, lessThanOrEqualTo(1e-4),
@@ -707,7 +775,7 @@ void main() {
         );
       }
 
-      // All 5 Small 180mm bed configs (matching Codex's exact proven bounds!)
+      // All 5 Small 180mm bed configs achieve 100.0% cover, 0.0 mm² overlap & <= 0.50 mm² junction gap!
       verifySeamInvariants(
         config: const PanelConfig(
             widthTriangles: 5,
@@ -724,7 +792,7 @@ void main() {
             bedPreset: PrinterBedPreset.small180),
         frameBytes: bytes180,
         label: 'Small_5x5',
-        minCoverageRatio: 32 / 34 - 1e-6,
+        minCoverageRatio: 1.0 - 1e-6,
       );
       verifySeamInvariants(
         config: const PanelConfig(
@@ -733,7 +801,7 @@ void main() {
             bedPreset: PrinterBedPreset.small180),
         frameBytes: bytes180,
         label: 'Small_6x6',
-        minCoverageRatio: 52 / 54 - 1e-6,
+        minCoverageRatio: 1.0 - 1e-6,
       );
       verifySeamInvariants(
         config: const PanelConfig(

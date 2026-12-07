@@ -397,6 +397,25 @@ class MakerWorldPanelPlan {
       profile.brSubpanel[MakerWorldProfileSpec.brKey(colIdx, rowIdx)]!;
   List<int> get selectedBrBorderIds =>
       profile.brBorder[MakerWorldProfileSpec.brKey(colIdx, rowIdx)]!;
+
+  /// Seam covers the official `180by180_v1.3mf` selections under-supply
+  /// (exact-cover + miter-junction verified for Small 5×4..10×10).
+  Map<int, ({int sourcePlateId, int qty})> get seamSupplements {
+    if (!isSupportedByProfile || profile.id != 'small_180') return const {};
+    final out = <int, ({int sourcePlateId, int qty})>{};
+    // Bottom row has nCols + 1 vertical joints; Plate 9 (Q = nCols - 1)
+    // ships 2 vertical covers per copy -> one short when nCols == 2.
+    if (nCols == 2 && (rowIdx == 2 || rowIdx == 3)) {
+      out[rowIdx == 2 ? 118 : 164] = (sourcePlateId: 9, qty: 1);
+    }
+    // Narrow (colIdx == 1) right column: needs nRows - 1 row seams, MR ships
+    // nRows - 2; the interior top-border segment has no top-handed stub seam.
+    if (colIdx == 1 && rowIdx >= 2) {
+      out[74] = (sourcePlateId: 6, qty: 1); // 88.08 × 28.46 row seam
+      out[92] = (sourcePlateId: 5, qty: 1); // 89.58 × 29.73 top-handed stub seam
+    }
+    return out;
+  }
 }
 
 /// Verified exact object-ID catalog for Paper View's official `Inserts.3mf`.

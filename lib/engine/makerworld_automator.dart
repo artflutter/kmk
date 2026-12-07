@@ -712,6 +712,25 @@ class MakerWorldAutomator {
         }
       }
 
+      // Add verified Small-180 seam supplements where official template selections
+      // under-supply a vertical/row/top-handed seam cover (100% cover + 0 gap).
+      if (options.includeBordersAndSeams) {
+        for (final e in plan.seamSupplements.entries) {
+          final prev = rawDemandMap[e.key];
+          rawDemandMap[e.key] = prev == null
+              ? (
+                  sourcePlateId: e.value.sourcePlateId,
+                  tag: '${_plateShortTag(e.value.sourcePlateId)} Seam+',
+                  qty: e.value.qty,
+                )
+              : (
+                  sourcePlateId: prev.sourcePlateId,
+                  tag: prev.tag,
+                  qty: prev.qty + e.value.qty,
+                );
+        }
+      }
+
       // Lazily parse ONLY the ~15-25 submodels actually needed by this panel!
       final packDemands =
           <PackDemand<({_TemplateRootObject obj, int sourcePlateId, String tag})>>[];
@@ -915,6 +934,23 @@ class MakerWorldAutomator {
           rawDemandMap[oid] = prev == null
               ? (sourcePlateId: pid, tag: tag, qty: q)
               : (sourcePlateId: prev.sourcePlateId, tag: prev.tag, qty: prev.qty + q);
+        }
+      }
+
+      if (options.includeBordersAndSeams) {
+        for (final e in plan.seamSupplements.entries) {
+          final prev = rawDemandMap[e.key];
+          rawDemandMap[e.key] = prev == null
+              ? (
+                  sourcePlateId: e.value.sourcePlateId,
+                  tag: '${_plateShortTag(e.value.sourcePlateId)} Seam+',
+                  qty: e.value.qty,
+                )
+              : (
+                  sourcePlateId: prev.sourcePlateId,
+                  tag: prev.tag,
+                  qty: prev.qty + e.value.qty,
+                );
         }
       }
 

@@ -1,10 +1,15 @@
 import 'package:flutter/material.dart';
 import '../data/kumiko_palette.dart';
 import '../data/kumiko_patterns.dart';
+import '../engine/assembly_blowout_builder.dart';
 import '../engine/panel_calculator.dart';
+import '../engine/plate_packer.dart';
+import '../engine/threemf_exporter.dart';
 import '../state/kumiko_controller.dart';
+import '../widgets/assembly_blowout_view.dart';
 import '../widgets/kumiko_panel_canvas.dart';
 import '../widgets/kumiko_pattern_thumbnail.dart';
+import '../widgets/plate_minimap_painter.dart';
 
 class AssemblyScreen extends StatefulWidget {
   final KumikoController controller;
@@ -15,8 +20,19 @@ class AssemblyScreen extends StatefulWidget {
 }
 
 class _AssemblyScreenState extends State<AssemblyScreen> {
+  static const _defaultOptions = ThreeMfExportOptions();
+
   String? _filterPatternId;
   String? _filterColorHex;
+
+  bool _isCompiling = false;
+  double _compileProgress = 0.0;
+  String _compileStatus = 'Loading packed plate layout...';
+  String? _planFingerprint;
+  int _compileGen = 0;
+  ThreeMfExportResult? _exportResult;
+  AssemblyBlowoutPlan? _blowoutPlan;
+  Object? _compileError;
 
   static const _stepTitles = [
     '1. Print Checklist & Sorting',
@@ -30,11 +46,256 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
   ];
 
   @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_onControllerChanged);
+    _syncPlan(notify: false);
+  }
+
+  @override
+  void didUpdateWidget(covariant AssemblyScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onControllerChanged);
+      widget.controller.addListener(_onControllerChanged);
+    }
+    _syncPlan(notify: false);
+  }
+
+  @override
+  void dispose() {
+    _compileGen++;
+    widget.controller.removeListener(_onControllerChanged);
+    super.dispose();
+  }
+
+  void _onControllerChanged() {
+    if (!mounted) return;
+    _syncPlan(notify: true);
+  }
+
+  void _syncPlan({required bool notify}) {
+    final ctrl = widget.controller;
+    final supported = ctrl.calc.makerWorldPlan.isSupportedByProfile;
+    if (!supported) {
+      _compileGen++;
+      void clear() {
+        _isCompiling = false;
+        _exportResult = null;
+        _blowoutPlan = null;
+        _planFingerprint = null;
+        _compileError = null;
+      }
+
+      if (notify && mounted) {
+        setState(clear);
+      } else {
+        clear();
+      }
+      return;
+    }
+
+    final fp = ctrl.compilationFingerprint(_defaultOptions);
+    if (_planFingerprint == fp && (_blowoutPlan != null || _isCompiling)) {
+      return;
+    }
+
+    // Reuse cached plan from Step 3 instantaneously when available!
+    final cached = ctrl.cachedCompiledPlan(_defaultOptions);
+    if (cached != null) {
+      final built = AssemblyBlowoutBuilder.build(
+        project: ctrl.project,
+        grid: ctrl.grid,
+        calc: ctrl.calc,
+        exportResult: cached,
+      );
+      void applyCached() {
+        _planFingerprint = fp;
+        _exportResult = cached;
+        _blowoutPlan = built;
+        _isCompiling = false;
+        _compileProgress = 1.0;
+        _compileError = null;
+      }
+
+      if (notify && mounted) {
+        setState(applyCached);
+      } else {
+        applyCached();
+      }
+      return;
+    }
+
+    _startPlanCompile(fp, notify: notify);
+  }
+
+  Future<void> _startPlanCompile(String fp, {required bool notify}) async {
+    final gen = ++_compileGen;
+    _planFingerprint = fp;
+    void markStart() {
+      _isCompiling = true;
+      _compileProgress = 0.03;
+      _compileStatus = 'Building packed plate blowout schema...';
+      _compileError = null;
+    }
+
+    if (notify && mounted) {
+      setState(markStart);
+    } else {
+      markStart();
+    }
+
+    try {
+      final res = await widget.controller.compileOfficialThreeMf(
+        options: _defaultOptions,
+        encodeZip: false,
+        isCancelled: () => !mounted || _compileGen != gen,
+        onProgress: (p, msg) {
+          if (!mounted || _compileGen != gen) return;
+          final clamped = p.clamp(0.0, 1.0);
+          if ((clamped - _compileProgress).abs() >= 0.02 ||
+              msg != _compileStatus ||
+              clamped >= 1.0) {
+            setState(() {
+              _compileProgress = clamped;
+              _compileStatus = msg;
+            });
+          }
+        },
+      );
+      if (!mounted || _compileGen != gen) return;
+      final built = AssemblyBlowoutBuilder.build(
+        project: widget.controller.project,
+        grid: widget.controller.grid,
+        calc: widget.controller.calc,
+        exportResult: res,
+      );
+      setState(() {
+        _exportResult = res;
+        _blowoutPlan = built;
+        _isCompiling = false;
+        _compileProgress = 1.0;
+        _compileError = null;
+      });
+    } on PackCancelledException {
+      // Superseded by newer configuration.
+    } catch (e) {
+      if (!mounted || _compileGen != gen) return;
+      setState(() {
+        _compileError = e;
+        _isCompiling = false;
+      });
+    }
+  }
+
+  void _showPlatePreviewDialog({
+    required BuildPlatePlan plate,
+    required String title,
+    String? subtitle,
+    Set<int>? highlightItemIndices,
+  }) {
+    final res = _exportResult;
+    if (res == null) return;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: const Color(0xFF1F1C1A),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 560, maxHeight: 640),
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF3A2D23),
+                        borderRadius: BorderRadius.circular(5),
+                      ),
+                      child: Text(
+                        'Plate P${plate.plateId}',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w800,
+                          color: Color(0xFFFFD166),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            title,
+                            style: const TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          if (subtitle != null)
+                            Text(
+                              subtitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 11,
+                                color: Colors.white60,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.close),
+                      onPressed: () => Navigator.of(ctx).pop(),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Expanded(
+                  child: Center(
+                    child: AspectRatio(
+                      aspectRatio: 1,
+                      child: CustomPaint(
+                        painter: PlateMiniMapPainter(
+                          plate: plate,
+                          meshes: res.meshes,
+                          bedSizeMm: res.bedSizeMm,
+                          highlightItemIndices: highlightItemIndices,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  '${plate.filamentName} • ${plate.items.length} parts • '
+                  'Layer ${plate.settings.layerHeight}mm • ${plate.settings.wallGenerator} walls',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(fontSize: 12, color: Colors.white70),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
     final ctrl = widget.controller;
     final cfg = ctrl.config;
     final calc = ctrl.calc;
-    final step = ctrl.project.assemblyStepIndex.clamp(0, _stepTitles.length - 1);
+    final step =
+        ctrl.project.assemblyStepIndex.clamp(0, _stepTitles.length - 1);
     final wide = MediaQuery.of(context).size.width >= 960;
 
     final stepListPane = Container(
@@ -194,6 +455,105 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
     );
   }
 
+  Widget _buildBlowoutOrFallback({
+    required KumikoController ctrl,
+    required PanelCalculationResult calc,
+    required AssemblyLayerFilter initialLayer,
+    bool showGluePoints = false,
+    bool focusRearParts = false,
+    required Widget fallbackCanvas,
+  }) {
+    if (_blowoutPlan != null) {
+      return AssemblyBlowoutView(
+        plan: _blowoutPlan!,
+        calc: calc,
+        initialLayer: initialLayer,
+        showGluePoints: showGluePoints,
+        focusRearParts: focusRearParts,
+        completedPlates: ctrl.project.completedPlates,
+        onTogglePlateCompleted: ctrl.togglePlateCompleted,
+      );
+    }
+    if (_isCompiling) {
+      return _buildCompilingCard();
+    }
+    return Container(
+      decoration: BoxDecoration(
+        color: const Color(0xFF141211),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFF332D29)),
+      ),
+      padding: const EdgeInsets.all(14),
+      child: fallbackCanvas,
+    );
+  }
+
+  Widget _buildCompilingCard() {
+    final pct = (_compileProgress * 100).round().clamp(0, 100);
+    return Container(
+      decoration: BoxDecoration(
+        color: const Color(0xFF141211),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFF332D29)),
+      ),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 380),
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    const Icon(
+                      Icons.layers,
+                      size: 18,
+                      color: Color(0xFFD99B5E),
+                    ),
+                    const SizedBox(width: 8),
+                    const Expanded(
+                      child: Text(
+                        'Preparing Blowout Assembly Schema',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 14,
+                        ),
+                      ),
+                    ),
+                    Text(
+                      '$pct%',
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w800,
+                        color: Color(0xFFD99B5E),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(5),
+                  child: LinearProgressIndicator(
+                    value: _compileProgress.clamp(0.03, 1.0),
+                    minHeight: 7,
+                    backgroundColor: const Color(0xFF332D29),
+                    color: const Color(0xFFD99B5E),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  _compileStatus,
+                  style: const TextStyle(fontSize: 12, color: Colors.white60),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildStepBody(
     int step,
     KumikoController ctrl,
@@ -203,28 +563,37 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
     switch (step) {
       case 0:
         return _step1PrintChecklist(ctrl, calc);
+
       case 1:
         return _visualSplit(
-          canvas: KumikoPanelCanvas(
-            grid: ctrl.grid,
+          rawCanvas: true,
+          canvas: _buildBlowoutOrFallback(
+            ctrl: ctrl,
             calc: calc,
-            cells: const {},
-            showSubpanelOverlay: true,
-            interactive: false,
+            initialLayer: AssemblyLayerFilter.inner,
+            fallbackCanvas: KumikoPanelCanvas(
+              grid: ctrl.grid,
+              calc: calc,
+              cells: const {},
+              showSubpanelOverlay: true,
+              interactive: false,
+            ),
           ),
           instructions: SingleChildScrollView(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 _instructionCard(
-                  'Arrange Your ${calc.subpanels.length} Subpanels (${calc.nCols} cols × ${calc.nRows} rows)',
+                  'Inner Layer — Arrange ${calc.subpanels.length} Subpanels (${calc.nCols} cols × ${calc.nRows} rows)',
                   [
-                    'Lay out all printed subpanels on a flat table grouped by location: TL, ML, BL, TR, MR, BR.',
+                    'Hover any subpanel on the blowout schema to see its exact packed Plate (P#) preview with that piece highlighted in gold.',
                     'CRITICAL ORIENTATION: Large dovetails on TL & TR subpanels MUST point UP ↑. Large dovetails on BL & BR subpanels MUST point DOWN ↓.',
                     'Snap each horizontal row together first (left to right) before joining rows vertically.',
                     'Your bottom-right (BR) subpanel is ${calc.lastColWidth} wide × ${calc.lastRowHeight} tall.',
                   ],
                 ),
+                const SizedBox(height: 12),
+                _layerPlateSummaryCard(AssemblyLayer.inner),
                 const SizedBox(height: 12),
                 Wrap(
                   spacing: 8,
@@ -247,49 +616,76 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
 
       case 2:
         return _visualSplit(
-          canvas: KumikoPanelCanvas(
-            grid: ctrl.grid,
+          rawCanvas: true,
+          canvas: _buildBlowoutOrFallback(
+            ctrl: ctrl,
             calc: calc,
-            cells: const {},
-            showSubpanelOverlay: true,
+            initialLayer: AssemblyLayerFilter.outerFrame,
             showGluePoints: true,
-            interactive: false,
+            fallbackCanvas: KumikoPanelCanvas(
+              grid: ctrl.grid,
+              calc: calc,
+              cells: const {},
+              showSubpanelOverlay: true,
+              showGluePoints: true,
+              interactive: false,
+            ),
           ),
-          instructions: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _instructionCard(
-                'Join Borders & Super-Glue Subpanel Rows',
-                [
-                  'Slide the TL, TR, BL, BR corner borders and straight horizontal/vertical border rails around the assembled subpanels.',
-                  'Place cardboard or scrap paper underneath to protect your work surface.',
-                  'Apply a small drop of super glue at each RED dot shown on the map between vertical subpanel rows — this stabilizes the center of the panel when lifting.',
-                  if (calc.hasUnsupportedBrCorner)
-                    'UNSUPPORTED BR CORNER: Because your BR subpanel is 1 unit wide/tall, add a drop of super glue to secure the BR corner!',
-                  if (calc.needsSuperGlueForSize)
-                    'LARGE PANEL (>3 ft wide): Use extra care when lifting; support the middle with cardboard or a wooden board.',
-                ],
-              ),
-            ],
+          instructions: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _instructionCard(
+                  'Outer Frame Layer — Borders, Corner Frames & Glue Joints',
+                  [
+                    'Hover any corner frame, L-border, or straight rail around the blowout perimeter to see exactly which packed plate (P#) to pick it from.',
+                    'Fit the 4 Corner Frames (TL, TR, BL, BR) and straight horizontal/vertical Frame Rails first, then slide the outer Border trim bars over them.',
+                    'Apply a small drop of super glue at each RED dot shown between vertical subpanel rows (place scrap cardboard underneath first).',
+                    if (calc.hasUnsupportedBrCorner)
+                      'UNSUPPORTED BR CORNER: Because your BR subpanel is 1 unit wide/tall, add a drop of super glue to secure the BR corner!',
+                    if (calc.needsSuperGlueForSize)
+                      'LARGE PANEL (>3 ft wide): Support the middle with cardboard or a wooden board when lifting.',
+                  ],
+                ),
+                const SizedBox(height: 12),
+                _layerPlateSummaryCard(AssemblyLayer.outerFrame),
+              ],
+            ),
           ),
         );
 
       case 3:
         return _visualSplit(
-          canvas: KumikoPanelCanvas(
-            grid: ctrl.grid,
+          rawCanvas: true,
+          canvas: _buildBlowoutOrFallback(
+            ctrl: ctrl,
             calc: calc,
-            cells: const {},
-            showSubpanelOverlay: true,
-            interactive: false,
+            initialLayer: AssemblyLayerFilter.seamCovers,
+            fallbackCanvas: KumikoPanelCanvas(
+              grid: ctrl.grid,
+              calc: calc,
+              cells: const {},
+              showSubpanelOverlay: true,
+              interactive: false,
+            ),
           ),
-          instructions: _instructionCard(
-            'Install Front Joint Seams',
-            [
-              'Press the zigzag seam cover strips into the front joints between subpanels to hide every seam seamlessly.',
-              'Top-row and bottom-row seams are mirror images of each other — if a seam does not drop in cleanly, try it on the opposite edge.',
-              'Optional: add a tiny dab of super glue under each seam once satisfied with the fit so seams cannot pop out when hanging.',
-            ],
+          instructions: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _instructionCard(
+                  'Seam Covers Layer — Snap In Front Joint Seams',
+                  [
+                    'Hover any vertical zigzag seam, horizontal seam, or edge seam on the blowout schema to inspect its exact location on your printed plates.',
+                    'Press each 6mm seam cover strip into the front joint grooves between subpanels to hide every seam seamlessly.',
+                    'Top-row and bottom-row seams are mirror images — if a seam does not drop in cleanly, flip it to the opposite edge.',
+                    'Optional: add a tiny dab of super glue under each seam once satisfied with the fit.',
+                  ],
+                ),
+                const SizedBox(height: 12),
+                _layerPlateSummaryCard(AssemblyLayer.seamCovers),
+              ],
+            ),
           ),
         );
 
@@ -310,24 +706,13 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
                   'Seat Background Triangles (${ctrl.config.fullTriangleCount} Full + ${ctrl.config.halfTriangleCount} Half)',
                   [
                     'Drop one thin 0.1mm-layer background triangle into the back of every cell in your frame.',
-                    'Push all 3 corners cleanly down to the bottom ledge of each triangle (using a thin flat tool or stamping tool) so none sit crooked or creased.',
-                    'Especially important if backlighting: flip or peek underneath to confirm every triangle sits flat before locking them in with pattern inserts!',
+                    'Push all 3 corners cleanly down to the bottom ledge of each triangle so none sit crooked or creased.',
+                    'Click any Plate P# badge below to preview the exact packed build plate for that color.',
                   ],
                 ),
                 const SizedBox(height: 12),
                 for (final e in calc.bgColorCounts.entries)
-                  ListTile(
-                    dense: true,
-                    leading: CircleAvatar(
-                      radius: 10,
-                      backgroundColor: e.value.color,
-                    ),
-                    title: Text(nearestFilamentName(e.value.color)),
-                    trailing: Text(
-                      '${e.value.fullCount} Full • ${e.value.halfCount} Half',
-                      style: const TextStyle(fontWeight: FontWeight.w700),
-                    ),
-                  ),
+                  _bgColorPlateTile(e.key, e.value),
               ],
             ),
           ),
@@ -338,21 +723,36 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
 
       case 6:
         return _visualSplit(
-          canvas: KumikoPanelCanvas(
-            grid: ctrl.grid,
+          rawCanvas: true,
+          canvas: _buildBlowoutOrFallback(
+            ctrl: ctrl,
             calc: calc,
-            cells: ctrl.project.cells,
-            backlightPreview: true,
-            interactive: false,
+            initialLayer: AssemblyLayerFilter.outerFrame,
+            focusRearParts: true,
+            fallbackCanvas: KumikoPanelCanvas(
+              grid: ctrl.grid,
+              calc: calc,
+              cells: ctrl.project.cells,
+              backlightPreview: true,
+              interactive: false,
+            ),
           ),
-          instructions: _instructionCard(
-            'Flip Panel, Attach Hangers & Optional LED Strip',
-            [
-              'Carefully flip the completed panel face-down onto a soft surface (support the center with cardboard/wood for wide panels).',
-              'Attach the TL Wall Hanger at the top-left rear corner and the ${calc.wallHangerVariant} TR Wall Hanger at the top-right rear corner (auto-selected for width W=${ctrl.config.widthTriangles}).',
-              'Snap in the remaining Border Background standoff rails around the back perimeter.',
-              'Optional LED Backlighting: route an LED strip inside the Border Background channel starting from the bottom center (cut a small notch for the wire). Total perimeter: ${ctrl.config.perimeterMeters.toStringAsFixed(2)} m${calc.needsLongLedStrip ? " (>5m: daisy-chain two strips!)" : " (fits a single 5m LED strip!)"}.',
-            ],
+          instructions: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _instructionCard(
+                  'Flip Panel, Rear Wall Hangers, Border Standoffs & LEDs',
+                  [
+                    'Carefully flip the completed panel face-down onto a soft surface (support the center with cardboard/wood for wide panels).',
+                    'Hover the rear hangers & 3mm border standoff rails on the blowout schema to grab them from their exact packed plates.',
+                    'Attach the TL Wall Hanger at the top-left rear corner and the ${calc.wallHangerVariant} TR Wall Hanger at the top-right rear corner (auto-selected for width W=${ctrl.config.widthTriangles}).',
+                    'Snap in the remaining 3mm Border Background standoff rails around the back perimeter.',
+                    'Optional LED Backlighting: route an LED strip inside the Border Background channel starting from the bottom center. Total perimeter: ${ctrl.config.perimeterMeters.toStringAsFixed(2)} m${calc.needsLongLedStrip ? " (>5m: daisy-chain two strips!)" : " (fits a single 5m LED strip!)"}.',
+                  ],
+                ),
+              ],
+            ),
           ),
         );
 
@@ -361,12 +761,18 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
         final wMm = ctrl.config.totalWidthMm;
         final hMm = ctrl.config.totalHeightMm;
         return _visualSplit(
-          canvas: KumikoPanelCanvas(
-            grid: ctrl.grid,
+          rawCanvas: true,
+          canvas: _buildBlowoutOrFallback(
+            ctrl: ctrl,
             calc: calc,
-            cells: ctrl.project.cells,
-            backlightPreview: ctrl.backlightPreview,
-            interactive: false,
+            initialLayer: AssemblyLayerFilter.all,
+            fallbackCanvas: KumikoPanelCanvas(
+              grid: ctrl.grid,
+              calc: calc,
+              cells: ctrl.project.cells,
+              backlightPreview: ctrl.backlightPreview,
+              interactive: false,
+            ),
           ),
           instructions: _instructionCard(
             'Mount Wall Cleats & Hang Your Kumiko Art',
@@ -375,14 +781,202 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
                   '  • Width: ${wMm.toStringAsFixed(1)} mm (${(wMm / 10).toStringAsFixed(1)} cm / ${(wMm / 25.4).toStringAsFixed(2)}")\n'
                   '  • Height: ${hMm.toStringAsFixed(1)} mm (${(hMm / 10).toStringAsFixed(1)} cm / ${(hMm / 25.4).toStringAsFixed(2)}")\n'
                   '  • Total Depth: ${ctrl.config.totalDepthMm.toStringAsFixed(0)} mm',
-              'Use a spirit level to mark the top-left and top-right corners on your wall.',
-              'Hold the TL marking template against the top-left mark and the ${calc.wallHangerVariant} TR marking template against the top-right mark, then mark the screw slot centers.',
+              'Hover the TL & TR Wall Cleats and 0.4mm Drill Templates at the top of the blowout schema to locate them on your printed plates.',
+              'Use a spirit level to mark the top-left and top-right corners on your wall, then hold the marking templates against those marks to mark screw centers.',
               'Drill, insert drywall anchors, and screw both wall cleats firmly into the wall.',
-              'Lift the panel evenly and engage ALL rungs of both French cleats (never hang only by the top rung!). Adjust cleat slots slightly if needed to level perfectly.',
+              'Lift the panel evenly and engage ALL rungs of both French cleats (never hang only by the top rung!).',
             ],
           ),
         );
     }
+  }
+
+  Widget _layerPlateSummaryCard(AssemblyLayer layer) {
+    final plan = _blowoutPlan;
+    if (plan == null) return const SizedBox.shrink();
+    final layerPieces = [
+      for (final p in plan.pieces)
+        if (p.layer == layer) p,
+    ];
+    if (layerPieces.isEmpty) return const SizedBox.shrink();
+
+    final countByPlate = <int, int>{};
+    for (final p in layerPieces) {
+      countByPlate[p.plateId] = (countByPlate[p.plateId] ?? 0) + 1;
+    }
+    final sortedIds = countByPlate.keys.toList()..sort();
+
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: const Color(0xFF211E1C),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: layer.accentColor.withValues(alpha: 0.4)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 9,
+                height: 9,
+                decoration: BoxDecoration(
+                  color: layer.accentColor,
+                  shape: BoxShape.circle,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '${layer.label} Layer Plates (${layerPieces.length} pieces)',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final pid in sortedIds)
+                InkWell(
+                  onTap: () {
+                    final plate = plan.plateById[pid];
+                    if (plate == null) return;
+                    final hiIndices = {
+                      for (final p in layerPieces)
+                        if (p.plateId == pid) p.itemIndex,
+                    };
+                    _showPlatePreviewDialog(
+                      plate: plate,
+                      title: '${layer.label} pieces on Plate P$pid',
+                      subtitle: plate.name,
+                      highlightItemIndices: hiIndices,
+                    );
+                  },
+                  borderRadius: BorderRadius.circular(6),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF3A2D23),
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(
+                        color: const Color(0xFFD99B5E).withValues(alpha: 0.65),
+                      ),
+                    ),
+                    child: Text(
+                      'P$pid (${countByPlate[pid]} pcs)',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFFFFD166),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _bgColorPlateTile(
+    String colorHex,
+    ({Color color, int fullCount, int halfCount}) info,
+  ) {
+    final locs = _blowoutPlan?.bgLocationsByColorHex[colorHex] ?? const [];
+    return Card(
+      color: const Color(0xFF231F1D),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                CircleAvatar(radius: 10, backgroundColor: info.color),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    nearestFilamentName(info.color),
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w700,
+                      fontSize: 13,
+                    ),
+                  ),
+                ),
+                Text(
+                  '${info.fullCount} Full • ${info.halfCount} Half',
+                  style: const TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: Colors.white70,
+                  ),
+                ),
+              ],
+            ),
+            if (locs.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final loc in locs)
+                    InkWell(
+                      onTap: () {
+                        final plate = _blowoutPlan?.plateById[loc.plateId];
+                        if (plate != null) {
+                          _showPlatePreviewDialog(
+                            plate: plate,
+                            title:
+                                'BG Triangles — ${nearestFilamentName(info.color)}',
+                            subtitle: plate.name,
+                            highlightItemIndices: loc.itemIndices,
+                          );
+                        }
+                      },
+                      borderRadius: BorderRadius.circular(5),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF3A2D23),
+                          borderRadius: BorderRadius.circular(5),
+                          border: Border.all(
+                            color:
+                                const Color(0xFFD99B5E).withValues(alpha: 0.7),
+                          ),
+                        ),
+                        child: Text(
+                          'Take from P${loc.plateId} (${loc.count} pcs)',
+                          style: const TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w800,
+                            color: Color(0xFFFFD166),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
   }
 
   Widget _step1PrintChecklist(
@@ -390,6 +984,161 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
     PanelCalculationResult calc,
   ) {
     final completed = ctrl.project.completedPlates;
+    final res = _exportResult;
+
+    // When the compiled packed plate plan is ready, show the REAL packed
+    // Bambu Studio plates P1..PN with live mini-plate thumbnails!
+    if (res != null) {
+      final plates = res.plates;
+      final doneCount = plates
+          .where((p) => completed.contains('packed_plate_${p.plateId}'))
+          .length;
+
+      return SingleChildScrollView(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Check off each packed Bambu Studio plate (P1–P${plates.length}) as it finishes printing. Every piece in the Blowout Schema links directly to these exact plate numbers!',
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: Colors.white.withValues(alpha: 0.75),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Chip(
+                  label: Text(
+                    '$doneCount / ${plates.length} Plates Printed',
+                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            for (final plate in plates)
+              Card(
+                color: const Color(0xFF231F1D),
+                margin: const EdgeInsets.only(bottom: 8),
+                child: InkWell(
+                  onTap: () => _showPlatePreviewDialog(
+                    plate: plate,
+                    title: 'Plate P${plate.plateId}',
+                    subtitle: plate.name,
+                  ),
+                  borderRadius: BorderRadius.circular(12),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    child: Row(
+                      children: [
+                        SizedBox(
+                          width: 58,
+                          height: 58,
+                          child: CustomPaint(
+                            painter: PlateMiniMapPainter(
+                              plate: plate,
+                              meshes: res.meshes,
+                              bedSizeMm: res.bedSizeMm,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF3A2D23),
+                            borderRadius: BorderRadius.circular(5),
+                          ),
+                          child: Text(
+                            'P${plate.plateId}',
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w800,
+                              color: Color(0xFFFFD166),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                plate.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 13,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                '${plate.filamentName} • ${plate.items.length} pcs • '
+                                '${plate.settings.layerHeight}mm • ${plate.settings.wallGenerator} • '
+                                '${plate.settings.infillDensity} ${plate.settings.infillPattern}',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: Colors.white.withValues(alpha: 0.6),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Checkbox(
+                          value: completed.contains(
+                            'packed_plate_${plate.plateId}',
+                          ),
+                          onChanged: (_) => ctrl.togglePlateCompleted(
+                            'packed_plate_${plate.plateId}',
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            const SizedBox(height: 10),
+            ExpansionTile(
+              tilePadding: EdgeInsets.zero,
+              title: const Text(
+                'Official MakerWorld 21-Plate Source Breakdown',
+                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+              ),
+              children: [
+                for (final p in calc.framePlates)
+                  ListTile(
+                    dense: true,
+                    title: Text(
+                      '${p.title}  —  ${p.formulaText}',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                    subtitle: Text(
+                      p.printProfileNote,
+                      style: const TextStyle(fontSize: 10, color: Colors.white54),
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      );
+    }
+
+    if (_isCompiling) {
+      return _buildCompilingCard();
+    }
+
+    // Fallback when panel is below official modular frame minimum size
     final totalItems = calc.framePlates.length +
         calc.bgColorCounts.length +
         calc.insertGroups.length;
@@ -399,6 +1148,14 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          if (_compileError != null)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: Text(
+                'Note: $_compileError',
+                style: const TextStyle(color: Color(0xFFFFCDD2), fontSize: 12),
+              ),
+            ),
           Row(
             children: [
               Expanded(
@@ -420,11 +1177,6 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
             ],
           ),
           const SizedBox(height: 16),
-          const Text(
-            'Frame, Border & Hanger Plates',
-            style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
-          ),
-          const SizedBox(height: 8),
           for (final p in calc.framePlates)
             Card(
               color: const Color(0xFF231F1D),
@@ -447,68 +1199,6 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
                 ),
               ),
             ),
-          const SizedBox(height: 14),
-          const Text(
-            'Background Triangles (0.10mm Layer Height)',
-            style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
-          ),
-          const SizedBox(height: 8),
-          for (final e in calc.bgColorCounts.entries)
-            Card(
-              color: const Color(0xFF231F1D),
-              child: CheckboxListTile(
-                value: completed.contains('bg_${e.key}'),
-                onChanged: (_) => ctrl.togglePlateCompleted('bg_${e.key}'),
-                secondary: CircleAvatar(
-                  radius: 12,
-                  backgroundColor: e.value.color,
-                ),
-                title: Text(
-                  'BG Triangles — ${nearestFilamentName(e.value.color)} (${e.value.fullCount} Full + ${e.value.halfCount} Half)',
-                  style: const TextStyle(
-                    fontWeight: FontWeight.w600,
-                    fontSize: 13,
-                  ),
-                ),
-                subtitle: const Text(
-                  PanelCalculator.bgInsertSettingsNote,
-                  style: TextStyle(fontSize: 11, color: Colors.white60),
-                ),
-              ),
-            ),
-          if (calc.insertGroups.isNotEmpty) ...[
-            const SizedBox(height: 14),
-            const Text(
-              'Designed Pattern Inserts (0.20mm Layer Height)',
-              style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
-            ),
-            const SizedBox(height: 8),
-            for (final grp in calc.insertGroups)
-              Card(
-                color: const Color(0xFF231F1D),
-                child: CheckboxListTile(
-                  value: completed.contains('ins_${grp.patternId}_${grp.colorHex}'),
-                  onChanged: (_) => ctrl.togglePlateCompleted(
-                    'ins_${grp.patternId}_${grp.colorHex}',
-                  ),
-                  secondary: CircleAvatar(
-                    radius: 12,
-                    backgroundColor: grp.color,
-                  ),
-                  title: Text(
-                    '${grp.makerWorldLabel} ${grp.patternName} — ${nearestFilamentName(grp.color)} (${grp.fullCount} Full${grp.halfCount > 0 ? ", ${grp.halfCount} Half" : ""})',
-                    style: const TextStyle(
-                      fontWeight: FontWeight.w600,
-                      fontSize: 13,
-                    ),
-                  ),
-                  subtitle: Text(
-                    '${PanelCalculator.patternInsertSettingsNote}${grp.needsGlueWarning ? " • Tip: delicate insert, glue if loose" : ""}',
-                    style: const TextStyle(fontSize: 11, color: Colors.white60),
-                  ),
-                ),
-              ),
-          ],
         ],
       ),
     );
@@ -534,7 +1224,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
             children: [
               const Expanded(
                 child: Text(
-                  'Tap any insert group below to spotlight ONLY its exact locations on the panel!',
+                  'Tap any insert group below to spotlight its exact locations, or click a P# badge to preview its plate!',
                   style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
                 ),
               ),
@@ -563,6 +1253,10 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
                   final selected = _filterPatternId == grp.patternId &&
                       _filterColorHex == grp.colorHex;
                   final pat = kKumikoPatternById[grp.patternId];
+                  final locs = _blowoutPlan?.insertLocationsByGroupKey[
+                          '${grp.patternId}|${grp.colorHex}'] ??
+                      const [];
+
                   return Card(
                     color: selected
                         ? const Color(0xFF3E3024)
@@ -576,44 +1270,102 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
                         width: selected ? 2 : 1,
                       ),
                     ),
-                    child: ListTile(
-                      onTap: () {
-                        setState(() {
-                          if (selected) {
-                            _filterPatternId = null;
-                            _filterColorHex = null;
-                          } else {
-                            _filterPatternId = grp.patternId;
-                            _filterColorHex = grp.colorHex;
-                          }
-                        });
-                      },
-                      leading: pat != null
-                          ? KumikoPatternThumbnail(
-                              pattern: pat,
-                              insertColor: grp.color,
-                              size: 40,
-                            )
-                          : CircleAvatar(backgroundColor: grp.color),
-                      title: Text(
-                        '${grp.makerWorldLabel} ${grp.patternName}',
-                        style: const TextStyle(
-                          fontWeight: FontWeight.w700,
-                          fontSize: 13,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        ListTile(
+                          onTap: () {
+                            setState(() {
+                              if (selected) {
+                                _filterPatternId = null;
+                                _filterColorHex = null;
+                              } else {
+                                _filterPatternId = grp.patternId;
+                                _filterColorHex = grp.colorHex;
+                              }
+                            });
+                          },
+                          leading: pat != null
+                              ? KumikoPatternThumbnail(
+                                  pattern: pat,
+                                  insertColor: grp.color,
+                                  size: 40,
+                                )
+                              : CircleAvatar(backgroundColor: grp.color),
+                          title: Text(
+                            '${grp.makerWorldLabel} ${grp.patternName}',
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w700,
+                              fontSize: 13,
+                            ),
+                          ),
+                          subtitle: Text(
+                            '${nearestFilamentName(grp.color)} • ${grp.fullCount} Full'
+                            '${grp.leftHalfCount > 0 ? ", ${grp.leftHalfCount} Left-Half" : ""}'
+                            '${grp.rightHalfCount > 0 ? ", ${grp.rightHalfCount} Right-Half" : ""}',
+                            style: const TextStyle(
+                              fontSize: 11,
+                              color: Colors.white60,
+                            ),
+                          ),
+                          trailing: Icon(
+                            selected ? Icons.visibility : Icons.touch_app,
+                            size: 18,
+                            color: selected
+                                ? const Color(0xFFFFD166)
+                                : Colors.white54,
+                          ),
                         ),
-                      ),
-                      subtitle: Text(
-                        '${nearestFilamentName(grp.color)} • ${grp.fullCount} Full'
-                        '${grp.leftHalfCount > 0 ? ", ${grp.leftHalfCount} Left-Half" : ""}'
-                        '${grp.rightHalfCount > 0 ? ", ${grp.rightHalfCount} Right-Half" : ""}',
-                        style: const TextStyle(fontSize: 11),
-                      ),
-                      trailing: selected
-                          ? const Icon(
-                              Icons.visibility,
-                              color: Color(0xFFFFD166),
-                            )
-                          : const Icon(Icons.touch_app, size: 18),
+                        if (locs.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
+                            child: Wrap(
+                              spacing: 6,
+                              runSpacing: 4,
+                              children: [
+                                for (final loc in locs)
+                                  InkWell(
+                                    onTap: () {
+                                      final plate =
+                                          _blowoutPlan?.plateById[loc.plateId];
+                                      if (plate != null) {
+                                        _showPlatePreviewDialog(
+                                          plate: plate,
+                                          title:
+                                              '${grp.makerWorldLabel} ${grp.patternName} on Plate P${loc.plateId}',
+                                          subtitle: plate.name,
+                                          highlightItemIndices: loc.itemIndices,
+                                        );
+                                      }
+                                    },
+                                    borderRadius: BorderRadius.circular(5),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 7,
+                                        vertical: 2,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xFF3A2D23),
+                                        borderRadius: BorderRadius.circular(5),
+                                        border: Border.all(
+                                          color: const Color(0xFFD99B5E)
+                                              .withValues(alpha: 0.7),
+                                        ),
+                                      ),
+                                      child: Text(
+                                        'Take from P${loc.plateId} (${loc.count} pcs)',
+                                        style: const TextStyle(
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.w700,
+                                          color: Color(0xFFFFD166),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                      ],
                     ),
                   );
                 },
@@ -627,17 +1379,20 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
   Widget _visualSplit({
     required Widget canvas,
     required Widget instructions,
+    bool rawCanvas = false,
   }) {
     final wide = MediaQuery.of(context).size.width >= 900;
-    final framedCanvas = Container(
-      decoration: BoxDecoration(
-        color: const Color(0xFF141211),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: const Color(0xFF332D29)),
-      ),
-      padding: const EdgeInsets.all(14),
-      child: canvas,
-    );
+    final framedCanvas = rawCanvas
+        ? canvas
+        : Container(
+            decoration: BoxDecoration(
+              color: const Color(0xFF141211),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: const Color(0xFF332D29)),
+            ),
+            padding: const EdgeInsets.all(14),
+            child: canvas,
+          );
 
     if (wide) {
       return Row(
@@ -652,7 +1407,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
 
     return Column(
       children: [
-        Expanded(flex: 2, child: framedCanvas),
+        Expanded(flex: 3, child: framedCanvas),
         const SizedBox(height: 14),
         Expanded(flex: 2, child: instructions),
       ],
@@ -660,48 +1415,46 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
   }
 
   Widget _instructionCard(String heading, List<String> bullets) {
-    return SingleChildScrollView(
-      child: Container(
-        padding: const EdgeInsets.all(16),
-        decoration: BoxDecoration(
-          color: const Color(0xFF211E1C),
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: const Color(0xFF332D29)),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              heading,
-              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
-            ),
-            const SizedBox(height: 12),
-            for (final b in bullets)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 10),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Padding(
-                      padding: EdgeInsets.only(top: 5),
-                      child: Icon(
-                        Icons.circle,
-                        size: 7,
-                        color: Color(0xFFD99B5E),
-                      ),
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: const Color(0xFF211E1C),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFF332D29)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            heading,
+            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 12),
+          for (final b in bullets)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Padding(
+                    padding: EdgeInsets.only(top: 5),
+                    child: Icon(
+                      Icons.circle,
+                      size: 7,
+                      color: Color(0xFFD99B5E),
                     ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        b,
-                        style: const TextStyle(fontSize: 13, height: 1.45),
-                      ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      b,
+                      style: const TextStyle(fontSize: 13, height: 1.45),
                     ),
-                  ],
-                ),
+                  ),
+                ],
               ),
-          ],
-        ),
+            ),
+        ],
       ),
     );
   }

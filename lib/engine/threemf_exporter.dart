@@ -96,6 +96,10 @@ class PlacedPlateItem {
   final double rotZDeg; // 0 or 180 for nested triangle packing
   final int extruderIndex; // 1-based filament index
   final ThreeMfPrintSettings settings;
+  final int? sourcePlateId; // Official MakerWorld source plate (1..21)
+  final int? sourceObjectId; // Official MakerWorld root object ID
+  final String? sourceTag; // Short role tag (e.g. 'TL', 'Vert Seam', 'TL Border')
+  final int? copyIndex; // 0-based copy index for identical repeated pieces
 
   const PlacedPlateItem({
     required this.meshKey,
@@ -105,6 +109,10 @@ class PlacedPlateItem {
     this.rotZDeg = 0.0,
     required this.extruderIndex,
     required this.settings,
+    this.sourcePlateId,
+    this.sourceObjectId,
+    this.sourceTag,
+    this.copyIndex,
   });
 }
 
@@ -155,6 +163,7 @@ class ThreeMfExportResult {
   final List<String> filamentHexes;
   final int totalObjectInstances;
   final int uniqueMeshCount;
+  final double bedSizeMm;
 
   const ThreeMfExportResult({
     required this.bytes,
@@ -163,6 +172,7 @@ class ThreeMfExportResult {
     required this.filamentHexes,
     required this.totalObjectInstances,
     required this.uniqueMeshCount,
+    this.bedSizeMm = 256.0,
   });
 }
 

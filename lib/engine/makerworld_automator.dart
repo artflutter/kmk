@@ -135,6 +135,7 @@ class _TemplateRootObject {
   final String name;
   final List<Vec3> worldVerts;
   final List<Tri3> worldTris;
+  final List<ComponentMeshSlice> componentSlices;
   final double minX, maxX, minY, maxY, minZ, maxZ;
 
   _TemplateRootObject({
@@ -146,6 +147,7 @@ class _TemplateRootObject {
     required this.name,
     required this.worldVerts,
     required this.worldTris,
+    required this.componentSlices,
     required this.minX,
     required this.maxX,
     required this.minY,
@@ -163,12 +165,16 @@ class _TemplateRootObject {
 
 class _PlacedTemplateInstance {
   final _TemplateRootObject source;
+  final int sourcePlateId;
+  final String sourceTag;
   final _Mat34 plateLocalTransform; // transform from submodel space to plate-local [0..bed]
   final double localCenterX;
   final double localCenterY;
   final double rotZDeg; // extra Z-rotation applied during packing
   const _PlacedTemplateInstance({
     required this.source,
+    required this.sourcePlateId,
+    required this.sourceTag,
     required this.plateLocalTransform,
     required this.localCenterX,
     required this.localCenterY,
@@ -244,6 +250,7 @@ class _FrameTemplateIndex {
 
     final worldVerts = <Vec3>[];
     final worldTris = <Tri3>[];
+    final componentSlices = <ComponentMeshSlice>[];
     var minX = double.infinity;
     var maxX = double.negativeInfinity;
     var minY = double.infinity;
@@ -251,12 +258,20 @@ class _FrameTemplateIndex {
     var minZ = double.infinity;
     var maxZ = double.negativeInfinity;
 
-    for (final c in comps) {
+    for (var cIdx = 0; cIdx < comps.length; cIdx++) {
+      final c = comps[cIdx];
       _ensureSubModelParsed(c.subModelPath);
       final raw = subMeshes[(c.subModelPath, c.subObjectId)];
       if (raw == null) continue;
       final combined = buildInfo.transform.multiply(c.transform);
       final vOff = worldVerts.length;
+      final triStart = worldTris.length;
+      var cMinX = double.infinity;
+      var cMaxX = double.negativeInfinity;
+      var cMinY = double.infinity;
+      var cMaxY = double.negativeInfinity;
+      var cMinZ = double.infinity;
+      var cMaxZ = double.negativeInfinity;
       for (final v in raw.vertices) {
         final wp = combined.apply(v);
         worldVerts.add(wp);
@@ -266,9 +281,29 @@ class _FrameTemplateIndex {
         if (wp.y > maxY) maxY = wp.y;
         if (wp.z < minZ) minZ = wp.z;
         if (wp.z > maxZ) maxZ = wp.z;
+        if (wp.x < cMinX) cMinX = wp.x;
+        if (wp.x > cMaxX) cMaxX = wp.x;
+        if (wp.y < cMinY) cMinY = wp.y;
+        if (wp.y > cMaxY) cMaxY = wp.y;
+        if (wp.z < cMinZ) cMinZ = wp.z;
+        if (wp.z > cMaxZ) cMaxZ = wp.z;
       }
       for (final t in raw.triangles) {
         worldTris.add(Tri3(vOff + t.v1, vOff + t.v2, vOff + t.v3));
+      }
+      if (raw.triangles.isNotEmpty) {
+        componentSlices.add(ComponentMeshSlice(
+          componentIndex: cIdx,
+          subObjectId: c.subObjectId,
+          triStart: triStart,
+          triCount: raw.triangles.length,
+          minX: cMinX,
+          maxX: cMaxX,
+          minY: cMinY,
+          maxY: cMaxY,
+          minZ: cMinZ,
+          maxZ: cMaxZ,
+        ));
       }
     }
     if (worldVerts.isEmpty) return null;
@@ -282,6 +317,7 @@ class _FrameTemplateIndex {
       name: objectNameMap[rootId] ?? 'Object_$rootId',
       worldVerts: worldVerts,
       worldTris: worldTris,
+      componentSlices: componentSlices,
       minX: minX,
       maxX: maxX,
       minY: minY,
@@ -651,7 +687,7 @@ class MakerWorldAutomator {
     final frameName = nearestFilamentName(config.frameColor);
 
     if (wantsAnyFrame) {
-      final rawDemandMap = <int, ({String tag, int qty})>{};
+      final rawDemandMap = <int, ({int sourcePlateId, String tag, int qty})>{};
       for (var pid = 1; pid <= 21; pid++) {
         final q = plan.plateQuantities[pid] ?? 0;
         if (q <= 0) continue;
@@ -671,14 +707,14 @@ class MakerWorldAutomator {
           if (spec.discPlaceholderIds.contains(oid)) continue;
           final prev = rawDemandMap[oid];
           rawDemandMap[oid] = prev == null
-              ? (tag: tag, qty: q)
-              : (tag: prev.tag, qty: prev.qty + q);
+              ? (sourcePlateId: pid, tag: tag, qty: q)
+              : (sourcePlateId: prev.sourcePlateId, tag: prev.tag, qty: prev.qty + q);
         }
       }
 
       // Lazily parse ONLY the ~15-25 submodels actually needed by this panel!
       final packDemands =
-          <PackDemand<({_TemplateRootObject obj, String tag})>>[];
+          <PackDemand<({_TemplateRootObject obj, int sourcePlateId, String tag})>>[];
       var resolved = 0;
       final totalUnique = rawDemandMap.length;
       for (final entry in rawDemandMap.entries) {
@@ -695,7 +731,11 @@ class MakerWorldAutomator {
         }
         packDemands.add(PackDemand(
           prototype: _buildPrototype(spec.id, obj, entry.value.tag),
-          payload: (obj: obj, tag: entry.value.tag),
+          payload: (
+            obj: obj,
+            sourcePlateId: entry.value.sourcePlateId,
+            tag: entry.value.tag,
+          ),
           quantity: entry.value.qty,
         ));
         resolved++;
@@ -853,7 +893,7 @@ class MakerWorldAutomator {
     final frameName = nearestFilamentName(config.frameColor);
 
     if (wantsAnyFrame) {
-      final rawDemandMap = <int, ({String tag, int qty})>{};
+      final rawDemandMap = <int, ({int sourcePlateId, String tag, int qty})>{};
       for (var pid = 1; pid <= 21; pid++) {
         final q = plan.plateQuantities[pid] ?? 0;
         if (q <= 0) continue;
@@ -873,13 +913,13 @@ class MakerWorldAutomator {
           if (spec.discPlaceholderIds.contains(oid)) continue;
           final prev = rawDemandMap[oid];
           rawDemandMap[oid] = prev == null
-              ? (tag: tag, qty: q)
-              : (tag: prev.tag, qty: prev.qty + q);
+              ? (sourcePlateId: pid, tag: tag, qty: q)
+              : (sourcePlateId: prev.sourcePlateId, tag: prev.tag, qty: prev.qty + q);
         }
       }
 
       final packDemands =
-          <PackDemand<({_TemplateRootObject obj, String tag})>>[];
+          <PackDemand<({_TemplateRootObject obj, int sourcePlateId, String tag})>>[];
       for (final entry in rawDemandMap.entries) {
         final obj = frameIdx.resolveRootObject(entry.key);
         if (obj == null) {
@@ -889,7 +929,11 @@ class MakerWorldAutomator {
         }
         packDemands.add(PackDemand(
           prototype: _buildPrototype(spec.id, obj, entry.value.tag),
-          payload: (obj: obj, tag: entry.value.tag),
+          payload: (
+            obj: obj,
+            sourcePlateId: entry.value.sourcePlateId,
+            tag: entry.value.tag,
+          ),
           quantity: entry.value.qty,
         ));
       }
@@ -1049,7 +1093,7 @@ class MakerWorldAutomator {
 
   static _FinalPlate _buildFinalFramePlate({
     required int bIdx,
-    required PackedBed<({_TemplateRootObject obj, String tag})> bed,
+    required PackedBed<({_TemplateRootObject obj, int sourcePlateId, String tag})> bed,
     required Color frameColor,
     required String frameName,
   }) {
@@ -1066,6 +1110,8 @@ class MakerWorldAutomator {
           .multiply(obj.buildTransform);
       instances.add(_PlacedTemplateInstance(
         source: obj,
+        sourcePlateId: p.payload.sourcePlateId,
+        sourceTag: p.payload.tag,
         plateLocalTransform: localTr,
         localCenterX: p.centerXMm,
         localCenterY: p.centerYMm,
@@ -1316,6 +1362,7 @@ class MakerWorldAutomator {
     var totalInstances = 0;
 
     final framePreviewCache = <int, Mesh3D>{};
+    final copyCounters = <(int, int), int>{};
     Mesh3D previewMeshFor(_TemplateRootObject src) {
       return framePreviewCache.putIfAbsent(src.id, () {
         final cx = src.centerX;
@@ -1324,6 +1371,21 @@ class MakerWorldAutomator {
         final centeredVerts = [
           for (final v in src.worldVerts) Vec3(v.x - cx, v.y - cy, v.z - mz),
         ];
+        final centeredSlices = [
+          for (final s in src.componentSlices)
+            ComponentMeshSlice(
+              componentIndex: s.componentIndex,
+              subObjectId: s.subObjectId,
+              triStart: s.triStart,
+              triCount: s.triCount,
+              minX: s.minX - cx,
+              maxX: s.maxX - cx,
+              minY: s.minY - cy,
+              maxY: s.maxY - cy,
+              minZ: s.minZ - mz,
+              maxZ: s.maxZ - mz,
+            ),
+        ];
         return Mesh3D(
           name: src.name,
           vertices: centeredVerts,
@@ -1331,6 +1393,7 @@ class MakerWorldAutomator {
           widthMm: src.width,
           depthMm: src.depth,
           heightMm: src.height,
+          componentSlices: centeredSlices,
         );
       });
     }
@@ -1411,6 +1474,9 @@ class MakerWorldAutomator {
 
           final pKey = 'tpl_obj_${src.id}';
           uiMeshes.putIfAbsent(pKey, () => previewMeshFor(src));
+          final copyKey = (inst.sourcePlateId, src.id);
+          final cIdx = copyCounters[copyKey] ?? 0;
+          copyCounters[copyKey] = cIdx + 1;
           uiItems.add(PlacedPlateItem(
             meshKey: pKey,
             displayName: src.name,
@@ -1419,6 +1485,10 @@ class MakerWorldAutomator {
             rotZDeg: inst.rotZDeg,
             extruderIndex: 1,
             settings: fp.settings,
+            sourcePlateId: inst.sourcePlateId,
+            sourceObjectId: src.id,
+            sourceTag: inst.sourceTag,
+            copyIndex: cIdx,
           ));
         }
       } else {
@@ -1518,6 +1588,7 @@ $plateInstancesXml  </plate>''');
         filamentHexes: filamentColors,
         totalObjectInstances: totalInstances,
         uniqueMeshCount: usedSubModelPaths.length,
+        bedSizeMm: frameIdx.physicalBed,
       );
     }
 
@@ -1635,6 +1706,7 @@ $configAssembleBuf  </assemble>
       filamentHexes: filamentColors,
       totalObjectInstances: totalInstances,
       uniqueMeshCount: usedSubModelPaths.length,
+      bedSizeMm: frameIdx.physicalBed,
     );
   }
 
@@ -1809,6 +1881,7 @@ $configAssembleBuf  </assemble>
     var totalInstances = 0;
 
     final framePreviewCache = <int, Mesh3D>{};
+    final copyCounters = <(int, int), int>{};
     Mesh3D previewMeshFor(_TemplateRootObject src) {
       return framePreviewCache.putIfAbsent(src.id, () {
         final cx = src.centerX;
@@ -1817,6 +1890,21 @@ $configAssembleBuf  </assemble>
         final centeredVerts = [
           for (final v in src.worldVerts) Vec3(v.x - cx, v.y - cy, v.z - mz),
         ];
+        final centeredSlices = [
+          for (final s in src.componentSlices)
+            ComponentMeshSlice(
+              componentIndex: s.componentIndex,
+              subObjectId: s.subObjectId,
+              triStart: s.triStart,
+              triCount: s.triCount,
+              minX: s.minX - cx,
+              maxX: s.maxX - cx,
+              minY: s.minY - cy,
+              maxY: s.maxY - cy,
+              minZ: s.minZ - mz,
+              maxZ: s.maxZ - mz,
+            ),
+        ];
         return Mesh3D(
           name: src.name,
           vertices: centeredVerts,
@@ -1824,6 +1912,7 @@ $configAssembleBuf  </assemble>
           widthMm: src.width,
           depthMm: src.depth,
           heightMm: src.height,
+          componentSlices: centeredSlices,
         );
       });
     }
@@ -1905,6 +1994,9 @@ $configAssembleBuf  </assemble>
 
           final pKey = 'tpl_obj_${src.id}';
           uiMeshes.putIfAbsent(pKey, () => previewMeshFor(src));
+          final copyKey = (inst.sourcePlateId, src.id);
+          final cIdx = copyCounters[copyKey] ?? 0;
+          copyCounters[copyKey] = cIdx + 1;
           uiItems.add(PlacedPlateItem(
             meshKey: pKey,
             displayName: src.name,
@@ -1913,6 +2005,10 @@ $configAssembleBuf  </assemble>
             rotZDeg: inst.rotZDeg,
             extruderIndex: 1,
             settings: fp.settings,
+            sourcePlateId: inst.sourcePlateId,
+            sourceObjectId: src.id,
+            sourceTag: inst.sourceTag,
+            copyIndex: cIdx,
           ));
         }
       } else {
@@ -2019,6 +2115,7 @@ $plateInstancesXml  </plate>''');
         filamentHexes: filamentColors,
         totalObjectInstances: totalInstances,
         uniqueMeshCount: usedSubModelPaths.length,
+        bedSizeMm: frameIdx.physicalBed,
       );
     }
 
@@ -2153,6 +2250,7 @@ $configAssembleBuf  </assemble>
       filamentHexes: filamentColors,
       totalObjectInstances: totalInstances,
       uniqueMeshCount: usedSubModelPaths.length,
+      bedSizeMm: frameIdx.physicalBed,
     );
   }
 

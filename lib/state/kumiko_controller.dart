@@ -79,6 +79,10 @@ class KumikoController extends ChangeNotifier {
   Uint8List? _makerWorldBytes;
   MakerWorldProfileInspection? _makerWorldInfo;
 
+  // Shared compiled plate plan cache (shared between Export & Assembly Guide)
+  String? _cachedPlanKey;
+  ThreeMfExportResult? _cachedPlanResult;
+
   Timer? _autoSaveTimer;
 
   KumikoController({ProjectStorage? storage})
@@ -916,6 +920,31 @@ class KumikoController extends ChangeNotifier {
     notifyListeners();
   }
 
+  String compilationFingerprint(ThreeMfExportOptions options) {
+    final c = _project.config;
+    final cellHash = Object.hashAllUnordered([
+      for (final e in _project.cells.entries)
+        Object.hash(
+          e.key,
+          e.value.patternId,
+          e.value.color.toARGB32(),
+          e.value.bgColor?.toARGB32() ?? 0,
+        ),
+    ]);
+    return '${_project.id}|${c.widthTriangles}x${c.heightTriangles}|'
+        '${c.effectiveBedSizeMm}|${c.pitchMm}|${c.frameDepthMm}|'
+        '${c.frameColor.toARGB32()}|${c.defaultBgColor.toARGB32()}|$cellHash|'
+        '${options.includeFrameSubpanels}|${options.includeBordersAndSeams}|'
+        '${options.includeWallHangers}|${options.includeBackgroundTriangles}|'
+        '${options.includePatternInserts}|${options.edgeMarginMm}|'
+        '${_makerWorldInfo?.fileName ?? "bundled"}';
+  }
+
+  ThreeMfExportResult? cachedCompiledPlan(ThreeMfExportOptions options) {
+    final fp = compilationFingerprint(options);
+    return _cachedPlanKey == fp ? _cachedPlanResult : null;
+  }
+
   /// Compiles a 100% authentic Bambu Studio `.3mf` directly from Paper View's
   /// official MakerWorld #1614814 templates (`180by180_v1.3mf` / `250by250_v1.3mf`
   /// + `Inserts.3mf`) using exact 21-plate manual splitting, selection, quantity,
@@ -929,6 +958,11 @@ class KumikoController extends ChangeNotifier {
     void Function(double progress, String status)? onProgress,
     bool Function()? isCancelled,
   }) async {
+    final fp = compilationFingerprint(options);
+    if (!encodeZip && _cachedPlanKey == fp && _cachedPlanResult != null) {
+      onProgress?.call(1.0, 'Ready (${_cachedPlanResult!.plates.length} plates)');
+      return _cachedPlanResult!;
+    }
     onProgress?.call(0.01, 'Loading official MakerWorld templates...');
     final frameBytes = _makerWorldBytes ??
         await MakerWorldAssetLoader.loadFrameTemplate(_project.config);
@@ -945,7 +979,7 @@ class KumikoController extends ChangeNotifier {
     }
     onProgress?.call(0.02, 'Loading official Inserts.3mf catalog...');
     final insertsBytes = await MakerWorldAssetLoader.loadInsertsTemplate();
-    return MakerWorldAutomator.compileAsync(
+    final res = await MakerWorldAutomator.compileAsync(
       project: _project,
       frameTemplateBytes: frameBytes,
       insertsTemplateBytes: insertsBytes,
@@ -954,6 +988,9 @@ class KumikoController extends ChangeNotifier {
       onProgress: onProgress,
       isCancelled: isCancelled,
     );
+    _cachedPlanKey = fp;
+    _cachedPlanResult = res;
+    return res;
   }
 
   Future<({ThreeMfExportResult result, String? savedLocation})> exportThreeMf({

@@ -19,6 +19,40 @@ class Tri3 {
   const Tri3(this.v1, this.v2, this.v3);
 }
 
+/// Triangle range & centered 3D bounds of one physical sub-component inside a
+/// multi-component `.3mf` root object (e.g. Small Plate 11's 6-part assembly).
+class ComponentMeshSlice {
+  final int componentIndex;
+  final int subObjectId;
+  final int triStart;
+  final int triCount;
+  final double minX;
+  final double maxX;
+  final double minY;
+  final double maxY;
+  final double minZ;
+  final double maxZ;
+
+  const ComponentMeshSlice({
+    required this.componentIndex,
+    required this.subObjectId,
+    required this.triStart,
+    required this.triCount,
+    required this.minX,
+    required this.maxX,
+    required this.minY,
+    required this.maxY,
+    required this.minZ,
+    required this.maxZ,
+  });
+
+  double get widthMm => maxX - minX;
+  double get depthMm => maxY - minY;
+  double get heightMm => maxZ - minZ;
+  double get centerX => (minX + maxX) * 0.5;
+  double get centerY => (minY + maxY) * 0.5;
+}
+
 /// Watertight 3D triangle mesh in millimeters, resting on z >= 0 and centered in XY.
 class Mesh3D {
   final String name;
@@ -27,6 +61,7 @@ class Mesh3D {
   final double widthMm;
   final double depthMm;
   final double heightMm;
+  final List<ComponentMeshSlice> componentSlices;
 
   const Mesh3D({
     required this.name,
@@ -35,6 +70,7 @@ class Mesh3D {
     required this.widthMm,
     required this.depthMm,
     required this.heightMm,
+    this.componentSlices = const [],
   });
 
   bool get isEmpty => vertices.isEmpty || triangles.isEmpty;

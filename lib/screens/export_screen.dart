@@ -6,6 +6,7 @@ import '../engine/plate_packer.dart';
 import '../engine/threemf_exporter.dart';
 import '../models/kumiko_project.dart';
 import '../state/kumiko_controller.dart';
+import '../widgets/plate_minimap_painter.dart';
 
 class ExportScreen extends StatefulWidget {
   final KumikoController controller;
@@ -1015,7 +1016,7 @@ class _ExportScreenState extends State<ExportScreen> {
                     child: AspectRatio(
                       aspectRatio: 1,
                       child: CustomPaint(
-                        painter: _PlateMiniMapPainter(
+                        painter: PlateMiniMapPainter(
                           plate: plate,
                           meshes: meshes,
                           bedSizeMm: bedSizeMm,
@@ -1113,7 +1114,7 @@ class _BuildPlateCard extends StatelessWidget {
                 child: AspectRatio(
                   aspectRatio: 1,
                   child: CustomPaint(
-                    painter: _PlateMiniMapPainter(
+                    painter: PlateMiniMapPainter(
                       plate: plate,
                       meshes: meshes,
                       bedSizeMm: bedSizeMm,
@@ -1173,140 +1174,4 @@ class _BuildPlateCard extends StatelessWidget {
       ),
     );
   }
-}
-
-class _PlateMiniMapPainter extends CustomPainter {
-  final BuildPlatePlan plate;
-  final Map<String, Mesh3D> meshes;
-  final double bedSizeMm;
-  final double edgeMarginMm;
-
-  _PlateMiniMapPainter({
-    required this.plate,
-    required this.meshes,
-    required this.bedSizeMm,
-    required this.edgeMarginMm,
-  });
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final side = math.min(size.width, size.height);
-    final ox = (size.width - side) * 0.5;
-    final oy = (size.height - side) * 0.5;
-    final scale = side / bedSizeMm;
-
-    // PEI Build plate background
-    final bedRect = Rect.fromLTWH(ox, oy, side, side);
-    final bedRRect = RRect.fromRectAndRadius(bedRect, const Radius.circular(6));
-    canvas.drawRRect(bedRRect, Paint()..color = const Color(0xFF171615));
-
-    canvas.save();
-    canvas.clipRRect(bedRRect);
-
-    // 25mm grid lines
-    final gridPaint = Paint()
-      ..color = Colors.white.withValues(alpha: 0.06)
-      ..strokeWidth = 0.8;
-    for (var mm = 25.0; mm < bedSizeMm; mm += 25.0) {
-      final d = mm * scale;
-      canvas.drawLine(Offset(ox + d, oy), Offset(ox + d, oy + side), gridPaint);
-      canvas.drawLine(Offset(ox, oy + d), Offset(ox + side, oy + d), gridPaint);
-    }
-
-    // Safe edge keepout boundary (for insert plates)
-    if (plate.category.contains('Insert')) {
-      final marginPx = edgeMarginMm * scale;
-      canvas.drawRect(
-        Rect.fromLTWH(
-          ox + marginPx,
-          oy + marginPx,
-          side - 2 * marginPx,
-          side - 2 * marginPx,
-        ),
-        Paint()
-          ..color = const Color(0xFFD99B5E).withValues(alpha: 0.22)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.0,
-      );
-    }
-
-    // Render ACTUAL top-down 3D mesh geometry (upward-facing triangles, Y-up -> screen Y-down)
-    final baseCol = plate.filamentColor;
-    final lum = baseCol.computeLuminance();
-    final drawCol = lum < 0.04
-        ? Color.lerp(baseCol, const Color(0xFF5A5A62), 0.55)!
-        : baseCol;
-
-    final fillPaint = Paint()
-      ..color = drawCol.withValues(alpha: 0.92)
-      ..style = PaintingStyle.fill
-      ..isAntiAlias = true;
-    final edgePaint = Paint()
-      ..color = Colors.white.withValues(alpha: lum < 0.08 ? 0.22 : 0.10)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 0.4
-      ..isAntiAlias = true;
-
-    for (final item in plate.items) {
-      final mesh = meshes[item.meshKey];
-      if (mesh == null || mesh.isEmpty) continue;
-
-      final rad = item.rotZDeg * math.pi / 180.0;
-      final cosA = math.cos(rad);
-      final sinA = math.sin(rad);
-
-      final path = Path();
-      final verts = mesh.vertices;
-      for (final tri in mesh.triangles) {
-        final a = verts[tri.v1];
-        final b = verts[tri.v2];
-        final c = verts[tri.v3];
-        // Compute 3D face normal; draw all upward-facing faces (nz > 0.25 * len)
-        final ux = b.x - a.x;
-        final uy = b.y - a.y;
-        final uz = b.z - a.z;
-        final vx = c.x - a.x;
-        final vy = c.y - a.y;
-        final vz = c.z - a.z;
-        final nx = uy * vz - uz * vy;
-        final ny = uz * vx - ux * vz;
-        final nz = ux * vy - uy * vx;
-        if (nz <= 1e-6) continue;
-        final nLenSq = nx * nx + ny * ny + nz * nz;
-        if (nz * nz < 0.15 * nLenSq) continue;
-
-        final ax = ox + (item.xMm + a.x * cosA - a.y * sinA) * scale;
-        final ay =
-            oy + (bedSizeMm - (item.yMm + a.x * sinA + a.y * cosA)) * scale;
-        final bx = ox + (item.xMm + b.x * cosA - b.y * sinA) * scale;
-        final by =
-            oy + (bedSizeMm - (item.yMm + b.x * sinA + b.y * cosA)) * scale;
-        final cx = ox + (item.xMm + c.x * cosA - c.y * sinA) * scale;
-        final cy =
-            oy + (bedSizeMm - (item.yMm + c.x * sinA + c.y * cosA)) * scale;
-
-        path
-          ..moveTo(ax, ay)
-          ..lineTo(bx, by)
-          ..lineTo(cx, cy)
-          ..close();
-      }
-      canvas.drawPath(path, fillPaint);
-      canvas.drawPath(path, edgePaint);
-    }
-
-    canvas.restore();
-
-    // Outer plate border
-    canvas.drawRRect(
-      bedRRect,
-      Paint()
-        ..color = Colors.white24
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.2,
-    );
-  }
-
-  @override
-  bool shouldRepaint(covariant _PlateMiniMapPainter old) => true;
 }

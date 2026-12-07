@@ -70,7 +70,7 @@
     "vscode-browser": {
       "command": "node",
       "args": [
-        "${HOME}/.integrated-browser-mcp/mcp-server.mjs"
+        "/Users/vasilich/.integrated-browser-mcp/mcp-server.mjs"
       ]
     },
     "vscode": {

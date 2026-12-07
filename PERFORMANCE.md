@@ -130,3 +130,81 @@ The script uses the first tab in that dedicated Chrome session and clears storag
 for `http://127.0.0.1:8765`. Run with no competing CPU-heavy work. For a before/after
 comparison, rebuild each revision with the same SDK and repeat with distinct run
 labels.
+
+## Assembly guide responsiveness — 2026-12-08
+
+The guide previously called the full assembly seam solver synchronously, including
+when reusing an already packed export. A cold native test of the reported 14×13
+panel on the Small 180 mm bed spent 2,877 ms packing, then blocked for another
+3,142 ms building the assembly diagram.
+
+The seam search now uses an explicit depth-first continuation stack. Its async
+runner yields to the event loop on an 8 ms work budget and checks cancellation
+between continuations. The synchronous validation entry point drains the same
+solver. Candidate ranking, search budgets, geometry, and plate references are
+preserved. CAD preparation and final materialization remain synchronous; the
+budget is not a hard bound on every operation.
+
+Completed diagrams are weakly cached by compiled result and design snapshots.
+Checklist/step changes preserve that cache. The screen snapshots its inputs,
+rejects stale completions, and clears old results when a new design starts.
+The print checklist appears as soon as packing finishes; the diagram's finishing
+indicator remains animated while seams are solved. Checklist rows and thumbnails
+are created lazily with a sliver list.
+
+The new 14×13 regression checks mid-search cancellation, event-loop heartbeats,
+identical synchronous/async part placement, cache reuse, and invalidation. In a
+Flutter 3.50 native debug run, the resumable build took 3,459 ms with 418 timer
+heartbeats and a longest observed timer gap of 34 ms. That run follows a cancelled
+build, so it is **not a matched cold-start speed benchmark**. This change targets
+responsiveness and repeated opens, rather than reducing cold packing time.
+A separate 200-plate widget test verifies lazy thumbnail creation and safe screen
+disposal. The original solver and the revised solver produced identical positions,
+rotations, component references, and seam triangles for all 171 parts of the
+reported panel. Logs are in the ignored `build/performance/assembly-*.txt` files.
+
+Final verification: **37/37 tests pass** with Flutter 3.50 in an isolated copy,
+including the six assembly geometry cases and full application workflow. The web
+profile build succeeds. Analysis reports no errors or warnings (21 informational
+Material import deprecations). Browser/device frame timing was not measured for
+this change.
+
+## Assembly hover — 2026-12-08
+
+Assembly hover used to repaint and replay the entire CAD scene for every focus
+animation frame. Retained Flutter layers alone still left CanvasKit spending
+most of its time replaying Skia pictures. The settled scene now has one explicit,
+resolution-matched raster cache; hover/selection animate in a separate layer
+containing only the focused parts. Layer transitions use vectors. Zoom/size/plan
+changes invalidate the raster; pan reuses it. Raster allocation is capped at
+8 million pixels / 4096 pixels per side, with vector rendering beyond that cap.
+Images are disposed when replaced, when stale async work completes, or on exit.
+
+Pointer moves are coalesced to one hit test per frame. A spatial index, cached
+paint order, and cached scene bounds avoid scanning/sorting the whole model.
+Exact CAD-path picking and thin-part tolerance remain. Non-focused colors now
+stay steady during hover, and the focus outline replaces the blurred halo.
+
+Matched Chrome 158.0.8127.108, Flutter 3.50 profile/CanvasKit runs at 1440×1000:
+14×13 Small 180 mm panel, All Front, 120 pointer positions, fresh isolated browser
+storage, identical sweep, and no concurrent build/test work during measurement.
+
+| Hover metric | Before | After |
+| --- | ---: | ---: |
+| Browser main-thread work | 3,830 ms | 1,684 ms (**56% less**) |
+| p95 animation-frame interval | 49.9 ms | 16.8 ms |
+| Frame intervals over 32 ms | 109 | 2 |
+| Long tasks over 50 ms | 0 | 1 (62 ms) |
+
+These are single-run browser measurements, not mobile-device guarantees. The
+remaining long task is included rather than claiming every frame meets budget.
+`tool/profile_assembly_hover.cjs` reproduces the sweep against before/after builds
+served on ports 8767/8768; set `NODE_PATH` to an installation of Playwright and
+optionally `CHROME_PATH` to the browser executable. Artifacts, screenshots, and a
+CPU profile are in the ignored `build/performance/hover-*` files.
+
+Two real-geometry regressions cover retained hover painting, exact selection,
+zoom, layer switching, pending-hover disposal, raster reuse, raster invalidation,
+and image disposal. All eight selected hover/UI/workflow regressions pass.
+The final web profile build succeeds. Analysis has no errors or warnings;
+only the SDK's Material import deprecation notices remain.

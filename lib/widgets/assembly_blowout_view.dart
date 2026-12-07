@@ -1,5 +1,8 @@
+import 'dart:async';
+import 'dart:ui' as ui;
 import 'dart:math' as math;
 import 'package:flutter/gestures.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/material.dart';
 import '../engine/assembly_blowout_builder.dart';
 import '../engine/panel_calculator.dart';
@@ -58,19 +61,76 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
   late final AnimationController _focusAnimCtrl;
   late final Animation<double> _focusAnim;
   late final Listenable _canvasAnim;
+  final _sceneRaster = _AssemblySceneRaster();
   late List<BlowoutPiece> _allOrderedPieces;
+  late Map<String, BlowoutPiece> _piecesById;
+  late Map<AssemblyLayerFilter, Rect> _sceneBounds;
+  final _hitBuckets = <(int, int), List<BlowoutPiece>>{};
+  static const _hitBucketMm = 80.0;
+  int? _hoverFrameId;
+  Offset? _pendingHover;
+
   BlowoutPiece? _hoveredPiece;
   BlowoutPiece? _selectedPiece;
   Map<String, double> _fromFocusWeights = const {};
   Map<String, double> _toFocusWeights = const {};
-  double _fromAnyFocus = 0.0;
-  double _toAnyFocus = 0.0;
   double _currentZoom = 1.0;
 
   TransformationController? _ownedZoomCtrl;
   TransformationController get _zoomCtrl =>
       widget.transformationController ??
       (_ownedZoomCtrl ??= TransformationController());
+
+  void _indexPlan() {
+    _allOrderedPieces = _paintOrder(widget.plan.pieces);
+    _piecesById = {for (final p in _allOrderedPieces) p.id: p};
+    _sceneBounds = {
+      for (final f in AssemblyLayerFilter.values)
+        f: widget.plan.sceneBoundsFor(f),
+    };
+    _hitBuckets.clear();
+    for (final piece in _allOrderedPieces) {
+      // Match the maximum hit-test slop (7.5 mm) plus the bounds guard (2 mm).
+      final r = piece.assembledBoundsMm.inflate(9.5);
+      for (
+        var x = (r.left / _hitBucketMm).floor();
+        x <= (r.right / _hitBucketMm).floor();
+        x++
+      ) {
+        for (
+          var y = (r.top / _hitBucketMm).floor();
+          y <= (r.bottom / _hitBucketMm).floor();
+          y++
+        ) {
+          (_hitBuckets[(x, y)] ??= []).add(piece);
+        }
+      }
+    }
+  }
+
+  void _cancelPendingHover() {
+    if (_hoverFrameId != null) {
+      SchedulerBinding.instance.cancelFrameCallbackWithId(_hoverFrameId!);
+    }
+    _hoverFrameId = null;
+    _pendingHover = null;
+  }
+
+  void _queueHover(Offset position, Size canvasSize) {
+    _pendingHover = position;
+    _hoverFrameId ??= SchedulerBinding.instance.scheduleFrameCallback((_) {
+      _hoverFrameId = null;
+      final position = _pendingHover;
+      _pendingHover = null;
+      if (!mounted || position == null) return;
+      final hit = _hitTestChildPos(_viewportToChild(position), canvasSize);
+      if (hit?.id == _hoveredPiece?.id) return;
+      setState(() {
+        _hoveredPiece = hit;
+        _animateFocusTransition(nextHovered: hit, nextSelected: _selectedPiece);
+      });
+    });
+  }
 
   @override
   void initState() {
@@ -80,7 +140,7 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
       widget.focusRearParts,
     );
     _prevLayerFilter = _layerFilter;
-    _allOrderedPieces = _paintOrder(widget.plan.pieces);
+    _indexPlan();
     _layerAnimCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 260),
@@ -104,8 +164,6 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
     if (_selectedPiece != null) {
       _fromFocusWeights = {_selectedPiece!.id: 1.0};
       _toFocusWeights = {_selectedPiece!.id: 1.0};
-      _fromAnyFocus = 1.0;
-      _toAnyFocus = 1.0;
     }
     _currentZoom =
         _zoomCtrl.value.getMaxScaleOnAxis().clamp(_minZoom, _maxZoom);
@@ -138,8 +196,6 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
       if (nextHovered != null) nextHovered.id,
       if (nextSelected != null) nextSelected.id,
     };
-    final curAny = _fromAnyFocus + (_toAnyFocus - _fromAnyFocus) * _focusAnim.value;
-    final nextAny = nextFocusedIds.isNotEmpty ? 1.0 : 0.0;
 
     final nextFrom = <String, double>{};
     final nextTo = <String, double>{};
@@ -154,8 +210,6 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
 
     _fromFocusWeights = nextFrom;
     _toFocusWeights = nextTo;
-    _fromAnyFocus = curAny;
-    _toAnyFocus = nextAny;
     _focusAnimCtrl.forward(from: 0.0);
   }
 
@@ -164,6 +218,7 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
     bool preserveCompatibleSelection = false,
   }) {
     if (_layerFilter == next) return;
+    _cancelPendingHover();
     final keepSelection = preserveCompatibleSelection &&
         _selectedPiece != null &&
         next.includesPiece(_selectedPiece!);
@@ -206,6 +261,7 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
     if (oldWidget.initialLayer != widget.initialLayer ||
         oldWidget.focusRearParts != widget.focusRearParts ||
         oldWidget.stepKey != widget.stepKey) {
+      _cancelPendingHover();
       final next = _resolveInitialFilter(
         widget.initialLayer,
         widget.focusRearParts,
@@ -221,15 +277,14 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
       // Preserve camera zoom/pan across step & layer changes for zero jump!
     }
     if (oldWidget.plan != widget.plan) {
-      _allOrderedPieces = _paintOrder(widget.plan.pieces);
+      _cancelPendingHover();
+      _indexPlan();
       _prevLayerFilter = _layerFilter;
       _layerAnimCtrl.value = 1.0;
       _hoveredPiece = null;
       _selectedPiece = null;
       _fromFocusWeights = const {};
       _toFocusWeights = const {};
-      _fromAnyFocus = 0.0;
-      _toAnyFocus = 0.0;
       _focusAnimCtrl.value = 1.0;
       if (oldWidget.plan.panelWidthMm != widget.plan.panelWidthMm ||
           oldWidget.plan.panelHeightMm != widget.plan.panelHeightMm ||
@@ -248,15 +303,14 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
 
   @override
   void dispose() {
+    _cancelPendingHover();
+    _sceneRaster.dispose();
     _layerAnimCtrl.dispose();
     _focusAnimCtrl.dispose();
     _zoomCtrl.removeListener(_onZoomChanged);
     _ownedZoomCtrl?.dispose();
     super.dispose();
   }
-
-  List<BlowoutPiece> get _visiblePieces =>
-      widget.plan.piecesForLayer(_layerFilter);
 
   void _selectPiece(BlowoutPiece? piece) {
     setState(() {
@@ -275,8 +329,8 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
   }) {
     // Use unified stableFrontSceneBounds across all 4 front stack layers (zero
     // jump!), and smoothly glide bounds if transitioning Front <-> Rear.
-    final fromBounds = widget.plan.sceneBoundsFor(_prevLayerFilter);
-    final toBounds = widget.plan.sceneBoundsFor(_layerFilter);
+    final fromBounds = _sceneBounds[_prevLayerFilter]!;
+    final toBounds = _sceneBounds[_layerFilter]!;
     final t = animT ?? _layerAnim.value;
     final bounds = (t >= 0.999 || fromBounds == toBounds)
         ? toBounds
@@ -304,28 +358,28 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
         : viewportPos;
   }
 
-  Offset _childToSceneMm(Offset childPos, Size canvasSize) {
+  BlowoutPiece? _hitTestChildPos(Offset childPos, Size canvasSize) {
     final vp = _computeViewport(canvasSize);
-    return Offset(
+    final ptMm = Offset(
       (childPos.dx - vp.ox) / vp.scale,
       (childPos.dy - vp.oy) / vp.scale,
     );
-  }
-
-  BlowoutPiece? _hitTestChildPos(Offset childPos, Size canvasSize) {
-    final vp = _computeViewport(canvasSize);
-    final ptMm = _childToSceneMm(childPos, canvasSize);
-    final ordered = _paintOrder(_visiblePieces);
+    final ordered = _hitBuckets[(
+      (ptMm.dx / _hitBucketMm).floor(),
+      (ptMm.dy / _hitBucketMm).floor(),
+    )] ?? const <BlowoutPiece>[];
     final effectivePxPerMm = vp.scale * _currentZoom;
     final slopMm = (6.5 / math.max(0.25, effectivePxPerMm)).clamp(1.5, 7.5);
 
     // Reverse paint order so topmost visible real CAD meshes win!
     for (var i = ordered.length - 1; i >= 0; i--) {
       final p = ordered[i];
+      if (!_layerFilter.includesPiece(p)) continue;
       if (p.containsPointMm(ptMm, toleranceMm: 0.0)) return p;
     }
     for (var i = ordered.length - 1; i >= 0; i--) {
       final p = ordered[i];
+      if (!_layerFilter.includesPiece(p)) continue;
       if (p.containsPointMm(ptMm, toleranceMm: slopMm)) return p;
     }
     return null;
@@ -373,6 +427,60 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
 
   void _resetZoom() {
     _zoomCtrl.value = Matrix4.identity();
+  }
+
+  Widget _schemaLayer(Size size, {required bool focusOnly}) {
+    return RepaintBoundary(
+      child: AnimatedBuilder(
+        animation: focusOnly ? _canvasAnim : _layerAnim,
+        builder: (context, _) {
+          final t = _layerAnim.value;
+          final vp = _computeViewport(size, animT: t);
+          final pieces = focusOnly
+              ? <BlowoutPiece>[
+                  for (final id in {
+                    ..._fromFocusWeights.keys,
+                    ..._toFocusWeights.keys,
+                  })
+                    ?_piecesById[id],
+                ]
+              : _allOrderedPieces;
+          final painter = _AssemblySchemaPainter(
+            plan: widget.plan,
+            calc: widget.calc,
+            allOrderedPieces: pieces,
+            prevLayerFilter: _prevLayerFilter,
+            layerFilter: _layerFilter,
+            transitionT: t,
+            scale: vp.scale,
+            ox: vp.ox,
+            oy: vp.oy,
+            zoom: _currentZoom,
+            fromFocusWeights: focusOnly ? _fromFocusWeights : const {},
+            toFocusWeights: focusOnly ? _toFocusWeights : const {},
+            focusT: focusOnly ? _focusAnim.value : 1.0,
+            focusOnly: focusOnly,
+            showGluePoints: widget.showGluePoints,
+            raster: focusOnly ? null : _sceneRaster,
+          );
+          if (!focusOnly) {
+            _sceneRaster.prepare(
+              painter,
+              size,
+              MediaQuery.devicePixelRatioOf(context) * _currentZoom,
+              settled: !_layerAnimCtrl.isAnimating,
+            );
+          }
+          return CustomPaint(
+            key: ValueKey(focusOnly ? 'assembly-focus' : 'assembly-scene'),
+            size: size,
+            isComplex: !focusOnly,
+            willChange: focusOnly,
+            painter: painter,
+          );
+        },
+      ),
+    );
   }
 
   @override
@@ -467,20 +575,9 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
                             cursor: _hoveredPiece != null
                                 ? SystemMouseCursors.click
                                 : SystemMouseCursors.grab,
-                            onHover: (e) {
-                              final childPos = _viewportToChild(e.localPosition);
-                              final hit = _hitTestChildPos(childPos, canvasSize);
-                              if (hit?.id != _hoveredPiece?.id) {
-                                setState(() {
-                                  _hoveredPiece = hit;
-                                  _animateFocusTransition(
-                                    nextHovered: _hoveredPiece,
-                                    nextSelected: _selectedPiece,
-                                  );
-                                });
-                              }
-                            },
+                            onHover: (e) => _queueHover(e.localPosition, canvasSize),
                             onExit: (_) {
+                              _cancelPendingHover();
                               if (_hoveredPiece != null) {
                                 setState(() {
                                   _hoveredPiece = null;
@@ -514,37 +611,11 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
                                   }
                                 },
                                 onDoubleTap: _resetZoom,
-                                child: AnimatedBuilder(
-                                  animation: _canvasAnim,
-                                  builder: (context, _) {
-                                    final t = _layerAnim.value;
-                                    final ft = _focusAnim.value;
-                                    final vp = _computeViewport(
-                                      canvasSize,
-                                      animT: t,
-                                    );
-                                    return CustomPaint(
-                                      size: canvasSize,
-                                      painter: _AssemblySchemaPainter(
-                                        plan: widget.plan,
-                                        calc: widget.calc,
-                                        allOrderedPieces: _allOrderedPieces,
-                                        prevLayerFilter: _prevLayerFilter,
-                                        layerFilter: _layerFilter,
-                                        transitionT: t,
-                                        scale: vp.scale,
-                                        ox: vp.ox,
-                                        oy: vp.oy,
-                                        zoom: _currentZoom,
-                                        fromFocusWeights: _fromFocusWeights,
-                                        toFocusWeights: _toFocusWeights,
-                                        focusT: ft,
-                                        anyFocusWeight: _fromAnyFocus +
-                                            (_toAnyFocus - _fromAnyFocus) * ft,
-                                        showGluePoints: widget.showGluePoints,
-                                      ),
-                                    );
-                                  },
+                                child: Stack(
+                                  children: [
+                                    _schemaLayer(canvasSize, focusOnly: false),
+                                    _schemaLayer(canvasSize, focusOnly: true),
+                                  ],
                                 ),
                               ),
                             ),
@@ -1028,6 +1099,82 @@ class BlowoutPieceInspectorCard extends StatelessWidget {
   }
 }
 
+/// CanvasKit may replay a retained display list on every frame. Keep one
+/// resolution-matched raster of the settled scene, invalidated by its painter.
+/// Transitions and oversized zooms use the vector scene without loss of detail.
+class _AssemblySceneRaster extends ChangeNotifier {
+  _AssemblySchemaPainter? _source;
+  Size? _size;
+  double? _pixelRatio;
+  bool? _settled;
+  ui.Image? image;
+  Timer? _timer;
+  int _generation = 0;
+  bool _disposed = false;
+
+  void prepare(
+    _AssemblySchemaPainter source,
+    Size size,
+    double pixelRatio, {
+    required bool settled,
+  }) {
+    if (_source != null &&
+        !source.shouldRepaint(_source!) &&
+        _size == size &&
+        _pixelRatio == pixelRatio &&
+        _settled == settled) {
+      return;
+    }
+    _source = source;
+    _size = size;
+    _pixelRatio = pixelRatio;
+    _settled = settled;
+    final generation = ++_generation;
+    _timer?.cancel();
+    image?.dispose();
+    image = null;
+    final width = (size.width * pixelRatio).ceil();
+    final height = (size.height * pixelRatio).ceil();
+    // Bound the cache to 32 MB; preserve vector fidelity beyond this limit.
+    if (!settled ||
+        width <= 0 ||
+        height <= 0 ||
+        width > 4096 ||
+        height > 4096 ||
+        width * height > 8000000) {
+      return;
+    }
+    // Coalesce resize and wheel/pinch bursts instead of rasterizing every tick.
+    _timer = Timer(const Duration(milliseconds: 80), () async {
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder)..scale(pixelRatio, pixelRatio);
+      source.paintVector(canvas, size);
+      final picture = recorder.endRecording();
+      try {
+        final rendered = await picture.toImage(width, height);
+        if (_disposed || generation != _generation) {
+          rendered.dispose();
+          return;
+        }
+        image = rendered;
+        notifyListeners();
+      } finally {
+        picture.dispose();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _generation++;
+    _timer?.cancel();
+    image?.dispose();
+    image = null;
+    super.dispose();
+  }
+}
+
 enum _PieceStackRole { hidden, context, active }
 
 class _AssemblySchemaPainter extends CustomPainter {
@@ -1044,8 +1191,9 @@ class _AssemblySchemaPainter extends CustomPainter {
   final Map<String, double> fromFocusWeights;
   final Map<String, double> toFocusWeights;
   final double focusT;
-  final double anyFocusWeight;
+  final bool focusOnly;
   final bool showGluePoints;
+  final _AssemblySceneRaster? raster;
 
   _AssemblySchemaPainter({
     required this.plan,
@@ -1061,9 +1209,10 @@ class _AssemblySchemaPainter extends CustomPainter {
     required this.fromFocusWeights,
     required this.toFocusWeights,
     required this.focusT,
-    required this.anyFocusWeight,
+    required this.focusOnly,
     required this.showGluePoints,
-  });
+    this.raster,
+  }) : super(repaint: raster);
 
   double _focusWeightFor(String id) {
     final f = fromFocusWeights[id] ?? 0.0;
@@ -1088,100 +1237,119 @@ class _AssemblySchemaPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    final image = raster?.image;
+    if (image != null) {
+      canvas.drawImageRect(
+        image,
+        // Exclude the fractional-pixel padding introduced by ceil(), so the
+        // cached geometry aligns exactly with vector highlights and hit tests.
+        Rect.fromLTWH(0, 0, size.width * raster!._pixelRatio!,
+            size.height * raster!._pixelRatio!),
+        Offset.zero & size,
+        Paint()..filterQuality = FilterQuality.low,
+      );
+      return;
+    }
+    paintVector(canvas, size);
+  }
+
+  void paintVector(Canvas canvas, Size size) {
     final invZoom = 1.0 / math.max(0.7, zoom);
     final labelInvScale = 1.0 / math.pow(math.max(1.0, zoom), 0.72);
 
-    // 1. Subtle architectural blueprint grid
-    final bgGrid = Paint()
-      ..color = Colors.white.withValues(alpha: 0.028)
-      ..strokeWidth = 1.0 * invZoom;
-    const gridStepPx = 32.0;
-    for (var x = 0.0; x < size.width; x += gridStepPx) {
-      canvas.drawLine(Offset(x, 0), Offset(x, size.height), bgGrid);
-    }
-    for (var y = 0.0; y < size.height; y += gridStepPx) {
-      canvas.drawLine(Offset(0, y), Offset(size.width, y), bgGrid);
-    }
+    if (!focusOnly) {
+      // 1. Subtle architectural blueprint grid
+      final bgGrid = Paint()
+        ..color = Colors.white.withValues(alpha: 0.028)
+        ..strokeWidth = 1.0 * invZoom;
+      const gridStepPx = 32.0;
+      for (var x = 0.0; x < size.width; x += gridStepPx) {
+        canvas.drawLine(Offset(x, 0), Offset(x, size.height), bgGrid);
+      }
+      for (var y = 0.0; y < size.height; y += gridStepPx) {
+        canvas.drawLine(Offset(0, y), Offset(size.width, y), bgGrid);
+      }
 
-    // 2. Assembled Kumiko Panel Blueprint Backdrop (true triangular lattice!)
-    final panelRectPx = _rectToPx(
-      Rect.fromLTWH(0, 0, plan.panelWidthMm, plan.panelHeightMm),
-    );
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(panelRectPx, const Radius.circular(3)),
-      Paint()..color = const Color(0xFF1A1715),
-    );
-
-    // Draw the exact Kumiko triangular lattice cells underneath!
-    final triPath = Path();
-    for (final cell in plan.grid.cells) {
-      final v0 = _toPx(cell.outlineVertices[0]);
-      final v1 = _toPx(cell.outlineVertices[1]);
-      final v2 = _toPx(cell.outlineVertices[2]);
-      triPath
-        ..moveTo(v0.dx, v0.dy)
-        ..lineTo(v1.dx, v1.dy)
-        ..lineTo(v2.dx, v2.dy)
-        ..close();
-    }
-    canvas.drawPath(
-      triPath,
-      Paint()
-        ..color = Colors.white.withValues(alpha: 0.08)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 0.9 * invZoom,
-    );
-
-    // Faint subpanel seam lines inside the blueprint (always helpful reference)
-    final colW = plan.grid.colWidthMm;
-    final pitch = calc.config.pitchMm;
-    final slotLinePaint = Paint()
-      ..color = Colors.white.withValues(alpha: 0.14)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.1 * invZoom;
-    for (final slot in calc.subpanels) {
-      final sr = _rectToPx(Rect.fromLTWH(
-        slot.startTriCol * colW,
-        slot.startTriRow * pitch,
-        slot.triCols * colW,
-        slot.triRows * pitch,
-      ));
-      canvas.drawRect(sr, slotLinePaint);
-    }
-
-    // Crisp outer boundary of the inner Kumiko panel
-    canvas.drawRect(
-      panelRectPx,
-      Paint()
-        ..color = Colors.white.withValues(alpha: 0.22)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.2 * invZoom,
-    );
-
-    // Optional subtle header label for Rear & Hangers view (cross-fades smoothly)
-    final rearFrom = prevLayerFilter == AssemblyLayerFilter.rearMount ? 1.0 : 0.0;
-    final rearTo = layerFilter == AssemblyLayerFilter.rearMount ? 1.0 : 0.0;
-    final rearAlpha = rearFrom + (rearTo - rearFrom) * transitionT;
-    if (rearAlpha > 0.02) {
-      final rearTp = TextPainter(
-        text: TextSpan(
-          text: 'REAR VIEW (PANEL FACE-DOWN)',
-          style: TextStyle(
-            fontSize: 10.5 * labelInvScale,
-            fontWeight: FontWeight.w800,
-            letterSpacing: 1.2,
-            color: Colors.white.withValues(alpha: 0.26 * rearAlpha),
-          ),
-        ),
-        textDirection: TextDirection.ltr,
-      )..layout();
-      rearTp.paint(
-        canvas,
-        Offset(
-          panelRectPx.center.dx - rearTp.width * 0.5,
-          panelRectPx.center.dy - rearTp.height * 0.5,
-        ),
+      // 2. Assembled Kumiko Panel Blueprint Backdrop (true triangular lattice!)
+      final panelRectPx = _rectToPx(
+        Rect.fromLTWH(0, 0, plan.panelWidthMm, plan.panelHeightMm),
       );
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(panelRectPx, const Radius.circular(3)),
+        Paint()..color = const Color(0xFF1A1715),
+      );
+
+      // Draw the exact Kumiko triangular lattice cells underneath!
+      final triPath = Path();
+      for (final cell in plan.grid.cells) {
+        final v0 = _toPx(cell.outlineVertices[0]);
+        final v1 = _toPx(cell.outlineVertices[1]);
+        final v2 = _toPx(cell.outlineVertices[2]);
+        triPath
+          ..moveTo(v0.dx, v0.dy)
+          ..lineTo(v1.dx, v1.dy)
+          ..lineTo(v2.dx, v2.dy)
+          ..close();
+      }
+      canvas.drawPath(
+        triPath,
+        Paint()
+          ..color = Colors.white.withValues(alpha: 0.08)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 0.9 * invZoom,
+      );
+
+      // Faint subpanel seam lines inside the blueprint (always helpful reference)
+      final colW = plan.grid.colWidthMm;
+      final pitch = calc.config.pitchMm;
+      final slotLinePaint = Paint()
+        ..color = Colors.white.withValues(alpha: 0.14)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.1 * invZoom;
+      for (final slot in calc.subpanels) {
+        final sr = _rectToPx(Rect.fromLTWH(
+          slot.startTriCol * colW,
+          slot.startTriRow * pitch,
+          slot.triCols * colW,
+          slot.triRows * pitch,
+        ));
+        canvas.drawRect(sr, slotLinePaint);
+      }
+
+      // Crisp outer boundary of the inner Kumiko panel
+      canvas.drawRect(
+        panelRectPx,
+        Paint()
+          ..color = Colors.white.withValues(alpha: 0.22)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.2 * invZoom,
+      );
+
+      // Optional subtle header label for Rear & Hangers view (cross-fades smoothly)
+      final rearFrom = prevLayerFilter == AssemblyLayerFilter.rearMount ? 1.0 : 0.0;
+      final rearTo = layerFilter == AssemblyLayerFilter.rearMount ? 1.0 : 0.0;
+      final rearAlpha = rearFrom + (rearTo - rearFrom) * transitionT;
+      if (rearAlpha > 0.02) {
+        final rearTp = TextPainter(
+          text: TextSpan(
+            text: 'REAR VIEW (PANEL FACE-DOWN)',
+            style: TextStyle(
+              fontSize: 10.5 * labelInvScale,
+              fontWeight: FontWeight.w800,
+              letterSpacing: 1.2,
+              color: Colors.white.withValues(alpha: 0.26 * rearAlpha),
+            ),
+          ),
+          textDirection: TextDirection.ltr,
+        )..layout();
+        rearTp.paint(
+          canvas,
+          Offset(
+            panelRectPx.center.dx - rearTp.width * 0.5,
+            panelRectPx.center.dy - rearTp.height * 0.5,
+          ),
+        );
+      }
     }
 
     // 3. Pure smooth crossfade between stack layers (zero sliding/displacement):
@@ -1245,6 +1413,7 @@ class _AssemblySchemaPainter extends CustomPainter {
 
       final isTargetActive = toRole == _PieceStackRole.active;
       final focusWeight = isTargetActive ? _focusWeightFor(piece.id) : 0.0;
+      if (focusOnly && focusWeight <= 0.01) continue;
 
       if (toRole == _PieceStackRole.context ||
           (toRole == _PieceStackRole.hidden &&
@@ -1316,13 +1485,15 @@ class _AssemblySchemaPainter extends CustomPainter {
     canvas.restore();
 
     // Optional red super-glue dots along horizontal row seams (Step 3 front views)
-    final glueFrom = showGluePoints &&
+    final pitch = calc.config.pitchMm;
+    final colW = plan.grid.colWidthMm;
+    final glueFrom = !focusOnly && showGluePoints &&
             calc.nRows > 1 &&
             (prevLayerFilter == AssemblyLayerFilter.outerFrame ||
                 prevLayerFilter == AssemblyLayerFilter.inner)
         ? 1.0
         : 0.0;
-    final glueTo = showGluePoints &&
+    final glueTo = !focusOnly && showGluePoints &&
             calc.nRows > 1 &&
             (layerFilter == AssemblyLayerFilter.outerFrame ||
                 layerFilter == AssemblyLayerFilter.inner)
@@ -1379,7 +1550,6 @@ class _AssemblySchemaPainter extends CustomPainter {
   }) {
     final col = piece.highlightColor;
     final fw = focusWeight.clamp(0.0, 1.0);
-    final dimFactor = 1.0 - 0.28 * anyFocusWeight * (1.0 - fw);
     final path = piece.meshPathMm;
     final aw = activeWeight.clamp(0.0, 1.0);
 
@@ -1402,11 +1572,7 @@ class _AssemblySchemaPainter extends CustomPainter {
           ..color = col.withValues(alpha: 0.68 * aw * fw)
           ..style = PaintingStyle.stroke
           ..strokeWidth = (2.0 + 4.8 * fw) * mmPerScreenPx
-          ..strokeJoin = StrokeJoin.round
-          ..maskFilter = MaskFilter.blur(
-            BlurStyle.normal,
-            (1.5 + 3.2 * fw) * mmPerScreenPx,
-          ),
+          ..strokeJoin = StrokeJoin.round,
       );
     }
 
@@ -1440,7 +1606,7 @@ class _AssemblySchemaPainter extends CustomPainter {
       0.20,
     )!;
     final activeFillColor = Color.lerp(
-      Color.lerp(const Color(0xFF1A1715), col, 0.90 * dimFactor)!,
+      Color.lerp(const Color(0xFF1A1715), col, 0.90)!,
       col,
       fw,
     )!;
@@ -1530,6 +1696,7 @@ class _AssemblySchemaPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _AssemblySchemaPainter old) =>
       old.plan != plan ||
+      old.calc != calc ||
       old.allOrderedPieces != allOrderedPieces ||
       old.prevLayerFilter != prevLayerFilter ||
       old.layerFilter != layerFilter ||
@@ -1541,6 +1708,6 @@ class _AssemblySchemaPainter extends CustomPainter {
       old.fromFocusWeights != fromFocusWeights ||
       old.toFocusWeights != toFocusWeights ||
       old.focusT != focusT ||
-      old.anyFocusWeight != anyFocusWeight ||
+      old.focusOnly != focusOnly ||
       old.showGluePoints != showGluePoints;
 }

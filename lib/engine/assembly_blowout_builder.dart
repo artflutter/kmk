@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui';
@@ -7,6 +8,7 @@ import '../models/kumiko_project.dart';
 import 'kumiko_grid.dart';
 import 'mesh_builder.dart';
 import 'panel_calculator.dart';
+import 'plate_packer.dart';
 import 'threemf_exporter.dart';
 
 /// Curated 16-color architectural highlight palette for individual assembly parts
@@ -2041,11 +2043,75 @@ class AssemblyBlowoutBuilder {
     );
   }
 
+  /// Consume the same solver synchronously for offline validation.
   static AssemblyBlowoutPlan build({
     required KumikoProject project,
     required KumikoGrid grid,
     required PanelCalculationResult calc,
     required ThreeMfExportResult exportResult,
+  }) {
+    return _build(
+      project: project,
+      grid: grid,
+      calc: calc,
+      exportResult: exportResult,
+    ) as AssemblyBlowoutPlan;
+  }
+
+  // Weak keys keep only plans whose compiled meshes are still in use. Config
+  // and cells distinguish callers that reuse an export result for a new design.
+  static final _planCache = Expando<({
+    PanelConfig config,
+    Map<String, TriangleCellDesign> cells,
+    AssemblyBlowoutPlan plan,
+  })>();
+
+  /// Time-slice the actual seam search, including backtracking, on
+  /// every platform (compute/isolate alone would still block Flutter Web).
+  static Future<AssemblyBlowoutPlan> buildAsync({
+    required KumikoProject project,
+    required KumikoGrid grid,
+    required PanelCalculationResult calc,
+    required ThreeMfExportResult exportResult,
+    bool Function()? isCancelled,
+  }) async {
+    void checkCancelled() {
+      if (isCancelled?.call() == true) throw const PackCancelledException();
+    }
+    checkCancelled();
+    final cached = _planCache[exportResult];
+    if (cached != null &&
+        identical(cached.config, project.config) &&
+        identical(cached.cells, project.cells)) {
+      return cached.plan;
+    }
+    // Let navigation and the loading indicator render before starting work.
+    await Future<void>.delayed(Duration.zero);
+    checkCancelled();
+    final plan = await _build(
+      project: project,
+      grid: grid,
+      calc: calc,
+      exportResult: exportResult,
+      asynchronous: true,
+      checkCancelled: checkCancelled,
+    );
+    checkCancelled();
+    _planCache[exportResult] = (
+      config: project.config,
+      cells: project.cells,
+      plan: plan,
+    );
+    return plan;
+  }
+
+  static FutureOr<AssemblyBlowoutPlan> _build({
+    required KumikoProject project,
+    required KumikoGrid grid,
+    required PanelCalculationResult calc,
+    required ThreeMfExportResult exportResult,
+    bool asynchronous = false,
+    void Function()? checkCancelled,
   }) {
     final cfg = project.config;
     final panelW = grid.innerWidthMm;
@@ -3375,474 +3441,449 @@ class AssemblyBlowoutBuilder {
       return s;
     }
 
-    if (jointCount > 0 && seamParts.isNotEmpty) {
-      final minUnavoidableSkips =
-          math.max(0, jointCount - initialMaxPieceEdges);
-      final skipLimits = <int>[
-        if (minUnavoidableSkips == 0) 0,
-        if (minUnavoidableSkips <= 1) 1,
-        if (minUnavoidableSkips <= 2) 2,
-        if (minUnavoidableSkips <= 4) 4,
-        if (minUnavoidableSkips <= 8) 8,
-        jointCount,
-      ];
+    Iterable<void> solveSteps() sync* {
+      if (jointCount > 0 && seamParts.isNotEmpty) {
+        final minUnavoidableSkips =
+            math.max(0, jointCount - initialMaxPieceEdges);
+        final skipLimits = <int>[
+          if (minUnavoidableSkips == 0) 0,
+          if (minUnavoidableSkips <= 1) 1,
+          if (minUnavoidableSkips <= 2) 2,
+          if (minUnavoidableSkips <= 4) 4,
+          if (minUnavoidableSkips <= 8) 8,
+          jointCount,
+        ];
 
-      for (final maxSkips in skipLimits) {
-        if (bestCovered >= jointCount - maxSkips && bestCovered > 0) break;
-        var nodesVisited = 0;
-        var nodesAfterHit = 0;
-        final passNodeBudget = maxSkips <= 2 ? 120000 : 30000;
+        for (final maxSkips in skipLimits) {
+          if (bestCovered >= jointCount - maxSkips && bestCovered > 0) break;
+          var nodesVisited = 0;
+          var nodesAfterHit = 0;
+          final passNodeBudget = maxSkips <= 2 ? 120000 : 30000;
 
-        bool searchDone() =>
-            bestCovered >= jointCount - maxSkips &&
-            nodesAfterHit > 300 &&
-            bestWorstJunctionMm2 <= gapFreeJunctionMm2;
+          bool searchDone() =>
+              bestCovered >= jointCount - maxSkips &&
+              nodesAfterHit > 300 &&
+              bestWorstJunctionMm2 <= gapFreeJunctionMm2;
 
-        void search(
-          int coveredEdges,
-          int skippedEdges,
-          int remPieceEdges,
-          double tieSum,
-        ) {
-          if (nodesVisited >= passNodeBudget) return;
-          if (searchDone()) return;
-          nodesVisited++;
-          if (bestCovered >= jointCount - maxSkips) nodesAfterHit++;
-
-          if (skippedEdges > maxSkips) return;
-          final targetMin = math.max(bestCovered, jointCount - maxSkips);
-          if (jointCount - skippedEdges < targetMin) return;
-          if (coveredEdges + remPieceEdges < targetMin) return;
-
-          final closed = closedJunctionGap();
-          if (jointCount - skippedEdges == bestCovered &&
-              closed.sum >= bestGapMm2 - 1e-9) {
-            return;
-          }
-
-          // Scan uncovered, unskipped joint edges:
-          // - Count ALL 0-option dead edges for instant multi-edge pruning!
-          // - Pick the MRV edge with the fewest legal non-conflicting candidates.
-          var mrvBit = -1;
-          var mrvCount = 1000000;
-          List<int>? mrvOptions;
-          final forcedDeadBits = <int>[];
-
-          for (var bit = 0; bit < jointCount; bit++) {
-            if (isBitSet(usedMask, bit) || isBitSet(skippedMask, bit)) continue;
-            final opts = <int>[];
-            for (final cIdx in candsByJointBit[bit]) {
-              if (geoBlockedCount[cIdx] > 0) continue;
-              final c = allCandidates[cIdx];
-              if (remainingType[c.typeIndex] <= 0) continue;
-              if (overlapsUsed(c.maskWords)) continue;
-              opts.add(cIdx);
-            }
-            if (opts.isEmpty) {
-              forcedDeadBits.add(bit);
-              if (skippedEdges + forcedDeadBits.length > maxSkips) {
-                return; // Instant dead-end prune!
-              }
-            } else if (opts.length < mrvCount) {
-              mrvCount = opts.length;
-              mrvBit = bit;
-              mrvOptions = opts;
-            }
-          }
-
-          // Batch-skip any forced 0-option edges in one recursion step
-          if (forcedDeadBits.isNotEmpty) {
-            for (final b in forcedDeadBits) {
-              setBit(skippedMask, b);
-            }
-            search(
-              coveredEdges,
-              skippedEdges + forcedDeadBits.length,
-              remPieceEdges,
-              tieSum,
-            );
-            for (final b in forcedDeadBits) {
-              clearBit(skippedMask, b);
-            }
-            return;
-          }
-
-          if (mrvBit == -1) {
-            if (coveredEdges > bestCovered ||
-                (coveredEdges == bestCovered &&
-                    (closed.sum < bestGapMm2 - 1e-9 ||
-                        ((closed.sum - bestGapMm2).abs() <= 1e-9 &&
-                            tieSum > bestTieScore)))) {
-              bestCovered = coveredEdges;
-              bestGapMm2 = closed.sum;
-              bestWorstJunctionMm2 = closed.worst;
-              bestTieScore = tieSum;
-              bestChoice = List<int>.from(currentChoice);
-            }
-            return;
-          }
-
-          // Order MRV options by lowest local miter-junction gap first (stable on ties)
-          final ranked = [
-            for (var k = 0; k < mrvOptions!.length; k++)
-              (
-                c: mrvOptions[k],
-                g: (localJunctionGap(mrvOptions[k]) * 10.0).round(),
-                k: k,
-              ),
-          ]..sort((a, b) => a.g != b.g ? a.g.compareTo(b.g) : a.k.compareTo(b.k));
-
-          for (final r in ranked) {
-            final cIdx = r.c;
-            final c = allCandidates[cIdx];
-            remainingType[c.typeIndex]--;
-            toggleUsed(c.maskWords);
-            final conflicts = geoConflicts[cIdx];
-            for (var k = 0; k < conflicts.length; k++) {
-              geoBlockedCount[conflicts[k]]++;
-            }
-            currentChoice.add(cIdx);
-            for (final vk in candVerts[cIdx]) {
-              (placedAtVertex[vk] ??= <int>[]).add(cIdx);
-            }
-
-            search(
-              coveredEdges + c.edgeCount,
-              skippedEdges,
-              remPieceEdges - maxEdgesForType[c.typeIndex],
-              tieSum + c.tieBreakScore,
-            );
-
-            for (final vk in candVerts[cIdx]) {
-              placedAtVertex[vk]!.removeLast();
-            }
-            currentChoice.removeLast();
-            for (var k = 0; k < conflicts.length; k++) {
-              geoBlockedCount[conflicts[k]]--;
-            }
-            toggleUsed(c.maskWords);
-            remainingType[c.typeIndex]++;
+          // Explicit DFS continuation stack preserves the exact search order and
+          // backtracking state, while allowing a pause between search nodes.
+          final pending = <void Function()>[];
+          void search(
+            int coveredEdges,
+            int skippedEdges,
+            int remPieceEdges,
+            double tieSum,
+          ) {
+            if (nodesVisited >= passNodeBudget) return;
             if (searchDone()) return;
+            nodesVisited++;
+            if (bestCovered >= jointCount - maxSkips) nodesAfterHit++;
+
+            if (skippedEdges > maxSkips) return;
+            final targetMin = math.max(bestCovered, jointCount - maxSkips);
+            if (jointCount - skippedEdges < targetMin) return;
+            if (coveredEdges + remPieceEdges < targetMin) return;
+
+            final closed = closedJunctionGap();
+            if (jointCount - skippedEdges == bestCovered &&
+                closed.sum >= bestGapMm2 - 1e-9) {
+              return;
+            }
+
+            // Scan uncovered, unskipped joint edges:
+            // - Count ALL 0-option dead edges for instant multi-edge pruning!
+            // - Pick the MRV edge with the fewest legal non-conflicting candidates.
+            var mrvBit = -1;
+            var mrvCount = 1000000;
+            List<int>? mrvOptions;
+            final forcedDeadBits = <int>[];
+
+            for (var bit = 0; bit < jointCount; bit++) {
+              if (isBitSet(usedMask, bit) || isBitSet(skippedMask, bit)) continue;
+              final opts = <int>[];
+              for (final cIdx in candsByJointBit[bit]) {
+                if (geoBlockedCount[cIdx] > 0) continue;
+                final c = allCandidates[cIdx];
+                if (remainingType[c.typeIndex] <= 0) continue;
+                if (overlapsUsed(c.maskWords)) continue;
+                opts.add(cIdx);
+              }
+              if (opts.isEmpty) {
+                forcedDeadBits.add(bit);
+                if (skippedEdges + forcedDeadBits.length > maxSkips) {
+                  return; // Instant dead-end prune!
+                }
+              } else if (opts.length < mrvCount) {
+                mrvCount = opts.length;
+                mrvBit = bit;
+                mrvOptions = opts;
+              }
+            }
+
+            // Batch-skip any forced 0-option edges in one recursion step
+            if (forcedDeadBits.isNotEmpty) {
+              for (final b in forcedDeadBits) {
+                setBit(skippedMask, b);
+              }
+              pending.add(() {
+                for (final b in forcedDeadBits) {
+                  clearBit(skippedMask, b);
+                }
+              });
+              pending.add(() => search(
+                coveredEdges,
+                skippedEdges + forcedDeadBits.length,
+                remPieceEdges,
+                tieSum,
+              ));
+              return;
+            }
+
+            if (mrvBit == -1) {
+              if (coveredEdges > bestCovered ||
+                  (coveredEdges == bestCovered &&
+                      (closed.sum < bestGapMm2 - 1e-9 ||
+                          ((closed.sum - bestGapMm2).abs() <= 1e-9 &&
+                              tieSum > bestTieScore)))) {
+                bestCovered = coveredEdges;
+                bestGapMm2 = closed.sum;
+                bestWorstJunctionMm2 = closed.worst;
+                bestTieScore = tieSum;
+                bestChoice = List<int>.from(currentChoice);
+              }
+              return;
+            }
+
+            // Order MRV options by lowest local miter-junction gap first (stable on ties)
+            final ranked = [
+              for (var k = 0; k < mrvOptions!.length; k++)
+                (
+                  c: mrvOptions[k],
+                  g: (localJunctionGap(mrvOptions[k]) * 10.0).round(),
+                  k: k,
+                ),
+            ]..sort((a, b) => a.g != b.g ? a.g.compareTo(b.g) : a.k.compareTo(b.k));
+
+            // Push in reverse visit order. Every child is followed by its undo
+            // before the next sibling can run, including dead ends and budgets.
+            pending.add(() {
+              if (searchDone()) return;
+              if (skippedEdges + 1 <= maxSkips &&
+                  (bestCovered < jointCount - maxSkips ||
+                      bestWorstJunctionMm2 > gapFreeJunctionMm2)) {
+                setBit(skippedMask, mrvBit);
+                pending.add(() => clearBit(skippedMask, mrvBit));
+                pending.add(() => search(
+                  coveredEdges, skippedEdges + 1, remPieceEdges, tieSum,
+                ));
+              }
+            });
+            for (final r in ranked.reversed) {
+              pending.add(() {
+                if (searchDone()) return;
+                final cIdx = r.c;
+                final c = allCandidates[cIdx];
+                remainingType[c.typeIndex]--;
+                toggleUsed(c.maskWords);
+                final conflicts = geoConflicts[cIdx];
+                for (var k = 0; k < conflicts.length; k++) {
+                  geoBlockedCount[conflicts[k]]++;
+                }
+                currentChoice.add(cIdx);
+                for (final vk in candVerts[cIdx]) {
+                  (placedAtVertex[vk] ??= <int>[]).add(cIdx);
+                }
+                pending.add(() {
+                  for (final vk in candVerts[cIdx]) {
+                    placedAtVertex[vk]!.removeLast();
+                  }
+                  currentChoice.removeLast();
+                  for (var k = 0; k < conflicts.length; k++) {
+                    geoBlockedCount[conflicts[k]]--;
+                  }
+                  toggleUsed(c.maskWords);
+                  remainingType[c.typeIndex]++;
+                });
+                pending.add(() => search(
+                  coveredEdges + c.edgeCount,
+                  skippedEdges,
+                  remPieceEdges - maxEdgesForType[c.typeIndex],
+                  tieSum + c.tieBreakScore,
+                ));
+              });
+            }
           }
 
-          if (skippedEdges + 1 <= maxSkips &&
-              (bestCovered < jointCount - maxSkips ||
-                  bestWorstJunctionMm2 > gapFreeJunctionMm2)) {
-            setBit(skippedMask, mrvBit);
-            search(coveredEdges, skippedEdges + 1, remPieceEdges, tieSum);
-            clearBit(skippedMask, mrvBit);
+          pending.add(() => search(0, 0, initialMaxPieceEdges, 0.0));
+          while (pending.isNotEmpty) {
+            pending.removeLast()();
+            yield null;
+          }
+          if (bestCovered >= jointCount - maxSkips) break;
+        }
+      }
+    }
+
+    AssemblyBlowoutPlan finish() {
+      // 4e. Materialize EVERY solved seam using its EXACT rigidly congruent mesh
+      //     and EXACT solved orientation/translation (never substituting a
+      //     different miter shape!). Omit unused strips (zero Spare Seams).
+      int platePriority(int spid) => switch (spid) {
+            11 => 0,
+            14 => 1,
+            3 || 5 || 8 || 10 => 2,
+            _ => 3,
+          };
+      final unusedByEq =
+          <int, List<({_RawPhysicalPart rp, int deltaToCanonical})>>{
+        for (var eqIdx = 0; eqIdx < eqMembers.length; eqIdx++)
+          eqIdx: (List<({_RawPhysicalPart rp, int deltaToCanonical})>.from(
+              eqMembers[eqIdx])
+            ..sort((a, b) => platePriority(a.rp.sourcePlateId)
+                .compareTo(platePriority(b.rp.sourcePlateId)))),
+      };
+
+      // Sort chosen placements top-to-bottom, left-to-right for crisp color cycling
+      final sortedChoices = [for (final cIdx in bestChoice) allCandidates[cIdx]]
+        ..sort((a, b) {
+          final yc = a.topLeft.dy.compareTo(b.topLeft.dy);
+          return yc != 0 ? yc : a.topLeft.dx.compareTo(b.topLeft.dx);
+        });
+
+      for (final c in sortedChoices) {
+        final bucket = unusedByEq[c.typeIndex]!;
+        if (bucket.isEmpty) continue;
+        final member = bucket.removeAt(0);
+        final rp = member.rp;
+        final actualRot = (member.deltaToCanonical + c.canonicalRot) % 4;
+        final m = projectedSeamFrontFor(rp.meshKey, rp.componentIndex)
+            .transformed(rotStepsCw: actualRot, mirrorX: false);
+        final tl = c.topLeft;
+        final cx = tl.dx + m.width * 0.5;
+        final cy = tl.dy + m.height * 0.5;
+        final isVert = m.height > m.width + 2.0;
+
+        final String title;
+        final String shortLabel;
+        final BlowoutSide resolvedSide;
+
+        if (isVert) {
+          if (cx < colW * 1.4) {
+            title = 'Left Vertical Zigzag Seam';
+            shortLabel = 'L-Seam';
+            resolvedSide = BlowoutSide.left;
+          } else if (cx > panelW - colW * 1.4) {
+            title = 'Right Vertical Zigzag Seam';
+            shortLabel = 'R-Seam';
+            resolvedSide = BlowoutSide.right;
+          } else {
+            title = 'Vertical Zigzag Seam';
+            shortLabel = 'V-Seam';
+            resolvedSide = BlowoutSide.interior;
+          }
+        } else {
+          if (cy < pitch * 0.9) {
+            final sideLbl = cx < panelW * 0.5 ? 'TL' : 'TR';
+            title = '$sideLbl Top Border Seam Cover';
+            shortLabel = '$sideLbl Seam';
+            resolvedSide =
+                cx < panelW * 0.5 ? BlowoutSide.topLeft : BlowoutSide.topRight;
+          } else if (cy > panelH - pitch * 0.9) {
+            final sideLbl = cx < panelW * 0.5 ? 'BL' : 'BR';
+            title = '$sideLbl Bottom Border Seam Cover';
+            shortLabel = '$sideLbl Seam';
+            resolvedSide = cx < panelW * 0.5
+                ? BlowoutSide.bottomLeft
+                : BlowoutSide.bottomRight;
+          } else {
+            title = 'Horizontal Zigzag Seam';
+            shortLabel = 'H-Seam';
+            resolvedSide = BlowoutSide.interior;
           }
         }
 
-        search(0, 0, initialMaxPieceEdges, 0.0);
-        if (bestCovered >= jointCount - maxSkips) break;
-      }
-    }
-
-    // 4e. Materialize EVERY solved seam using its EXACT rigidly congruent mesh
-    //     and EXACT solved orientation/translation (never substituting a
-    //     different miter shape!). Omit unused strips (zero Spare Seams).
-    int platePriority(int spid) => switch (spid) {
-          11 => 0,
-          14 => 1,
-          3 || 5 || 8 || 10 => 2,
-          _ => 3,
-        };
-    final unusedByEq =
-        <int, List<({_RawPhysicalPart rp, int deltaToCanonical})>>{
-      for (var eqIdx = 0; eqIdx < eqMembers.length; eqIdx++)
-        eqIdx: (List<({_RawPhysicalPart rp, int deltaToCanonical})>.from(
-            eqMembers[eqIdx])
-          ..sort((a, b) => platePriority(a.rp.sourcePlateId)
-              .compareTo(platePriority(b.rp.sourcePlateId)))),
-    };
-
-    // Sort chosen placements top-to-bottom, left-to-right for crisp color cycling
-    final sortedChoices = [for (final cIdx in bestChoice) allCandidates[cIdx]]
-      ..sort((a, b) {
-        final yc = a.topLeft.dy.compareTo(b.topLeft.dy);
-        return yc != 0 ? yc : a.topLeft.dx.compareTo(b.topLeft.dx);
-      });
-
-    for (final c in sortedChoices) {
-      final bucket = unusedByEq[c.typeIndex]!;
-      if (bucket.isEmpty) continue;
-      final member = bucket.removeAt(0);
-      final rp = member.rp;
-      final actualRot = (member.deltaToCanonical + c.canonicalRot) % 4;
-      final m = projectedSeamFrontFor(rp.meshKey, rp.componentIndex)
-          .transformed(rotStepsCw: actualRot, mirrorX: false);
-      final tl = c.topLeft;
-      final cx = tl.dx + m.width * 0.5;
-      final cy = tl.dy + m.height * 0.5;
-      final isVert = m.height > m.width + 2.0;
-
-      final String title;
-      final String shortLabel;
-      final BlowoutSide resolvedSide;
-
-      if (isVert) {
-        if (cx < colW * 1.4) {
-          title = 'Left Vertical Zigzag Seam';
-          shortLabel = 'L-Seam';
-          resolvedSide = BlowoutSide.left;
-        } else if (cx > panelW - colW * 1.4) {
-          title = 'Right Vertical Zigzag Seam';
-          shortLabel = 'R-Seam';
-          resolvedSide = BlowoutSide.right;
-        } else {
-          title = 'Vertical Zigzag Seam';
-          shortLabel = 'V-Seam';
-          resolvedSide = BlowoutSide.interior;
-        }
-      } else {
-        if (cy < pitch * 0.9) {
-          final sideLbl = cx < panelW * 0.5 ? 'TL' : 'TR';
-          title = '$sideLbl Top Border Seam Cover';
-          shortLabel = '$sideLbl Seam';
-          resolvedSide =
-              cx < panelW * 0.5 ? BlowoutSide.topLeft : BlowoutSide.topRight;
-        } else if (cy > panelH - pitch * 0.9) {
-          final sideLbl = cx < panelW * 0.5 ? 'BL' : 'BR';
-          title = '$sideLbl Bottom Border Seam Cover';
-          shortLabel = '$sideLbl Seam';
-          resolvedSide = cx < panelW * 0.5
-              ? BlowoutSide.bottomLeft
-              : BlowoutSide.bottomRight;
-        } else {
-          title = 'Horizontal Zigzag Seam';
-          shortLabel = 'H-Seam';
-          resolvedSide = BlowoutSide.interior;
-        }
-      }
-
-      pieces.add(makePiece(
-        id: 'seam_${pieceSeq++}',
-        title: title,
-        shortLabel: shortLabel,
-        orientationHint: c.stubDir == _SeamStubDir.top
-            ? 'Snap into the top border seam groove with the border stub pointing UP into the top border.'
-            : c.stubDir == _SeamStubDir.bottom
-                ? 'Snap into the bottom border seam groove with the border stub pointing DOWN into the bottom border.'
-                : 'Snap cleanly into the matching front zigzag joint groove between subpanels.',
-        rp: rp,
-        side: resolvedSide,
-        color: _colorAt(seamColorCursor++),
-        mesh2d: m,
-        topLeftMm: tl,
-        rotStepsCw: actualRot,
-        mirrorX: false,
-      ));
-    }
-
-    // -------------------------------------------------------------------------
-    // 5. REAR & WALL HANGERS (Exact 1:1 mm assembled rear view, Codex-audited!)
-    //    - 3mm Border BG standoff rails stand ON EDGE in the rear border
-    //      channel (3.0mm visible back profile, tabs inserted along Z into
-    //      the panel) along the exact rear mating perimeter:
-    //        Top/Bottom: X ∈ [frameLeft - 3, frameRight + 3], Y ∈ [-6..-3] & [H+3..H+6]
-    //        Left/Right: X ∈ [-4.5..-1.5] & [W+1.5..W+4.5],   Y ∈ [-3..H+3]
-    //    - Wall Hangers stay UPRIGHT (17.67 × 116.5/136.5 mm, hooks DOWN,
-    //      dovetails OUTWARD) registered directly into the upper BB sockets!
-    //    - Wall Cleats (teeth UP, facing inward) & 0.4mm Drill Templates
-    //      (registration headers UP) flank LEFT & RIGHT beside their hangers!
-    // -------------------------------------------------------------------------
-    var rearColorCursor = 0;
-
-    _Projected2DMesh buildRearBbAssembledMesh({
-      required double lengthMm,
-      required double thicknessMm,
-      required bool isHorizontal,
-    }) {
-      final w = isHorizontal ? math.max(1.0, lengthMm) : math.max(1.0, thicknessMm);
-      final h = isHorizontal ? math.max(1.0, thicknessMm) : math.max(1.0, lengthMm);
-      return _Projected2DMesh(
-        triPts: [
-          const Offset(0, 0),
-          Offset(w, 0),
-          Offset(w, h),
-          const Offset(0, 0),
-          Offset(w, h),
-          Offset(0, h),
-        ],
-        bounds: Rect.fromLTWH(0, 0, w, h),
-      );
-    }
-
-    double bbNativeLength(_RawPhysicalPart rp) =>
-        math.max(rp.widthMm, rp.depthMm);
-
-    final rearLeft = frameLeft - gridT; // -4.5
-    final rearRight = frameRight + gridT; // panelW + 4.5
-    final rearTop = frameTop - gridT; // -6.0
-
-    // Bucket rear BB rails strictly by physical MakerWorld source-plate role
-    final p3LeftEndH = <_RawPhysicalPart>[];
-    final p5RightEndH = <_RawPhysicalPart>[];
-    final p17MidH = <_RawPhysicalPart>[];
-    final leftUpperV = <_RawPhysicalPart>[];
-    final leftMidV = <_RawPhysicalPart>[];
-    final leftLowerV = <_RawPhysicalPart>[];
-    final rightUpperV = <_RawPhysicalPart>[];
-    final rightMidV = <_RawPhysicalPart>[];
-    final rightLowerV = <_RawPhysicalPart>[];
-
-    for (final rp in allRearBbs) {
-      switch (rp.sourcePlateId) {
-        case 3:
-          p3LeftEndH.add(rp);
-        case 5:
-          p5RightEndH.add(rp);
-        case 17:
-          p17MidH.add(rp);
-        case 19:
-          leftUpperV.add(rp);
-        case 20 || 21:
-          rightUpperV.add(rp);
-        case 18:
-          leftMidV.add(rp);
-        case 6:
-          rightMidV.add(rp);
-        case 10:
-          leftLowerV.add(rp);
-        case 8:
-          rightLowerV.add(rp);
-        default:
-          p17MidH.add(rp);
-      }
-    }
-
-    // Build deterministic Top & Bottom horizontal runs: [P3 left end, ...P17 middles, P5 right end]
-    final topHorizRun = <_RawPhysicalPart>[];
-    final botHorizRun = <_RawPhysicalPart>[];
-    for (var i = 0; i < p3LeftEndH.length; i++) {
-      (i.isEven ? topHorizRun : botHorizRun).add(p3LeftEndH[i]);
-    }
-    for (var i = 0; i < p17MidH.length; i++) {
-      (i.isEven ? topHorizRun : botHorizRun).add(p17MidH[i]);
-    }
-    for (var i = 0; i < p5RightEndH.length; i++) {
-      (i.isEven ? topHorizRun : botHorizRun).add(p5RightEndH[i]);
-    }
-
-    void emitRearHorizRun(List<_RawPhysicalPart> run, bool isTop) {
-      if (run.isEmpty) return;
-      final side = isTop ? BlowoutSide.top : BlowoutSide.bottom;
-      final targetSpan = rearRight - rearLeft;
-      final sumLen = run.fold<double>(0.0, (s, rp) => s + bbNativeLength(rp));
-      var cursorX = rearLeft + (targetSpan - sumLen) * 0.5;
-      final y = isTop ? rearTop : frameBottom;
-
-      for (var i = 0; i < run.length; i++) {
-        final rp = run[i];
-        final len = bbNativeLength(rp);
-        final thick = rp.heightMm.clamp(2.6, 3.4);
-        final m = buildRearBbAssembledMesh(
-          lengthMm: len,
-          thicknessMm: thick,
-          isHorizontal: true,
-        );
-        final left = cursorX;
-        cursorX += len;
-
         pieces.add(makePiece(
-          id: 'rear_bb_h_${pieceSeq++}',
-          title:
-              '${isTop ? "Top" : "Bottom"} Rear Border Standoff${run.length > 1 ? " (${i + 1}/${run.length})" : ""}',
-          shortLabel: 'Rear BB',
-          orientationHint:
-              '3mm rear Border Background standoff rail standing on edge in the back ${isTop ? "top" : "bottom"} perimeter channel (tabs insert forward into the frame; forms the LED strip channel).',
+          id: 'seam_${pieceSeq++}',
+          title: title,
+          shortLabel: shortLabel,
+          orientationHint: c.stubDir == _SeamStubDir.top
+              ? 'Snap into the top border seam groove with the border stub pointing UP into the top border.'
+              : c.stubDir == _SeamStubDir.bottom
+                  ? 'Snap into the bottom border seam groove with the border stub pointing DOWN into the bottom border.'
+                  : 'Snap cleanly into the matching front zigzag joint groove between subpanels.',
           rp: rp,
-          side: side,
-          color: _colorAt(rearColorCursor++),
+          side: resolvedSide,
+          color: _colorAt(seamColorCursor++),
           mesh2d: m,
-          topLeftMm: Offset(left, y),
-          rotStepsCw: 0,
+          topLeftMm: tl,
+          rotStepsCw: actualRot,
           mirrorX: false,
-          stripIndex: i,
-          stripCount: run.length,
-        ));
-      }
-    }
-
-    void emitRearVertRun({
-      required List<_RawPhysicalPart> uppers,
-      required List<_RawPhysicalPart> middles,
-      required List<_RawPhysicalPart> lowers,
-      required bool isLeft,
-    }) {
-      final side = isLeft ? BlowoutSide.left : BlowoutSide.right;
-      final x = isLeft ? rearLeft : frameRight;
-      final totalCount = uppers.length + middles.length + lowers.length;
-      if (totalCount == 0) return;
-
-      var idx = 0;
-      var upperEndY = frameTop;
-      var lowerStartY = frameBottom;
-
-      // 1. Anchor upper terminal rail(s) flush to frameTop (-3.0)
-      for (final rp in uppers) {
-        final len = bbNativeLength(rp);
-        final thick = rp.heightMm.clamp(2.6, 3.4);
-        final m = buildRearBbAssembledMesh(
-          lengthMm: len,
-          thicknessMm: thick,
-          isHorizontal: false,
-        );
-        final top = upperEndY;
-        upperEndY += len;
-        pieces.add(makePiece(
-          id: 'rear_bb_v_${pieceSeq++}',
-          title:
-              '${isLeft ? "Left" : "Right"} Upper Rear Border Standoff (Hanger Socket)',
-          shortLabel: 'Rear BB',
-          orientationHint:
-              '3mm upper ${isLeft ? "left" : "right"} rear standoff rail with integrated dovetail sockets for the ${isLeft ? "TL" : "TR"} Wall Hanger.',
-          rp: rp,
-          side: side,
-          color: _colorAt(rearColorCursor++),
-          mesh2d: m,
-          topLeftMm: Offset(x, top),
-          rotStepsCw: 0,
-          mirrorX: false,
-          stripIndex: idx++,
-          stripCount: totalCount,
         ));
       }
 
-      // 2. Anchor lower terminal rail(s) flush to frameBottom (panelH + 3.0)
-      final lowerPlacements = <({_RawPhysicalPart rp, double top, double len})>[];
-      for (final rp in lowers.reversed) {
-        final len = bbNativeLength(rp);
-        lowerStartY -= len;
-        lowerPlacements.add((rp: rp, top: lowerStartY, len: len));
+      // -------------------------------------------------------------------------
+      // 5. REAR & WALL HANGERS (Exact 1:1 mm assembled rear view, Codex-audited!)
+      //    - 3mm Border BG standoff rails stand ON EDGE in the rear border
+      //      channel (3.0mm visible back profile, tabs inserted along Z into
+      //      the panel) along the exact rear mating perimeter:
+      //        Top/Bottom: X ∈ [frameLeft - 3, frameRight + 3], Y ∈ [-6..-3] & [H+3..H+6]
+      //        Left/Right: X ∈ [-4.5..-1.5] & [W+1.5..W+4.5],   Y ∈ [-3..H+3]
+      //    - Wall Hangers stay UPRIGHT (17.67 × 116.5/136.5 mm, hooks DOWN,
+      //      dovetails OUTWARD) registered directly into the upper BB sockets!
+      //    - Wall Cleats (teeth UP, facing inward) & 0.4mm Drill Templates
+      //      (registration headers UP) flank LEFT & RIGHT beside their hangers!
+      // -------------------------------------------------------------------------
+      var rearColorCursor = 0;
+
+      _Projected2DMesh buildRearBbAssembledMesh({
+        required double lengthMm,
+        required double thicknessMm,
+        required bool isHorizontal,
+      }) {
+        final w = isHorizontal ? math.max(1.0, lengthMm) : math.max(1.0, thicknessMm);
+        final h = isHorizontal ? math.max(1.0, thicknessMm) : math.max(1.0, lengthMm);
+        return _Projected2DMesh(
+          triPts: [
+            const Offset(0, 0),
+            Offset(w, 0),
+            Offset(w, h),
+            const Offset(0, 0),
+            Offset(w, h),
+            Offset(0, h),
+          ],
+          bounds: Rect.fromLTWH(0, 0, w, h),
+        );
       }
 
-      // 3. Place middle rail(s) cleanly between upperEndY and lowerStartY
-      //    (fitting within exact middle gap if stock Small P18/P6 middle rail
-      //    carries +3mm excess so displayed pieces never overlap terminals).
-      if (middles.isNotEmpty) {
-        final availMid = math.max(1.0, lowerStartY - upperEndY);
-        final rawMidSum =
-            middles.fold<double>(0.0, (s, rp) => s + bbNativeLength(rp));
-        final scaleLen = rawMidSum > availMid + 0.5 ? (availMid / rawMidSum) : 1.0;
-        var cursorY = upperEndY + math.max(0.0, (availMid - rawMidSum * scaleLen) * 0.5);
-        for (final rp in middles) {
-          final len = bbNativeLength(rp) * scaleLen;
+      double bbNativeLength(_RawPhysicalPart rp) =>
+          math.max(rp.widthMm, rp.depthMm);
+
+      final rearLeft = frameLeft - gridT; // -4.5
+      final rearRight = frameRight + gridT; // panelW + 4.5
+      final rearTop = frameTop - gridT; // -6.0
+
+      // Bucket rear BB rails strictly by physical MakerWorld source-plate role
+      final p3LeftEndH = <_RawPhysicalPart>[];
+      final p5RightEndH = <_RawPhysicalPart>[];
+      final p17MidH = <_RawPhysicalPart>[];
+      final leftUpperV = <_RawPhysicalPart>[];
+      final leftMidV = <_RawPhysicalPart>[];
+      final leftLowerV = <_RawPhysicalPart>[];
+      final rightUpperV = <_RawPhysicalPart>[];
+      final rightMidV = <_RawPhysicalPart>[];
+      final rightLowerV = <_RawPhysicalPart>[];
+
+      for (final rp in allRearBbs) {
+        switch (rp.sourcePlateId) {
+          case 3:
+            p3LeftEndH.add(rp);
+          case 5:
+            p5RightEndH.add(rp);
+          case 17:
+            p17MidH.add(rp);
+          case 19:
+            leftUpperV.add(rp);
+          case 20 || 21:
+            rightUpperV.add(rp);
+          case 18:
+            leftMidV.add(rp);
+          case 6:
+            rightMidV.add(rp);
+          case 10:
+            leftLowerV.add(rp);
+          case 8:
+            rightLowerV.add(rp);
+          default:
+            p17MidH.add(rp);
+        }
+      }
+
+      // Build deterministic Top & Bottom horizontal runs: [P3 left end, ...P17 middles, P5 right end]
+      final topHorizRun = <_RawPhysicalPart>[];
+      final botHorizRun = <_RawPhysicalPart>[];
+      for (var i = 0; i < p3LeftEndH.length; i++) {
+        (i.isEven ? topHorizRun : botHorizRun).add(p3LeftEndH[i]);
+      }
+      for (var i = 0; i < p17MidH.length; i++) {
+        (i.isEven ? topHorizRun : botHorizRun).add(p17MidH[i]);
+      }
+      for (var i = 0; i < p5RightEndH.length; i++) {
+        (i.isEven ? topHorizRun : botHorizRun).add(p5RightEndH[i]);
+      }
+
+      void emitRearHorizRun(List<_RawPhysicalPart> run, bool isTop) {
+        if (run.isEmpty) return;
+        final side = isTop ? BlowoutSide.top : BlowoutSide.bottom;
+        final targetSpan = rearRight - rearLeft;
+        final sumLen = run.fold<double>(0.0, (s, rp) => s + bbNativeLength(rp));
+        var cursorX = rearLeft + (targetSpan - sumLen) * 0.5;
+        final y = isTop ? rearTop : frameBottom;
+
+        for (var i = 0; i < run.length; i++) {
+          final rp = run[i];
+          final len = bbNativeLength(rp);
+          final thick = rp.heightMm.clamp(2.6, 3.4);
+          final m = buildRearBbAssembledMesh(
+            lengthMm: len,
+            thicknessMm: thick,
+            isHorizontal: true,
+          );
+          final left = cursorX;
+          cursorX += len;
+
+          pieces.add(makePiece(
+            id: 'rear_bb_h_${pieceSeq++}',
+            title:
+                '${isTop ? "Top" : "Bottom"} Rear Border Standoff${run.length > 1 ? " (${i + 1}/${run.length})" : ""}',
+            shortLabel: 'Rear BB',
+            orientationHint:
+                '3mm rear Border Background standoff rail standing on edge in the back ${isTop ? "top" : "bottom"} perimeter channel (tabs insert forward into the frame; forms the LED strip channel).',
+            rp: rp,
+            side: side,
+            color: _colorAt(rearColorCursor++),
+            mesh2d: m,
+            topLeftMm: Offset(left, y),
+            rotStepsCw: 0,
+            mirrorX: false,
+            stripIndex: i,
+            stripCount: run.length,
+          ));
+        }
+      }
+
+      void emitRearVertRun({
+        required List<_RawPhysicalPart> uppers,
+        required List<_RawPhysicalPart> middles,
+        required List<_RawPhysicalPart> lowers,
+        required bool isLeft,
+      }) {
+        final side = isLeft ? BlowoutSide.left : BlowoutSide.right;
+        final x = isLeft ? rearLeft : frameRight;
+        final totalCount = uppers.length + middles.length + lowers.length;
+        if (totalCount == 0) return;
+
+        var idx = 0;
+        var upperEndY = frameTop;
+        var lowerStartY = frameBottom;
+
+        // 1. Anchor upper terminal rail(s) flush to frameTop (-3.0)
+        for (final rp in uppers) {
+          final len = bbNativeLength(rp);
           final thick = rp.heightMm.clamp(2.6, 3.4);
           final m = buildRearBbAssembledMesh(
             lengthMm: len,
             thicknessMm: thick,
             isHorizontal: false,
           );
-          final top = cursorY;
-          cursorY += len;
+          final top = upperEndY;
+          upperEndY += len;
           pieces.add(makePiece(
             id: 'rear_bb_v_${pieceSeq++}',
-            title: '${isLeft ? "Left" : "Right"} Middle Rear Border Standoff',
+            title:
+                '${isLeft ? "Left" : "Right"} Upper Rear Border Standoff (Hanger Socket)',
             shortLabel: 'Rear BB',
             orientationHint:
-                '3mm middle ${isLeft ? "left" : "right"} rear standoff rail bridging between upper and lower perimeter channels.',
+                '3mm upper ${isLeft ? "left" : "right"} rear standoff rail with integrated dovetail sockets for the ${isLeft ? "TL" : "TR"} Wall Hanger.',
             rp: rp,
             side: side,
             color: _colorAt(rearColorCursor++),
@@ -3854,176 +3895,243 @@ class AssemblyBlowoutBuilder {
             stripCount: totalCount,
           ));
         }
+
+        // 2. Anchor lower terminal rail(s) flush to frameBottom (panelH + 3.0)
+        final lowerPlacements = <({_RawPhysicalPart rp, double top, double len})>[];
+        for (final rp in lowers.reversed) {
+          final len = bbNativeLength(rp);
+          lowerStartY -= len;
+          lowerPlacements.add((rp: rp, top: lowerStartY, len: len));
+        }
+
+        // 3. Place middle rail(s) cleanly between upperEndY and lowerStartY
+        //    (fitting within exact middle gap if stock Small P18/P6 middle rail
+        //    carries +3mm excess so displayed pieces never overlap terminals).
+        if (middles.isNotEmpty) {
+          final availMid = math.max(1.0, lowerStartY - upperEndY);
+          final rawMidSum =
+              middles.fold<double>(0.0, (s, rp) => s + bbNativeLength(rp));
+          final scaleLen = rawMidSum > availMid + 0.5 ? (availMid / rawMidSum) : 1.0;
+          var cursorY = upperEndY + math.max(0.0, (availMid - rawMidSum * scaleLen) * 0.5);
+          for (final rp in middles) {
+            final len = bbNativeLength(rp) * scaleLen;
+            final thick = rp.heightMm.clamp(2.6, 3.4);
+            final m = buildRearBbAssembledMesh(
+              lengthMm: len,
+              thicknessMm: thick,
+              isHorizontal: false,
+            );
+            final top = cursorY;
+            cursorY += len;
+            pieces.add(makePiece(
+              id: 'rear_bb_v_${pieceSeq++}',
+              title: '${isLeft ? "Left" : "Right"} Middle Rear Border Standoff',
+              shortLabel: 'Rear BB',
+              orientationHint:
+                  '3mm middle ${isLeft ? "left" : "right"} rear standoff rail bridging between upper and lower perimeter channels.',
+              rp: rp,
+              side: side,
+              color: _colorAt(rearColorCursor++),
+              mesh2d: m,
+              topLeftMm: Offset(x, top),
+              rotStepsCw: 0,
+              mirrorX: false,
+              stripIndex: idx++,
+              stripCount: totalCount,
+            ));
+          }
+        }
+
+        for (final lp in lowerPlacements.reversed) {
+          final thick = lp.rp.heightMm.clamp(2.6, 3.4);
+          final m = buildRearBbAssembledMesh(
+            lengthMm: lp.len,
+            thicknessMm: thick,
+            isHorizontal: false,
+          );
+          pieces.add(makePiece(
+            id: 'rear_bb_v_${pieceSeq++}',
+            title: '${isLeft ? "Left" : "Right"} Lower Rear Border Standoff',
+            shortLabel: 'Rear BB',
+            orientationHint:
+                '3mm lower ${isLeft ? "left" : "right"} rear standoff rail snapping flush to the bottom perimeter corner.',
+            rp: lp.rp,
+            side: side,
+            color: _colorAt(rearColorCursor++),
+            mesh2d: m,
+            topLeftMm: Offset(x, lp.top),
+            rotStepsCw: 0,
+            mirrorX: false,
+            stripIndex: idx++,
+            stripCount: totalCount,
+          ));
+        }
       }
 
-      for (final lp in lowerPlacements.reversed) {
-        final thick = lp.rp.heightMm.clamp(2.6, 3.4);
-        final m = buildRearBbAssembledMesh(
-          lengthMm: lp.len,
-          thicknessMm: thick,
-          isHorizontal: false,
-        );
-        pieces.add(makePiece(
-          id: 'rear_bb_v_${pieceSeq++}',
-          title: '${isLeft ? "Left" : "Right"} Lower Rear Border Standoff',
-          shortLabel: 'Rear BB',
-          orientationHint:
-              '3mm lower ${isLeft ? "left" : "right"} rear standoff rail snapping flush to the bottom perimeter corner.',
-          rp: lp.rp,
-          side: side,
-          color: _colorAt(rearColorCursor++),
-          mesh2d: m,
-          topLeftMm: Offset(x, lp.top),
-          rotStepsCw: 0,
-          mirrorX: false,
-          stripIndex: idx++,
-          stripCount: totalCount,
-        ));
+      emitRearHorizRun(topHorizRun, true);
+      emitRearHorizRun(botHorizRun, false);
+      emitRearVertRun(
+        uppers: leftUpperV,
+        middles: leftMidV,
+        lowers: leftLowerV,
+        isLeft: true,
+      );
+      emitRearVertRun(
+        uppers: rightUpperV,
+        middles: rightMidV,
+        lowers: rightLowerV,
+        isLeft: false,
+      );
+
+      // Wall Hangers — upright vertical French-cleat racks (hooks DOWN, dovetails
+      // OUTWARD) registered directly into the upper vertical BB dovetail sockets!
+      final isOddWidth = cfg.widthTriangles.isOdd;
+      final hangerTopBySide = <BlowoutSide, double>{};
+      for (final side in const [BlowoutSide.topLeft, BlowoutSide.topRight]) {
+        final list = hangers[side] ?? const <_RawPhysicalPart>[];
+        final isLeft = side == BlowoutSide.topLeft;
+        final code = isLeft ? 'TL' : 'TR (${calc.wallHangerVariant})';
+        for (var i = 0; i < list.length; i++) {
+          final rp = list[i];
+          // Native CAD mesh is already upright & correctly handed (rot=0, mirror=false)!
+          final m = projectedFor(rp.meshKey, rp.componentIndex);
+          // Socket-to-dovetail registration: dovetail depth = 1.6743mm into upper BB
+          final left = isLeft ? (frameLeft - 1.6743) : (frameRight - 16.0);
+          final top = (isLeft || !isOddWidth) ? 25.0 : 0.0;
+          hangerTopBySide[side] = top;
+
+          pieces.add(makePiece(
+            id: 'outer_hanger_${pieceSeq++}',
+            title: '$code Rear Wall Hanger',
+            shortLabel: isLeft ? 'TL Hanger' : 'TR Hanger',
+            orientationHint:
+                'Vertical French-cleat hanger rack (hooks pointing DOWN ↓). Slide its outer dovetails directly into the upper ${isLeft ? "left" : "right"} rear BB sockets${!isLeft && isOddWidth ? " (sits 25mm higher on odd-width panels)" : ""}.',
+            rp: rp,
+            side: side,
+            color: _colorAt(rearColorCursor++),
+            mesh2d: m,
+            topLeftMm: Offset(left, top),
+            rotStepsCw: 0,
+            mirrorX: false,
+            stripIndex: i,
+            stripCount: list.length,
+          ));
+        }
       }
+
+      // Wall Cleats (teeth UP, facing inward) & 0.4mm Drill Templates (headers UP)
+      // Flanking cleanly on the LEFT (TL) and RIGHT (TR) beside their hangers!
+      const cleatGapFromPanel = 14.0;
+      const templateGapFromCleat = 10.0;
+
+      for (final side in const [BlowoutSide.topLeft, BlowoutSide.topRight]) {
+        final list = mountingAccessories[side] ?? const <_RawPhysicalPart>[];
+        if (list.isEmpty) continue;
+        final isLeft = side == BlowoutSide.topLeft;
+        final code = isLeft ? 'TL' : 'TR';
+
+        final cleats =
+            list.where((rp) => rp.role == BlowoutPartRole.wallCleat).toList();
+        final templates =
+            list.where((rp) => rp.role != BlowoutPartRole.wallCleat).toList();
+
+        var cleatW = 32.5;
+        final refHangerTop =
+            hangerTopBySide[side] ?? ((isLeft || !isOddWidth) ? 25.0 : 0.0);
+
+        for (var i = 0; i < cleats.length; i++) {
+          final rp = cleats[i];
+          // Native CAD mesh is already upright & handed (teeth UP facing inward)!
+          final m = projectedFor(rp.meshKey, rp.componentIndex);
+          cleatW = m.width;
+          final left = isLeft
+              ? (outerLeft - cleatGapFromPanel - m.width)
+              : (outerRight + cleatGapFromPanel);
+          final top = math.max(outerTop, refHangerTop - 4.0);
+
+          pieces.add(makePiece(
+            id: 'outer_mount_${pieceSeq++}',
+            title: '$code Slotted Wall Cleat',
+            shortLabel: '$code Cleat',
+            orientationHint:
+                'Mount vertically on the wall with French-cleat teeth pointing UP ↑ and facing inward. Engage ALL hanger rungs when hanging the panel.',
+            rp: rp,
+            side: BlowoutSide.mountingKit,
+            color: _colorAt(rearColorCursor++),
+            mesh2d: m,
+            topLeftMm: Offset(left, top),
+            rotStepsCw: 0,
+            mirrorX: false,
+            stripIndex: i,
+            stripCount: cleats.length,
+          ));
+        }
+
+        for (var i = 0; i < templates.length; i++) {
+          final rp = templates[i];
+          // Native CAD mesh is already upright (solid registration header at TOP)!
+          final m = projectedFor(rp.meshKey, rp.componentIndex);
+          final left = isLeft
+              ? (outerLeft -
+                  cleatGapFromPanel -
+                  cleatW -
+                  templateGapFromCleat -
+                  m.width)
+              : (outerRight + cleatGapFromPanel + cleatW + templateGapFromCleat);
+          final top = outerTop;
+
+          pieces.add(makePiece(
+            id: 'outer_mount_${pieceSeq++}',
+            title: '$code Wall Drill Marking Template',
+            shortLabel: '$code Template',
+            orientationHint:
+                'Thin 0.4mm upright alignment jig — hold top edge flush with your top-${isLeft ? "left" : "right"} corner pencil mark on the wall to mark exact screw centers.',
+            rp: rp,
+            side: BlowoutSide.mountingKit,
+            color: _colorAt(rearColorCursor++),
+            mesh2d: m,
+            topLeftMm: Offset(left, top),
+            rotStepsCw: 0,
+            mirrorX: false,
+            stripIndex: i,
+            stripCount: templates.length,
+          ));
+        }
+      }
+
+      return AssemblyBlowoutPlan(
+        grid: grid,
+        panelWidthMm: panelW,
+        panelHeightMm: panelH,
+        bedSizeMm: exportResult.bedSizeMm,
+        pieces: pieces,
+        plateById: plateById,
+        meshes: exportResult.meshes,
+        bgLocationsByColorHex: bgLocationsByColorHex,
+        insertLocationsByGroupKey: insertLocationsByGroupKey,
+      );
     }
 
-    emitRearHorizRun(topHorizRun, true);
-    emitRearHorizRun(botHorizRun, false);
-    emitRearVertRun(
-      uppers: leftUpperV,
-      middles: leftMidV,
-      lowers: leftLowerV,
-      isLeft: true,
-    );
-    emitRearVertRun(
-      uppers: rightUpperV,
-      middles: rightMidV,
-      lowers: rightLowerV,
-      isLeft: false,
-    );
-
-    // Wall Hangers — upright vertical French-cleat racks (hooks DOWN, dovetails
-    // OUTWARD) registered directly into the upper vertical BB dovetail sockets!
-    final isOddWidth = cfg.widthTriangles.isOdd;
-    final hangerTopBySide = <BlowoutSide, double>{};
-    for (final side in const [BlowoutSide.topLeft, BlowoutSide.topRight]) {
-      final list = hangers[side] ?? const <_RawPhysicalPart>[];
-      final isLeft = side == BlowoutSide.topLeft;
-      final code = isLeft ? 'TL' : 'TR (${calc.wallHangerVariant})';
-      for (var i = 0; i < list.length; i++) {
-        final rp = list[i];
-        // Native CAD mesh is already upright & correctly handed (rot=0, mirror=false)!
-        final m = projectedFor(rp.meshKey, rp.componentIndex);
-        // Socket-to-dovetail registration: dovetail depth = 1.6743mm into upper BB
-        final left = isLeft ? (frameLeft - 1.6743) : (frameRight - 16.0);
-        final top = (isLeft || !isOddWidth) ? 25.0 : 0.0;
-        hangerTopBySide[side] = top;
-
-        pieces.add(makePiece(
-          id: 'outer_hanger_${pieceSeq++}',
-          title: '$code Rear Wall Hanger',
-          shortLabel: isLeft ? 'TL Hanger' : 'TR Hanger',
-          orientationHint:
-              'Vertical French-cleat hanger rack (hooks pointing DOWN ↓). Slide its outer dovetails directly into the upper ${isLeft ? "left" : "right"} rear BB sockets${!isLeft && isOddWidth ? " (sits 25mm higher on odd-width panels)" : ""}.',
-          rp: rp,
-          side: side,
-          color: _colorAt(rearColorCursor++),
-          mesh2d: m,
-          topLeftMm: Offset(left, top),
-          rotStepsCw: 0,
-          mirrorX: false,
-          stripIndex: i,
-          stripCount: list.length,
-        ));
-      }
+    if (!asynchronous) {
+      for (final _ in solveSteps()) {}
+      return finish();
     }
-
-    // Wall Cleats (teeth UP, facing inward) & 0.4mm Drill Templates (headers UP)
-    // Flanking cleanly on the LEFT (TL) and RIGHT (TR) beside their hangers!
-    const cleatGapFromPanel = 14.0;
-    const templateGapFromCleat = 10.0;
-
-    for (final side in const [BlowoutSide.topLeft, BlowoutSide.topRight]) {
-      final list = mountingAccessories[side] ?? const <_RawPhysicalPart>[];
-      if (list.isEmpty) continue;
-      final isLeft = side == BlowoutSide.topLeft;
-      final code = isLeft ? 'TL' : 'TR';
-
-      final cleats =
-          list.where((rp) => rp.role == BlowoutPartRole.wallCleat).toList();
-      final templates =
-          list.where((rp) => rp.role != BlowoutPartRole.wallCleat).toList();
-
-      var cleatW = 32.5;
-      final refHangerTop =
-          hangerTopBySide[side] ?? ((isLeft || !isOddWidth) ? 25.0 : 0.0);
-
-      for (var i = 0; i < cleats.length; i++) {
-        final rp = cleats[i];
-        // Native CAD mesh is already upright & handed (teeth UP facing inward)!
-        final m = projectedFor(rp.meshKey, rp.componentIndex);
-        cleatW = m.width;
-        final left = isLeft
-            ? (outerLeft - cleatGapFromPanel - m.width)
-            : (outerRight + cleatGapFromPanel);
-        final top = math.max(outerTop, refHangerTop - 4.0);
-
-        pieces.add(makePiece(
-          id: 'outer_mount_${pieceSeq++}',
-          title: '$code Slotted Wall Cleat',
-          shortLabel: '$code Cleat',
-          orientationHint:
-              'Mount vertically on the wall with French-cleat teeth pointing UP ↑ and facing inward. Engage ALL hanger rungs when hanging the panel.',
-          rp: rp,
-          side: BlowoutSide.mountingKit,
-          color: _colorAt(rearColorCursor++),
-          mesh2d: m,
-          topLeftMm: Offset(left, top),
-          rotStepsCw: 0,
-          mirrorX: false,
-          stripIndex: i,
-          stripCount: cleats.length,
-        ));
+    return () async {
+      // Give the UI a frame after CAD preparation, then time-slice the search.
+      await Future<void>.delayed(Duration.zero);
+      checkCancelled?.call();
+      final slice = Stopwatch()..start();
+      for (final _ in solveSteps()) {
+        checkCancelled?.call();
+        if (slice.elapsedMilliseconds >= 8) {
+          await Future<void>.delayed(Duration.zero);
+          checkCancelled?.call();
+          slice.reset();
+        }
       }
-
-      for (var i = 0; i < templates.length; i++) {
-        final rp = templates[i];
-        // Native CAD mesh is already upright (solid registration header at TOP)!
-        final m = projectedFor(rp.meshKey, rp.componentIndex);
-        final left = isLeft
-            ? (outerLeft -
-                cleatGapFromPanel -
-                cleatW -
-                templateGapFromCleat -
-                m.width)
-            : (outerRight + cleatGapFromPanel + cleatW + templateGapFromCleat);
-        final top = outerTop;
-
-        pieces.add(makePiece(
-          id: 'outer_mount_${pieceSeq++}',
-          title: '$code Wall Drill Marking Template',
-          shortLabel: '$code Template',
-          orientationHint:
-              'Thin 0.4mm upright alignment jig — hold top edge flush with your top-${isLeft ? "left" : "right"} corner pencil mark on the wall to mark exact screw centers.',
-          rp: rp,
-          side: BlowoutSide.mountingKit,
-          color: _colorAt(rearColorCursor++),
-          mesh2d: m,
-          topLeftMm: Offset(left, top),
-          rotStepsCw: 0,
-          mirrorX: false,
-          stripIndex: i,
-          stripCount: templates.length,
-        ));
-      }
-    }
-
-    return AssemblyBlowoutPlan(
-      grid: grid,
-      panelWidthMm: panelW,
-      panelHeightMm: panelH,
-      bedSizeMm: exportResult.bedSizeMm,
-      pieces: pieces,
-      plateById: plateById,
-      meshes: exportResult.meshes,
-      bgLocationsByColorHex: bgLocationsByColorHex,
-      insertLocationsByGroupKey: insertLocationsByGroupKey,
-    );
+      checkCancelled?.call();
+      return finish();
+    }();
   }
 
   /// Z-height + official sourcePlateId + true CAD geometry classification.

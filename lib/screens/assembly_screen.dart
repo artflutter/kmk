@@ -60,6 +60,8 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
   void didUpdateWidget(covariant AssemblyScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
+      _compileGen++;
+      _planFingerprint = null;
       oldWidget.controller.removeListener(_onControllerChanged);
       widget.controller.addListener(_onControllerChanged);
     }
@@ -113,41 +115,21 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
       return;
     }
 
-    // Reuse cached plan from Step 3 instantaneously when available!
-    final cached = ctrl.cachedCompiledPlan(_defaultOptions);
-    if (cached != null) {
-      final built = AssemblyBlowoutBuilder.build(
-        project: ctrl.project,
-        grid: ctrl.grid,
-        calc: ctrl.calc,
-        exportResult: cached,
-      );
-      void applyCached() {
-        _planFingerprint = fp;
-        _exportResult = cached;
-        _blowoutPlan = built;
-        _selectedPiece = null;
-        _isCompiling = false;
-        _compileProgress = 1.0;
-        _compileError = null;
-      }
-
-      if (notify && mounted) {
-        setState(applyCached);
-      } else {
-        applyCached();
-      }
-      return;
-    }
-
     _startPlanCompile(fp, notify: notify);
   }
 
   Future<void> _startPlanCompile(String fp, {required bool notify}) async {
     final gen = ++_compileGen;
     _planFingerprint = fp;
+    final ctrl = widget.controller;
+    final project = ctrl.project;
+    final grid = ctrl.grid;
+    final calc = ctrl.calc;
     void markStart() {
       _isCompiling = true;
+      _exportResult = null;
+      _blowoutPlan = null;
+      _selectedPiece = null;
       _compileProgress = 0.03;
       _compileStatus = 'Building color-coded assembly schema...';
       _compileError = null;
@@ -160,7 +142,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
     }
 
     try {
-      final res = await widget.controller.compileOfficialThreeMf(
+      final res = await ctrl.compileOfficialThreeMf(
         options: _defaultOptions,
         encodeZip: false,
         isCancelled: () => !mounted || _compileGen != gen,
@@ -178,12 +160,18 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
         },
       );
       if (!mounted || _compileGen != gen) return;
-      final built = AssemblyBlowoutBuilder.build(
-        project: widget.controller.project,
-        grid: widget.controller.grid,
-        calc: widget.controller.calc,
+      setState(() {
+        _exportResult = res;
+        _compileStatus = 'Positioning assembly parts and matching joint seams...';
+      });
+      final built = await AssemblyBlowoutBuilder.buildAsync(
+        project: project,
+        grid: grid,
+        calc: calc,
         exportResult: res,
+        isCancelled: () => !mounted || _compileGen != gen,
       );
+      if (!mounted || _compileGen != gen) return;
       setState(() {
         _exportResult = res;
         _blowoutPlan = built;
@@ -518,6 +506,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
   }
 
   Widget _buildCompilingCard() {
+    final positioning = _exportResult != null && _blowoutPlan == null;
     final pct = (_compileProgress * 100).round().clamp(0, 100);
     return Container(
       decoration: BoxDecoration(
@@ -552,7 +541,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
                       ),
                     ),
                     Text(
-                      '$pct%',
+                      positioning ? 'Finishing' : '$pct%',
                       style: const TextStyle(
                         fontWeight: FontWeight.w800,
                         color: Color(0xFFD99B5E),
@@ -564,7 +553,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
                 ClipRRect(
                   borderRadius: BorderRadius.circular(5),
                   child: LinearProgressIndicator(
-                    value: _compileProgress.clamp(0.03, 1.0),
+                    value: positioning ? null : _compileProgress.clamp(0.03, 1.0),
                     minHeight: 7,
                     backgroundColor: const Color(0xFF332D29),
                     color: const Color(0xFFD99B5E),
@@ -1130,38 +1119,44 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
     // When the compiled packed plate plan is ready, show the REAL packed
     // Bambu Studio plates P1..PN with live mini-plate thumbnails!
     if (res != null) {
-      final plates = res.plates;
+      // One checklist row per .3mf plate; "Nx" plates are printed N times.
+      final plates = res.filePlates;
       final doneCount = plates
           .where((p) => completed.contains('packed_plate_${p.plateId}'))
           .length;
 
-      return SingleChildScrollView(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    'Check off each packed Bambu Studio plate (P1–P${plates.length}) as it finishes printing. Every piece in the Assembly Schema links directly to these exact plate numbers!',
-                    style: TextStyle(
-                      fontSize: 13,
-                      color: Colors.white.withValues(alpha: 0.75),
+      return CustomScrollView(
+        slivers: [
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: 14),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Check off each packed Bambu Studio plate (P1–P${plates.length}) as it finishes printing. Every piece in the Assembly Schema links directly to these exact plate numbers!',
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: Colors.white.withValues(alpha: 0.75),
+                      ),
                     ),
                   ),
-                ),
-                const SizedBox(width: 12),
-                Chip(
-                  label: Text(
-                    '$doneCount / ${plates.length} Plates Printed',
-                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  const SizedBox(width: 12),
+                  Chip(
+                    label: Text(
+                      '$doneCount / ${plates.length} Plates Printed',
+                      style: const TextStyle(fontWeight: FontWeight.w700),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
-            const SizedBox(height: 14),
-            for (final plate in plates)
-              Card(
+          ),
+          SliverList.builder(
+            itemCount: plates.length,
+            itemBuilder: (context, index) {
+              final plate = plates[index];
+              return Card(
                 color: const Color(0xFF231F1D),
                 margin: const EdgeInsets.only(bottom: 8),
                 child: InkWell(
@@ -1247,31 +1242,39 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
                     ),
                   ),
                 ),
-              ),
-            const SizedBox(height: 10),
-            ExpansionTile(
-              tilePadding: EdgeInsets.zero,
-              title: const Text(
-                'Official MakerWorld 21-Plate Source Breakdown',
-                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
-              ),
-              children: [
-                for (final p in calc.framePlates)
-                  ListTile(
-                    dense: true,
-                    title: Text(
-                      '${p.title}  —  ${p.formulaText}',
-                      style: const TextStyle(fontSize: 12),
+              );
+            },
+          ),
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.only(top: 10),
+              child: ExpansionTile(
+                tilePadding: EdgeInsets.zero,
+                title: const Text(
+                  'Official MakerWorld 21-Plate Source Breakdown',
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                ),
+                children: [
+                  for (final p in calc.framePlates)
+                    ListTile(
+                      dense: true,
+                      title: Text(
+                        '${p.title}  —  ${p.formulaText}',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                      subtitle: Text(
+                        p.printProfileNote,
+                        style: const TextStyle(
+                          fontSize: 10,
+                          color: Colors.white54,
+                        ),
+                      ),
                     ),
-                    subtitle: Text(
-                      p.printProfileNote,
-                      style: const TextStyle(fontSize: 10, color: Colors.white54),
-                    ),
-                  ),
-              ],
+                ],
+              ),
             ),
-          ],
-        ),
+          ),
+        ],
       );
     }
 
@@ -1280,7 +1283,8 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
     }
 
     // Fallback when panel is below official modular frame minimum size
-    final totalItems = calc.framePlates.length +
+    final totalItems =
+        calc.framePlates.length +
         calc.bgColorCounts.length +
         calc.insertGroups.length;
     final doneCount = completed.length;

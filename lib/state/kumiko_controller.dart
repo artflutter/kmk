@@ -48,6 +48,7 @@ class KumikoController extends ChangeNotifier {
   List<KumikoProject> _projects = [];
   late KumikoProject _project;
   late KumikoGrid _grid;
+  bool _hasGrid = false;
   late PanelCalculationResult _calc;
   String _storageLocationLabel = 'Loading...';
   bool _isInitialized = false;
@@ -95,6 +96,11 @@ class KumikoController extends ChangeNotifier {
   MakerWorldProfileInspection? _makerWorldInfo;
 
   // Shared compiled plate plan cache (shared between Export & Assembly Guide)
+  // Project snapshots retain config/cells identity for save/checklist changes.
+  // Include all compilation inputs without walking every cell on each UI event.
+  (String, String, PanelConfig, Map<String, TriangleCellDesign>, Uint8List?)?
+      _compilationInputs;
+  int _compilationRevision = 0;
   String? _cachedPlanKey;
   ThreeMfExportResult? _cachedPlanResult;
 
@@ -252,7 +258,11 @@ class KumikoController extends ChangeNotifier {
   }
 
   void _recomputeDerived() {
-    _grid = KumikoGrid.fromConfig(_project.config);
+    // Keep lattice geometry alive across cell edits and color changes.
+    if (!_hasGrid || !identical(_grid.config, _project.config)) {
+      _grid = KumikoGrid.fromConfig(_project.config);
+      _hasGrid = true;
+    }
     _calc = PanelCalculator.calculate(_project.config, _project.cells);
   }
 
@@ -1206,23 +1216,17 @@ class KumikoController extends ChangeNotifier {
   }
 
   String compilationFingerprint(ThreeMfExportOptions options) {
-    final c = _project.config;
-    final cellHash = Object.hashAllUnordered([
-      for (final e in _project.cells.entries)
-        Object.hash(
-          e.key,
-          e.value.patternId,
-          e.value.color.toARGB32(),
-          e.value.bgColor?.toARGB32() ?? 0,
-        ),
-    ]);
-    return '${_project.id}|${c.widthTriangles}x${c.heightTriangles}|'
-        '${c.effectiveBedSizeMm}|${c.pitchMm}|${c.frameDepthMm}|'
-        '${c.frameColor.toARGB32()}|${c.defaultBgColor.toARGB32()}|$cellHash|'
+    final inputs = (_project.id, _project.name, _project.config,
+        _project.cells, _makerWorldBytes);
+    if (inputs != _compilationInputs) {
+      _compilationInputs = inputs;
+      _compilationRevision++;
+    }
+    return '$_compilationRevision|'
         '${options.includeFrameSubpanels}|${options.includeBordersAndSeams}|'
         '${options.includeWallHangers}|${options.includeBackgroundTriangles}|'
         '${options.includePatternInserts}|${options.edgeMarginMm}|'
-        '${_makerWorldInfo?.fileName ?? "bundled"}';
+        '${options.partSpacingMm}';
   }
 
   ThreeMfExportResult? cachedCompiledPlan(ThreeMfExportOptions options) {
@@ -1244,16 +1248,18 @@ class KumikoController extends ChangeNotifier {
     bool Function()? isCancelled,
   }) async {
     final fp = compilationFingerprint(options);
+    final project = _project;
+    final templateBytes = _makerWorldBytes;
     if (!encodeZip && _cachedPlanKey == fp && _cachedPlanResult != null) {
       onProgress?.call(1.0, 'Ready (${_cachedPlanResult!.plates.length} plates)');
       return _cachedPlanResult!;
     }
     onProgress?.call(0.01, 'Loading official MakerWorld templates...');
-    final frameBytes = _makerWorldBytes ??
-        await MakerWorldAssetLoader.loadFrameTemplate(_project.config);
+    final frameBytes = templateBytes ??
+        await MakerWorldAssetLoader.loadFrameTemplate(project.config);
     if (isCancelled?.call() == true) {
       return MakerWorldAutomator.compileAsync(
-        project: _project,
+        project: project,
         frameTemplateBytes: frameBytes,
         insertsTemplateBytes: Uint8List(0),
         options: options,
@@ -1265,7 +1271,7 @@ class KumikoController extends ChangeNotifier {
     onProgress?.call(0.02, 'Loading official Inserts.3mf catalog...');
     final insertsBytes = await MakerWorldAssetLoader.loadInsertsTemplate();
     final res = await MakerWorldAutomator.compileAsync(
-      project: _project,
+      project: project,
       frameTemplateBytes: frameBytes,
       insertsTemplateBytes: insertsBytes,
       options: options,

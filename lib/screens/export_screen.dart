@@ -90,16 +90,8 @@ class _ExportScreenState extends State<ExportScreen> {
         edgeMarginMm: _edgeMarginMm,
       );
 
-  String _computeCacheKey() {
-    final p = widget.controller.project;
-    final c = p.config;
-    return '${p.id}|${p.updatedAt.microsecondsSinceEpoch}|${p.cells.length}|'
-        '${c.widthTriangles}x${c.heightTriangles}|${c.effectiveBedSizeMm}|'
-        '${c.pitchMm}|${c.frameDepthMm}|${c.frameColor.toARGB32()}|'
-        '$_includeSubpanels|$_includeBorders|$_includeHangers|'
-        '$_includeBgTriangles|$_includePatternInserts|$_edgeMarginMm|'
-        '${widget.controller.makerWorldInfo?.fileName ?? "bundled"}';
-  }
+  String _computeCacheKey() =>
+      widget.controller.compilationFingerprint(_options);
 
   void _syncCompileState({bool notify = true}) {
     if (_blockedByMinSize || !_hasAnyPlateGroup) {

@@ -1536,6 +1536,54 @@ class AssemblyBlowoutBuilder {
     return (plusStruts: plus, minusStruts: minus);
   }
 
+  /// Detects whether a horizontal seam cap (`width > height + 5mm`) carries a
+  /// blunt ~1.73mm vertical flat cut ("double-cut end") at its extreme left
+  /// (`x ≈ 0`) and/or extreme right (`x ≈ width`). Such wall-terminated ends
+  /// are CAD-designed to sit flush against the panel's outer vertical frame
+  /// walls (`x = frameLeft` / `x = frameRight`) and must NEVER appear in the
+  /// interior of the panel!
+  static ({bool leftWallFlat, bool rightWallFlat}) _detectHorizWallFlats(
+    _Projected2DMesh mesh,
+  ) {
+    if (mesh.width <= mesh.height + 5.0) {
+      return (leftWallFlat: false, rightWallFlat: false);
+    }
+    final pts = mesh.triPts;
+    final edgeCnt = <String, int>{};
+    final edgePts = <String, (Offset, Offset)>{};
+    String qPt(Offset p) =>
+        '${(p.dx * 1000.0).round()},${(p.dy * 1000.0).round()}';
+
+    for (var i = 0; i + 2 < pts.length; i += 3) {
+      final a = pts[i];
+      final b = pts[i + 1];
+      final c = pts[i + 2];
+      for (final (u, v) in [(a, b), (b, c), (c, a)]) {
+        final qu = qPt(u);
+        final qv = qPt(v);
+        if (qu == qv) continue;
+        final key = qu.compareTo(qv) <= 0 ? '$qu|$qv' : '$qv|$qu';
+        edgeCnt[key] = (edgeCnt[key] ?? 0) + 1;
+        edgePts[key] = (u, v);
+      }
+    }
+
+    var leftFlat = false;
+    var rightFlat = false;
+    final w = mesh.width;
+    edgeCnt.forEach((key, cnt) {
+      if (cnt != 1) return;
+      final (u, v) = edgePts[key]!;
+      if ((u.dx - v.dx).abs() > 0.03) return;
+      final dy = (u.dy - v.dy).abs();
+      if (dy < 1.2 || dy > 2.2) return;
+      final x = (u.dx + v.dx) * 0.5;
+      if (x <= 0.15) leftFlat = true;
+      if (x >= w - 0.15) rightFlat = true;
+    });
+    return (leftWallFlat: leftFlat, rightWallFlat: rightFlat);
+  }
+
   /// Computes a canonical rigid-rotation-invariant 2D vertex signature (0.02mm
   /// resolution) for a seam cap mesh so ONLY truly rigidly congruent meshes
   /// share an inventory equivalence class (never merging different miters!).
@@ -2939,6 +2987,7 @@ class AssemblyBlowoutBuilder {
         if (struts.plusStruts.isEmpty || struts.minusStruts.isEmpty) continue;
 
         final stubDir = _KumikoEdgeGraph.detectBorderStub(cand);
+        final wallFlats = _detectHorizWallFlats(cand);
         final triCache = _MeshTriCache.fromMesh(cand);
 
         // Compute normalized vertex signature for exact 180°-symmetry dedup
@@ -2973,11 +3022,23 @@ class AssemblyBlowoutBuilder {
             final tx = dPlus - dMinus;
             final ty = (dPlus + dMinus) / sqrt3;
 
-            // Panel boundary check
-            if (tx < frameLeft - 4.5 ||
-                tx + cand.width > frameRight + 4.5 ||
-                ty < frameTop - 4.5 ||
-                ty + cand.height > frameBottom + 4.5) {
+            // LAW 1 — Strict inner-frame boundary check: NO seam tip may ever
+            // protrude past the solid outer frame walls (frameLeft/frameRight)!
+            if (tx < frameLeft - 0.15 ||
+                tx + cand.width > frameRight + 0.15 ||
+                ty < frameTop - 0.25 ||
+                ty + cand.height > frameBottom + 0.25) {
+              continue;
+            }
+
+            // LAW 2 — Double-cut (~1.73mm vertical flat) ends on horizontal
+            // seams are outer-wall terminations and MUST sit flush against
+            // frameLeft or frameRight (never in the interior of the panel!).
+            if (wallFlats.leftWallFlat && (tx - frameLeft).abs() > 0.25) {
+              continue;
+            }
+            if (wallFlats.rightWallFlat &&
+                ((tx + cand.width) - frameRight).abs() > 0.25) {
               continue;
             }
 

@@ -635,6 +635,71 @@ void main() {
           );
 
           final r = s.assembledBoundsMm;
+          // LAW 1: No seam may ever protrude past the inner frame walls!
+          final frameLeft = -config.gridThicknessMm * 0.5;
+          final frameRight = grid.innerWidthMm + config.gridThicknessMm * 0.5;
+          final frameTop = -config.gridThicknessMm;
+          final frameBottom = grid.innerHeightMm + config.gridThicknessMm;
+          expect(
+            r.left,
+            greaterThanOrEqualTo(frameLeft - 0.15),
+            reason: '$label seam ${s.id} protrudes past left frame wall ($frameLeft): left=${r.left.toStringAsFixed(2)}',
+          );
+          expect(
+            r.right,
+            lessThanOrEqualTo(frameRight + 0.15),
+            reason: '$label seam ${s.id} protrudes past right frame wall ($frameRight): right=${r.right.toStringAsFixed(2)}',
+          );
+          expect(
+            r.top,
+            greaterThanOrEqualTo(frameTop - 0.25),
+            reason: '$label seam ${s.id} protrudes past top frame wall ($frameTop): top=${r.top.toStringAsFixed(2)}',
+          );
+          expect(
+            r.bottom,
+            lessThanOrEqualTo(frameBottom + 0.25),
+            reason: '$label seam ${s.id} protrudes past bottom frame wall ($frameBottom): bottom=${r.bottom.toStringAsFixed(2)}',
+          );
+
+          // LAW 2: Any horizontal seam's ~1.73mm vertical flat double-cut end
+          // must sit flush on frameLeft or frameRight, NEVER in the interior!
+          if (r.width > r.height + 5.0) {
+            final edgeCnt = <String, int>{};
+            final edgePts = <String, (Offset, Offset)>{};
+            String qp(Offset p) =>
+                '${(p.dx * 1000).round()},${(p.dy * 1000).round()}';
+            final tPts = s.assembledTriPtsMm;
+            for (var ti = 0; ti + 2 < tPts.length; ti += 3) {
+              for (final (u, v) in [
+                (tPts[ti], tPts[ti + 1]),
+                (tPts[ti + 1], tPts[ti + 2]),
+                (tPts[ti + 2], tPts[ti]),
+              ]) {
+                final qu = qp(u), qv = qp(v);
+                if (qu == qv) continue;
+                final ek = qu.compareTo(qv) <= 0 ? '$qu|$qv' : '$qv|$qu';
+                edgeCnt[ek] = (edgeCnt[ek] ?? 0) + 1;
+                edgePts[ek] = (u, v);
+              }
+            }
+            edgeCnt.forEach((ek, cnt) {
+              if (cnt != 1) return;
+              final (u, v) = edgePts[ek]!;
+              if ((u.dx - v.dx).abs() > 0.03) return;
+              final dy = (u.dy - v.dy).abs();
+              if (dy < 1.2 || dy > 2.2) return;
+              final x = (u.dx + v.dx) * 0.5;
+              final onWall = (x - frameLeft).abs() <= 0.25 ||
+                  (x - frameRight).abs() <= 0.25;
+              expect(
+                onWall,
+                isTrue,
+                reason:
+                    '$label horizontal seam ${s.id} (${s.meshKey}) has double-cut vertical flat end in interior at x=${x.toStringAsFixed(2)} (must be on frameLeft=$frameLeft or frameRight=$frameRight)',
+              );
+            });
+          }
+
           final inf = r.inflate(2.5);
           var pieceCov = 0;
           for (var i = 0; i < edges.length; i++) {

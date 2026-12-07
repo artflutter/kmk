@@ -2541,11 +2541,21 @@ class AssemblyBlowoutBuilder {
 
     // Materialize every solved seam piece (matching each solved placement to a
     // concrete physical part of that equivalence class, using THAT concrete
-    // mesh's exact own placement for `maskKey`!), and place any provably
-    // unused extra/spare pieces cleanly in the spare tray below the border!
+    // mesh's exact own placement for `maskKey`!). Prioritize dedicated rail /
+    // border plates (e.g. Plate 11, 3, 5, 8, 10) over bundled subpanel extras,
+    // and omit redundant unused strips so no floating "Spare Seam" appears.
+    int platePriority(int spid) => switch (spid) {
+          11 => 0,
+          14 => 1,
+          3 || 5 || 8 || 10 => 2,
+          _ => 3,
+        };
     final unusedByEq = <int, List<({int rawTypeIdx, _RawPhysicalPart rp})>>{
       for (var eqIdx = 0; eqIdx < eqMembers.length; eqIdx++)
-        eqIdx: List<({int rawTypeIdx, _RawPhysicalPart rp})>.from(eqMembers[eqIdx]),
+        eqIdx: (List<({int rawTypeIdx, _RawPhysicalPart rp})>.from(
+            eqMembers[eqIdx])
+          ..sort((a, b) => platePriority(a.rp.sourcePlateId)
+              .compareTo(platePriority(b.rp.sourcePlateId)))),
     };
 
     // Sort chosen placements top-to-bottom, left-to-right for crisp color cycling
@@ -2625,35 +2635,6 @@ class AssemblyBlowoutBuilder {
         rotStepsCw: c.rot,
         mirrorX: c.mirrorX,
       ));
-    }
-
-    // Place any leftover unused seams neatly below the bottom border as spares
-    var spareSeamCount = 0;
-    for (var eqIdx = 0; eqIdx < eqMembers.length; eqIdx++) {
-      for (final member in unusedByEq[eqIdx]!) {
-        final rp = member.rp;
-        final base = projectedFor(rp.meshKey, rp.componentIndex);
-        final rotSteps = base.height > base.width + 4.0 ? 1 : 0;
-        final m = base.transformed(rotStepsCw: rotSteps, mirrorX: false);
-        final spareTop = outerBottom + 10.0 + spareSeamCount * (m.height + 6.0);
-        final spareLeft =
-            outerLeft + ((outerRight - outerLeft) - m.width) * 0.5;
-        spareSeamCount++;
-        pieces.add(makePiece(
-          id: 'seam_${pieceSeq++}',
-          title: 'Extra / Spare Seam Cover',
-          shortLabel: 'Spare Seam',
-          orientationHint:
-              'Extra seam strip bundled on this MakerWorld plate — keep as a spare.',
-          rp: rp,
-          side: BlowoutSide.bottom,
-          color: _colorAt(seamColorCursor++),
-          mesh2d: m,
-          topLeftMm: Offset(spareLeft, spareTop),
-          rotStepsCw: rotSteps,
-          mirrorX: false,
-        ));
-      }
     }
 
     // -------------------------------------------------------------------------

@@ -582,7 +582,12 @@ void main() {
         expect(jointSet, isNotEmpty, reason: '$label should have shared joints');
 
         final seams = plan.piecesForLayer(AssemblyLayerFilter.seamCovers);
-        final placed = seams.where((s) => s.shortLabel != 'Spare Seam').toList();
+        expect(
+          seams.any((s) => s.shortLabel == 'Spare Seam'),
+          isFalse,
+          reason: '$label must not emit floating Spare Seam pieces',
+        );
+        final placed = seams;
         expect(placed, isNotEmpty, reason: '$label should place seams');
 
         final coveredJoints = <int>{};

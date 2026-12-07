@@ -1,0 +1,4 @@
+project_id = "ektswbbeenmkreaoejpn"
+
+[functions.supabase-proxy]
+verify_jwt = false

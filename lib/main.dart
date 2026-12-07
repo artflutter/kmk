@@ -6,6 +6,7 @@ import 'screens/designer_screen.dart';
 import 'screens/export_screen.dart';
 import 'screens/setup_screen.dart';
 import 'state/kumiko_controller.dart';
+import 'widgets/connect_supabase_dialog.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -261,6 +262,20 @@ class _KumikoHomeShellState extends State<KumikoHomeShell> {
               ),
             ),
           IconButton(
+            tooltip: ctrl.isSupabaseConnected
+                ? 'Supabase Cloud (${ctrl.supabaseConfig?.projectName ?? "Connected"})'
+                : 'Connect Supabase Cloud Storage',
+            icon: Icon(
+              ctrl.isSupabaseConnected
+                  ? Icons.cloud_done
+                  : Icons.cloud_outlined,
+              color: ctrl.isSupabaseConnected
+                  ? const Color(0xFF3ECF8E)
+                  : Colors.white70,
+            ),
+            onPressed: () => ConnectSupabaseDialog.show(context, ctrl),
+          ),
+          IconButton(
             tooltip: 'New Project',
             icon: const Icon(Icons.add_box_outlined),
             onPressed: _showNewProjectDialog,
@@ -358,7 +373,8 @@ class _KumikoHomeShellState extends State<KumikoHomeShell> {
                             color: Colors.white70,
                           ),
                         ),
-                        if (ctrl.storage.supportsCustomDirectory) ...[
+                        if (ctrl.storage.supportsCustomDirectory &&
+                            !ctrl.isSupabaseConnected) ...[
                           const SizedBox(height: 6),
                           TextButton.icon(
                             style: TextButton.styleFrom(
@@ -374,6 +390,81 @@ class _KumikoHomeShellState extends State<KumikoHomeShell> {
                             ),
                           ),
                         ],
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: [
+                            FilledButton.tonalIcon(
+                              style: FilledButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 4,
+                                ),
+                              ),
+                              onPressed: () {
+                                Navigator.of(context).pop();
+                                ConnectSupabaseDialog.show(context, ctrl);
+                              },
+                              icon: Icon(
+                                ctrl.isSupabaseConnected
+                                    ? Icons.cloud_done
+                                    : Icons.cloud_upload_outlined,
+                                size: 15,
+                                color: ctrl.isSupabaseConnected
+                                    ? const Color(0xFF3ECF8E)
+                                    : const Color(0xFFD99B5E),
+                              ),
+                              label: Text(
+                                ctrl.isSupabaseConnected
+                                    ? 'Manage Supabase'
+                                    : 'Connect Supabase',
+                                style: const TextStyle(fontSize: 11),
+                              ),
+                            ),
+                            if (ctrl.isSupabaseConnected)
+                              OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 4,
+                                  ),
+                                ),
+                                onPressed: ctrl.isUploadingAsset
+                                    ? null
+                                    : () async {
+                                        final messenger =
+                                            ScaffoldMessenger.of(context);
+                                        try {
+                                          final res = await ctrl
+                                              .uploadRenderedPanelToSupabase();
+                                          messenger.showSnackBar(
+                                            SnackBar(
+                                              content: Text(
+                                                'Uploaded panel PNG to Supabase: ${res.path}',
+                                              ),
+                                            ),
+                                          );
+                                        } catch (e) {
+                                          messenger.showSnackBar(
+                                            SnackBar(
+                                              content: Text(
+                                                'Supabase upload failed: $e',
+                                              ),
+                                            ),
+                                          );
+                                        }
+                                      },
+                                icon: const Icon(Icons.image, size: 14),
+                                label: const Text(
+                                  'Save Panel PNG',
+                                  style: TextStyle(fontSize: 11),
+                                ),
+                              ),
+                          ],
+                        ),
                       ],
                     ),
                   ),

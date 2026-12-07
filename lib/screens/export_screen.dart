@@ -187,6 +187,66 @@ class _ExportScreenState extends State<ExportScreen> {
     _syncCompileState();
   }
 
+  Future<void> _saveToSupabaseCloud() async {
+    final key = _computeCacheKey();
+    final gen = _compileGeneration;
+    setState(() {
+      _isExporting = true;
+      _exportProgress = 0.02;
+      _exportStatus = 'Packaging .3mf & rendering panel PNG for Supabase...';
+      _statusMessage = null;
+    });
+    try {
+      final cachedZip = (_packagedKey == key &&
+              _packagedResult != null &&
+              _packagedResult!.bytes.isNotEmpty)
+          ? _packagedResult
+          : null;
+      final zipRes = cachedZip ??
+          await widget.controller.compileOfficialThreeMf(
+            options: _options,
+            encodeZip: true,
+            isCancelled: () => !mounted || _compileGeneration != gen,
+            onProgress: (p, msg) {
+              if (!mounted) return;
+              setState(() {
+                _exportProgress = (p * 0.85).clamp(0.02, 0.85);
+                _exportStatus = msg;
+              });
+            },
+          );
+      if (!mounted) return;
+      setState(() {
+        _packagedKey = key;
+        _packagedResult = zipRes;
+        _exportProgress = 0.90;
+        _exportStatus = 'Uploading rendered panel PNG to Supabase Storage...';
+      });
+      final pngOut = await widget.controller.uploadRenderedPanelToSupabase();
+      if (!mounted) return;
+      setState(() {
+        _exportProgress = 0.95;
+        _exportStatus = 'Uploading .3mf archive to Supabase Storage...';
+      });
+      final modelOut =
+          await widget.controller.uploadThreeMfToSupabase(zipRes.bytes);
+      if (!mounted) return;
+      setState(() {
+        _exportProgress = 1.0;
+        _statusMessage =
+            'Saved to Supabase Storage!\n• Panel PNG: ${pngOut.path}\n• 3MF Archive: ${modelOut.path}';
+      });
+    } on PackCancelledException {
+      if (!mounted) return;
+      setState(() => _statusMessage = 'Upload cancelled (settings changed).');
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _statusMessage = 'Export failed: $e');
+    } finally {
+      if (mounted) setState(() => _isExporting = false);
+    }
+  }
+
   Future<void> _downloadThreeMf() async {
     final key = _computeCacheKey();
     final gen = _compileGeneration;
@@ -453,6 +513,21 @@ class _ExportScreenState extends State<ExportScreen> {
                       ),
                     ),
                   ),
+                  if (widget.controller.isSupabaseConnected) ...[
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      onPressed: canDownload ? _saveToSupabaseCloud : null,
+                      icon: const Icon(
+                        Icons.cloud_upload,
+                        size: 18,
+                        color: Color(0xFF3ECF8E),
+                      ),
+                      label: const Text(
+                        'Save .3mf + Rendered Panel to Supabase',
+                        style: TextStyle(fontSize: 13),
+                      ),
+                    ),
+                  ],
                   if (busy) ...[
                     const SizedBox(height: 10),
                     _buildProgressStrip(

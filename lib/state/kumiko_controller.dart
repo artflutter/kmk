@@ -8,9 +8,12 @@ import '../data/makerworld_asset_loader.dart';
 import '../engine/kumiko_grid.dart';
 import '../engine/makerworld_automator.dart';
 import '../engine/panel_calculator.dart';
+import '../engine/panel_image_renderer.dart';
 import '../engine/threemf_exporter.dart';
 import '../models/kumiko_project.dart';
 import '../storage/project_storage.dart';
+import '../storage/supabase_connection_service.dart';
+import '../storage/supabase_project_storage.dart';
 
 enum DesignerToolMode { paint, select, bgPaint, eyedropper }
 
@@ -37,6 +40,8 @@ enum AppWorkflowStep {
 
 class KumikoController extends ChangeNotifier {
   final ProjectStorage storage;
+  final bool _injectedStorage;
+  final SupabaseConnectionService supabaseService;
   final Uuid _uuid = const Uuid();
 
   AppWorkflowStep _currentStep = AppWorkflowStep.setup;
@@ -48,6 +53,16 @@ class KumikoController extends ChangeNotifier {
   bool _isInitialized = false;
   bool _isSaving = false;
   DateTime? _lastSavedAt;
+  String? _lastSaveError;
+  int _saveGeneration = 0;
+
+  // Optional user-connected Supabase Cloud backend
+  SupabaseConnectionState _supabaseState = SupabaseConnectionState.disconnected;
+  SupabaseConnectionConfig? _supabaseConfig;
+  SupabaseProjectStorage? _supabaseStorage;
+  String? _supabaseStatusMessage;
+  bool _isUploadingAsset = false;
+  String? _lastUploadStatus;
 
   // Designer state
   DesignerToolMode _toolMode = DesignerToolMode.paint;
@@ -85,8 +100,12 @@ class KumikoController extends ChangeNotifier {
 
   Timer? _autoSaveTimer;
 
-  KumikoController({ProjectStorage? storage})
-      : storage = storage ?? ProjectStorage.platform() {
+  KumikoController({
+    ProjectStorage? storage,
+    SupabaseConnectionService? supabaseService,
+  })  : _injectedStorage = storage != null,
+        storage = storage ?? ProjectStorage.platform(),
+        supabaseService = supabaseService ?? SupabaseConnectionService() {
     final now = DateTime.now();
     _project = KumikoProject(
       id: _uuid.v4(),
@@ -99,6 +118,7 @@ class KumikoController extends ChangeNotifier {
   }
 
   // Getters
+  ProjectStorage get activeStorage => _supabaseStorage ?? storage;
   AppWorkflowStep get currentStep => _currentStep;
   List<KumikoProject> get projects => List.unmodifiable(_projects);
   KumikoProject get project => _project;
@@ -109,6 +129,18 @@ class KumikoController extends ChangeNotifier {
   bool get isInitialized => _isInitialized;
   bool get isSaving => _isSaving;
   DateTime? get lastSavedAt => _lastSavedAt;
+  String? get lastSaveError => _lastSaveError;
+
+  SupabaseConnectionState get supabaseState => _supabaseState;
+  SupabaseConnectionConfig? get supabaseConfig => _supabaseConfig;
+  bool get isSupabaseConnected =>
+      _supabaseState == SupabaseConnectionState.ready &&
+      _supabaseStorage != null;
+  String? get supabaseStatusMessage => _supabaseStatusMessage;
+  bool get isUploadingAsset => _isUploadingAsset;
+  String? get lastUploadStatus => _lastUploadStatus;
+  CloudProjectAssets? get currentCloudAssets =>
+      _supabaseStorage?.cachedAssetsFor(_project.id);
 
   DesignerToolMode get toolMode => _toolMode;
   SymmetryMode get symmetryMode => _symmetryMode;
@@ -128,8 +160,47 @@ class KumikoController extends ChangeNotifier {
   MakerWorldProfileInspection? get makerWorldInfo => _makerWorldInfo;
 
   Future<void> initialize() async {
-    _storageLocationLabel = await storage.getStorageLocationLabel();
-    _projects = await storage.loadAllProjects();
+    // Only auto-restore a saved Supabase cloud session in normal app launches
+    // (never when a test injects a mock/in-memory ProjectStorage).
+    if (!_injectedStorage) {
+      final saved = await supabaseService.loadSavedConnection();
+      if (saved != null) {
+        _supabaseConfig = saved;
+        _supabaseState = SupabaseConnectionState.connecting;
+        final candidateClient = supabaseService.createClient(saved);
+        final probe = await supabaseService.probeTargetProject(candidateClient);
+        if (probe.state == SupabaseConnectionState.ready) {
+          _supabaseStorage = SupabaseProjectStorage(
+            client: candidateClient,
+            config: saved,
+            binaryDownloadDelegate: storage,
+          );
+          _supabaseState = SupabaseConnectionState.ready;
+          _supabaseStatusMessage = null;
+        } else {
+          candidateClient.dispose();
+          _supabaseState = probe.state;
+          _supabaseStatusMessage = probe.message;
+        }
+      }
+    }
+
+    try {
+      _storageLocationLabel = await activeStorage.getStorageLocationLabel();
+      _projects = await activeStorage.loadAllProjects();
+    } catch (e) {
+      // Fallback cleanly to local storage if cloud load fails on boot
+      if (_supabaseStorage != null) {
+        _supabaseStorage!.dispose();
+        _supabaseStorage = null;
+        _supabaseState = SupabaseConnectionState.unavailable;
+        _supabaseStatusMessage =
+            'Could not load projects from Supabase (falling back to local storage): $e';
+      }
+      _storageLocationLabel = await storage.getStorageLocationLabel();
+      _projects = await storage.loadAllProjects();
+    }
+
     if (_projects.isNotEmpty) {
       _project = _projects.first;
     } else {
@@ -137,7 +208,11 @@ class KumikoController extends ChangeNotifier {
       // immediately sees how gorgeous a panel looks!
       _applyStarterPattern();
       _projects = [_project];
-      await storage.saveProject(_project);
+      try {
+        await activeStorage.saveProject(_project);
+      } catch (e) {
+        _lastSaveError = '$e';
+      }
     }
     _recomputeDerived();
     _isInitialized = true;
@@ -185,14 +260,43 @@ class KumikoController extends ChangeNotifier {
     _project = _project.copyWith(updatedAt: DateTime.now());
     _upsertProjectInList(_project);
     _autoSaveTimer?.cancel();
+    final snapshot = _project;
+    final targetStorage = activeStorage;
+    final gen = ++_saveGeneration;
     _autoSaveTimer = Timer(const Duration(milliseconds: 500), () async {
+      if (_saveGeneration != gen) return;
       _isSaving = true;
+      _lastSaveError = null;
       notifyListeners();
-      await storage.saveProject(_project);
-      _isSaving = false;
-      _lastSavedAt = DateTime.now();
-      notifyListeners();
+      try {
+        await targetStorage.saveProject(snapshot);
+        if (_saveGeneration == gen) {
+          _lastSavedAt = DateTime.now();
+        }
+      } catch (e) {
+        if (_saveGeneration == gen) {
+          _lastSaveError = '$e';
+        }
+      } finally {
+        if (_saveGeneration == gen) {
+          _isSaving = false;
+          notifyListeners();
+        }
+      }
     });
+  }
+
+  Future<void> _flushPendingSave() async {
+    if (_autoSaveTimer?.isActive == true) {
+      _autoSaveTimer?.cancel();
+      _saveGeneration++;
+      try {
+        await activeStorage.saveProject(_project);
+        _lastSavedAt = DateTime.now();
+      } catch (e) {
+        _lastSaveError = '$e';
+      }
+    }
   }
 
   void _upsertProjectInList(KumikoProject p) {
@@ -237,6 +341,7 @@ class KumikoController extends ChangeNotifier {
     required String name,
     PanelConfig? config,
   }) async {
+    await _flushPendingSave();
     final now = DateTime.now();
     _project = KumikoProject(
       id: _uuid.v4(),
@@ -250,13 +355,20 @@ class KumikoController extends ChangeNotifier {
     _redoStack.clear();
     _recomputeDerived();
     _upsertProjectInList(_project);
-    await storage.saveProject(_project);
+    await activeStorage.saveProject(_project);
     notifyListeners();
   }
 
   void selectProject(String projectId) {
     final found = _projects.where((p) => p.id == projectId).firstOrNull;
     if (found == null) return;
+    if (_autoSaveTimer?.isActive == true) {
+      final prevSnapshot = _project;
+      final prevStorage = activeStorage;
+      _autoSaveTimer?.cancel();
+      _saveGeneration++;
+      unawaited(prevStorage.saveProject(prevSnapshot).catchError((_) {}));
+    }
     _project = found;
     _selectedCells.clear();
     _undoStack.clear();
@@ -273,6 +385,7 @@ class KumikoController extends ChangeNotifier {
   }
 
   Future<void> duplicateCurrentProject() async {
+    await _flushPendingSave();
     final now = DateTime.now();
     final copy = _project.copyWith(
       id: _uuid.v4(),
@@ -283,12 +396,16 @@ class KumikoController extends ChangeNotifier {
     );
     _project = copy;
     _upsertProjectInList(copy);
-    await storage.saveProject(copy);
+    await activeStorage.saveProject(copy);
     notifyListeners();
   }
 
   Future<void> deleteProject(String projectId) async {
-    await storage.deleteProject(projectId);
+    if (_project.id == projectId) {
+      _autoSaveTimer?.cancel();
+      _saveGeneration++;
+    }
+    await activeStorage.deleteProject(projectId);
     _projects.removeWhere((p) => p.id == projectId);
     if (_project.id == projectId) {
       if (_projects.isNotEmpty) {
@@ -308,7 +425,7 @@ class KumikoController extends ChangeNotifier {
   Future<String?> exportProjectJsonFile() async {
     final bytes = Uint8List.fromList(utf8.encode(_project.toPrettyJson()));
     final safe = _project.name.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
-    return storage.saveBinaryFile(
+    return activeStorage.saveBinaryFile(
       bytes: bytes,
       suggestedFileName: '$safe.kmk.json',
       extension: 'json',
@@ -316,6 +433,7 @@ class KumikoController extends ChangeNotifier {
   }
 
   Future<void> importProjectJson(String jsonContent) async {
+    await _flushPendingSave();
     final parsed = KumikoProject.fromJson(
       jsonDecode(jsonContent) as Map<String, dynamic>,
     );
@@ -329,8 +447,175 @@ class KumikoController extends ChangeNotifier {
     _redoStack.clear();
     _recomputeDerived();
     _upsertProjectInList(imported);
-    await storage.saveProject(imported);
+    await activeStorage.saveProject(imported);
     notifyListeners();
+  }
+
+  // ---------------------------------------------------------------------------
+  // User Supabase Cloud Storage Connection & Asset Uploads
+  // ---------------------------------------------------------------------------
+
+  Future<({SupabaseConnectionState state, String? message})> connectSupabase(
+    SupabaseConnectionConfig config, {
+    bool copyCurrentProjectToCloud = true,
+  }) async {
+    await _flushPendingSave();
+    _supabaseState = SupabaseConnectionState.connecting;
+    _supabaseConfig = config;
+    _supabaseStatusMessage = null;
+    notifyListeners();
+
+    final candidateClient = supabaseService.createClient(config);
+    final probe = await supabaseService.probeTargetProject(candidateClient);
+
+    if (probe.state != SupabaseConnectionState.ready) {
+      candidateClient.dispose();
+      _supabaseState = probe.state;
+      _supabaseStatusMessage = probe.message;
+      // Save credentials even in needsSetup so user can run SQL and click Retry
+      if (probe.state == SupabaseConnectionState.needsSetup) {
+        await supabaseService.saveConnection(config);
+      }
+      notifyListeners();
+      return probe;
+    }
+
+    // Commit connection cleanly
+    final oldCloud = _supabaseStorage;
+    final newCloud = SupabaseProjectStorage(
+      client: candidateClient,
+      config: config,
+      binaryDownloadDelegate: storage,
+    );
+
+    final previousLocalProject = _project;
+    _supabaseStorage = newCloud;
+    _supabaseConfig = config;
+    _supabaseState = SupabaseConnectionState.ready;
+    _supabaseStatusMessage = null;
+    oldCloud?.dispose();
+
+    await supabaseService.saveConnection(config);
+    _storageLocationLabel = await newCloud.getStorageLocationLabel();
+
+    final cloudProjects = await newCloud.loadAllProjects();
+    if (copyCurrentProjectToCloud &&
+        !cloudProjects.any((p) => p.id == previousLocalProject.id)) {
+      await newCloud.saveProject(previousLocalProject);
+      cloudProjects.insert(0, previousLocalProject);
+    }
+
+    if (cloudProjects.isNotEmpty) {
+      _projects = cloudProjects;
+      _project = copyCurrentProjectToCloud
+          ? previousLocalProject
+          : cloudProjects.first;
+    } else {
+      await newCloud.saveProject(previousLocalProject);
+      _projects = [previousLocalProject];
+      _project = previousLocalProject;
+    }
+    _selectedCells.clear();
+    _undoStack.clear();
+    _redoStack.clear();
+    _recomputeDerived();
+    _lastSavedAt = DateTime.now();
+    notifyListeners();
+
+    return (state: SupabaseConnectionState.ready, message: null);
+  }
+
+  /// Disconnects from the user's Supabase project, wipes saved connection
+  /// credentials from localStorage, disposes the client, and restores local storage.
+  Future<void> disconnectSupabase() async {
+    _autoSaveTimer?.cancel();
+    _saveGeneration++;
+    final oldCloud = _supabaseStorage;
+    _supabaseStorage = null;
+    _supabaseConfig = null;
+    _supabaseState = SupabaseConnectionState.disconnected;
+    _supabaseStatusMessage = null;
+    _lastUploadStatus = null;
+    oldCloud?.dispose();
+
+    await supabaseService.clearConnection();
+    _storageLocationLabel = await storage.getStorageLocationLabel();
+    _projects = await storage.loadAllProjects();
+    if (_projects.isNotEmpty) {
+      _project = _projects.first;
+    } else {
+      _applyStarterPattern();
+      _projects = [_project];
+      await storage.saveProject(_project);
+    }
+    _selectedCells.clear();
+    _undoStack.clear();
+    _redoStack.clear();
+    _recomputeDerived();
+    notifyListeners();
+  }
+
+  /// Renders the active Kumiko panel to a crisp PNG and uploads it to the user's
+  /// connected Supabase Storage bucket (`kmk-renders`).
+  Future<({String path, String publicUrl})> uploadRenderedPanelToSupabase() async {
+    final cloud = _supabaseStorage;
+    if (cloud == null) {
+      throw StateError('Connect a Supabase project first.');
+    }
+    _isUploadingAsset = true;
+    _lastUploadStatus = 'Rendering high-DPI panel PNG...';
+    notifyListeners();
+
+    try {
+      final snapshot = _project;
+      final pngBytes = await KumikoPanelImageRenderer.renderPng(
+        grid: _grid,
+        cells: snapshot.cells,
+        backlightPreview: _backlightPreview,
+      );
+      _lastUploadStatus =
+          'Uploading ${(pngBytes.length / 1024).toStringAsFixed(0)} KB PNG to Supabase Storage...';
+      notifyListeners();
+
+      final uploaded = await cloud.uploadRenderedPanelPng(
+        project: snapshot,
+        pngBytes: pngBytes,
+      );
+      _lastUploadStatus = 'Uploaded panel render → ${uploaded.path}';
+      _lastSavedAt = DateTime.now();
+      return uploaded;
+    } finally {
+      _isUploadingAsset = false;
+      notifyListeners();
+    }
+  }
+
+  /// Uploads a compiled Bambu Studio `.3mf` archive to the user's Supabase
+  /// Storage bucket (`kmk-renders`).
+  Future<({String path, String publicUrl})> uploadThreeMfToSupabase(
+    Uint8List bytes,
+  ) async {
+    final cloud = _supabaseStorage;
+    if (cloud == null) {
+      throw StateError('Connect a Supabase project first.');
+    }
+    _isUploadingAsset = true;
+    _lastUploadStatus =
+        'Uploading ${(bytes.length / 1024).toStringAsFixed(0)} KB .3mf to Supabase Storage...';
+    notifyListeners();
+
+    try {
+      final uploaded = await cloud.uploadThreeMfArchive(
+        project: _project,
+        bytes: bytes,
+      );
+      _lastUploadStatus = 'Uploaded .3mf → ${uploaded.path}';
+      _lastSavedAt = DateTime.now();
+      return uploaded;
+    } finally {
+      _isUploadingAsset = false;
+      notifyListeners();
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1024,6 +1309,9 @@ class KumikoController extends ChangeNotifier {
   @override
   void dispose() {
     _autoSaveTimer?.cancel();
+    _saveGeneration++;
+    _supabaseStorage?.dispose();
+    supabaseService.dispose();
     super.dispose();
   }
 }

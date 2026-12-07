@@ -1,11 +1,11 @@
 {
-    "name": "kmk",
-    "short_name": "kmk",
+    "name": "Kumiko Studio — 3D Printable Panel Designer",
+    "short_name": "Kumiko Studio",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#0175C2",
-    "theme_color": "#0175C2",
-    "description": "A new Flutter project.",
+    "background_color": "#161413",
+    "theme_color": "#D99B5E",
+    "description": "Interactive 3D-printable modular Kumiko panel designer, Bambu Studio .3mf compiler, and layered blowout assembly guide.",
     "orientation": "portrait-primary",
     "prefer_related_applications": false,
     "icons": [

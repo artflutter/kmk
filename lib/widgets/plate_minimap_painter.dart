@@ -9,7 +9,7 @@ import '../engine/threemf_exporter.dart';
 /// Supports optional highlighting of a single packed item ([highlightItemIndex])
 /// or even a single physical sub-component ([highlightComponentIndex]) inside a
 /// multi-component assembly (such as Small Plate 11's 6-part bundle), dimming
-/// all other parts on the plate and drawing a target glow + callout box.
+/// all other parts on the plate and highlighting the target mesh directly.
 class PlateMiniMapPainter extends CustomPainter {
   final BuildPlatePlan plate;
   final Map<String, Mesh3D> meshes;
@@ -114,17 +114,12 @@ class PlateMiniMapPainter extends CustomPainter {
       Mesh3D mesh,
       int startTri,
       int endTri,
-      Rect? Function(Rect?)? trackBounds,
     ) {
       final rad = item.rotZDeg * math.pi / 180.0;
       final cosA = math.cos(rad);
       final sinA = math.sin(rad);
       final path = Path();
       final verts = mesh.vertices;
-      var minPx = double.infinity;
-      var maxPx = double.negativeInfinity;
-      var minPy = double.infinity;
-      var maxPy = double.negativeInfinity;
 
       for (var tIdx = startTri; tIdx < endTri; tIdx++) {
         final tri = mesh.triangles[tIdx];
@@ -154,29 +149,11 @@ class PlateMiniMapPainter extends CustomPainter {
         final cy =
             oy + (bedSizeMm - (item.yMm + c.x * sinA + c.y * cosA)) * scale;
 
-        if (trackBounds != null) {
-          if (ax < minPx) minPx = ax;
-          if (ax > maxPx) maxPx = ax;
-          if (bx < minPx) minPx = bx;
-          if (bx > maxPx) maxPx = bx;
-          if (cx < minPx) minPx = cx;
-          if (cx > maxPx) maxPx = cx;
-          if (ay < minPy) minPy = ay;
-          if (ay > maxPy) maxPy = ay;
-          if (by < minPy) minPy = by;
-          if (by > maxPy) maxPy = by;
-          if (cy < minPy) minPy = cy;
-          if (cy > maxPy) maxPy = cy;
-        }
-
         path
           ..moveTo(ax, ay)
           ..lineTo(bx, by)
           ..lineTo(cx, cy)
           ..close();
-      }
-      if (trackBounds != null && minPx.isFinite) {
-        trackBounds(Rect.fromLTRB(minPx, minPy, maxPx, maxPy));
       }
       return path;
     }
@@ -191,7 +168,7 @@ class PlateMiniMapPainter extends CustomPainter {
 
     // Pass 1: Draw all non-highlighted items (and non-highlighted sibling
     // components of a highlighted multi-component assembly).
-    final highlightedDraws = <({Path path, Rect? bounds})>[];
+    final highlightedPaths = <Path>[];
     for (var i = 0; i < plate.items.length; i++) {
       final item = plate.items[i];
       final mesh = meshes[item.meshKey];
@@ -199,7 +176,7 @@ class PlateMiniMapPainter extends CustomPainter {
 
       final hi = isItemHighlighted(i);
       if (!hi) {
-        final p = buildRangePath(item, mesh, 0, mesh.triangles.length, null);
+        final p = buildRangePath(item, mesh, 0, mesh.triangles.length);
         canvas.drawPath(p, normalFill);
         canvas.drawPath(p, normalEdge);
       } else if (highlightComponentIndex != null &&
@@ -210,55 +187,33 @@ class PlateMiniMapPainter extends CustomPainter {
           final end =
               (slice.triStart + slice.triCount).clamp(start, mesh.triangles.length);
           if (slice.componentIndex == highlightComponentIndex) {
-            Rect? b;
-            final p = buildRangePath(item, mesh, start, end, (r) => b = r);
-            highlightedDraws.add((path: p, bounds: b));
+            highlightedPaths.add(buildRangePath(item, mesh, start, end));
           } else {
-            final p = buildRangePath(item, mesh, start, end, null);
+            final p = buildRangePath(item, mesh, start, end);
             canvas.drawPath(p, normalFill);
             canvas.drawPath(p, normalEdge);
           }
         }
       } else {
-        Rect? b;
-        final p =
-            buildRangePath(item, mesh, 0, mesh.triangles.length, (r) => b = r);
-        highlightedDraws.add((path: p, bounds: b));
+        highlightedPaths
+            .add(buildRangePath(item, mesh, 0, mesh.triangles.length));
       }
     }
 
-    // Pass 2: Draw highlighted target piece(s) on top with glow + target frame.
-    for (final hd in highlightedDraws) {
-      canvas.drawPath(hd.path, hiGlow);
-      canvas.drawPath(hd.path, hiFill);
-      canvas.drawPath(hd.path, hiEdge);
-      if (hd.bounds != null) {
-        final inflated = hd.bounds!.inflate(5.0);
-        final clamped = Rect.fromLTRB(
-          inflated.left.clamp(ox + 2, ox + side - 2),
-          inflated.top.clamp(oy + 2, oy + side - 2),
-          inflated.right.clamp(ox + 2, ox + side - 2),
-          inflated.bottom.clamp(oy + 2, oy + side - 2),
-        );
-        canvas.drawRRect(
-          RRect.fromRectAndRadius(clamped, const Radius.circular(4)),
-          Paint()
-            ..color = const Color(0xFFFFD166).withValues(alpha: 0.9)
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 1.4,
-        );
-      }
+    // Pass 2: Highlight target piece(s) directly with glow & crisp fill.
+    for (final path in highlightedPaths) {
+      canvas.drawPath(path, hiGlow);
+      canvas.drawPath(path, hiFill);
+      canvas.drawPath(path, hiEdge);
     }
 
     canvas.restore();
 
-    // Outer plate border
+    // Subtle outer plate border
     canvas.drawRRect(
       bedRRect,
       Paint()
-        ..color = _hasHighlight
-            ? const Color(0xFFD99B5E).withValues(alpha: 0.65)
-            : Colors.white24
+        ..color = Colors.white24
         ..style = PaintingStyle.stroke
         ..strokeWidth = 1.2,
     );

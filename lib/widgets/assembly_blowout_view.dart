@@ -1347,31 +1347,17 @@ class _AssemblySchemaPainter extends CustomPainter {
       }
     }
 
-    // 4. Draw crisp scale-compensated `P#` badges (smoothly crossfading with layers & focus)
-    final siblingBadgeDim = 1.0 - 0.35 * anyFocusWeight;
-    for (final item in activeDrawQueue) {
-      if (item.badgeAlpha <= 0.02) continue;
-      _drawPieceBadge(
-        canvas,
-        item.piece,
-        col: item.piece.highlightColor,
-        focusWeight: 0.0,
-        dimFactor: siblingBadgeDim * item.badgeAlpha,
-        invZoom: invZoom,
-        labelInvScale: labelInvScale,
-      );
-    }
+    // 4. Draw crisp scale-compensated piece labels ONLY on hover/selection
+    //    (smoothly crossfading in/out with focusWeight so resting CAD geometry
+    //    stays 100% unobstructed)
     for (final item in focusedDrawQueue) {
-      if (item.badgeAlpha <= 0.02) continue;
-      final badgeDim =
-          (siblingBadgeDim + (1.0 - siblingBadgeDim) * item.focusWeight) *
-              item.badgeAlpha;
+      final labelAlpha = item.focusWeight * item.badgeAlpha;
+      if (labelAlpha <= 0.02) continue;
       _drawPieceBadge(
         canvas,
         item.piece,
         col: item.piece.highlightColor,
-        focusWeight: item.focusWeight,
-        dimFactor: badgeDim,
+        alpha: labelAlpha,
         invZoom: invZoom,
         labelInvScale: labelInvScale,
       );
@@ -1477,47 +1463,31 @@ class _AssemblySchemaPainter extends CustomPainter {
     Canvas canvas,
     BlowoutPiece piece, {
     required Color col,
-    required double focusWeight,
-    required double dimFactor,
+    required double alpha,
     required double invZoom,
     required double labelInvScale,
   }) {
-    final fw = focusWeight.clamp(0.0, 1.0);
-    final rectPx = _rectToPx(piece.assembledBoundsMm);
-    final widthZoomPx = rectPx.width * zoom;
-    final heightZoomPx = rectPx.height * zoom;
-    final effectiveSizePx = math.max(widthZoomPx, heightZoomPx);
-    if (fw < 0.05 && effectiveSizePx < 22) return;
+    final a = alpha.clamp(0.0, 1.0);
+    if (a <= 0.02) return;
 
-    final isNarrowVertical = heightZoomPx > widthZoomPx * 1.45 && widthZoomPx < 74;
-    final showFullLabel = fw > 0.35 ||
-        (!isNarrowVertical &&
-            ((piece.layer == AssemblyLayer.inner && widthZoomPx >= 64) ||
-                (widthZoomPx >= 110 && heightZoomPx >= 26)));
-
-    final text = showFullLabel
-        ? '${piece.shortLabel} · ${piece.plateBadge}'
-        : piece.plateBadge;
-
-    final alpha = dimFactor.clamp(0.0, 1.0);
-    final fontSize = (8.5 + 1.5 * fw) * labelInvScale;
-    final textCol = Color.lerp(Colors.white, const Color(0xFF141211), fw)!;
+    final text = '${piece.shortLabel} · ${piece.plateBadge}';
+    final fontSize = 9.8 * labelInvScale;
     final tp = TextPainter(
       text: TextSpan(
         text: text,
         style: TextStyle(
           fontSize: fontSize,
           fontWeight: FontWeight.w800,
-          color: textCol.withValues(alpha: alpha),
+          color: Colors.white.withValues(alpha: a),
         ),
       ),
       textDirection: TextDirection.ltr,
     )..layout();
 
-    final padX = 5.0 * labelInvScale;
-    final padY = 2.0 * labelInvScale;
-    final dotR = 2.5 * labelInvScale;
-    final dotGap = (1.0 - fw) * (dotR * 2 + 3.2 * labelInvScale);
+    final padX = 6.0 * labelInvScale;
+    final padY = 2.6 * labelInvScale;
+    final dotR = 2.6 * labelInvScale;
+    final dotGap = dotR * 2 + 3.6 * labelInvScale;
     final pillW = tp.width + padX * 2 + dotGap;
     final pillH = tp.height + padY * 2;
     final centerPx = _toPx(piece.labelAnchorMm);
@@ -1528,39 +1498,25 @@ class _AssemblySchemaPainter extends CustomPainter {
     );
     final rrect = RRect.fromRectAndRadius(
       pillRect,
-      Radius.circular(4.2 * labelInvScale),
+      Radius.circular(4.8 * labelInvScale),
     );
-
-    final pillBg = Color.lerp(
-      const Color(0xFF141211).withValues(alpha: 0.90),
-      col,
-      fw,
-    )!;
-    final pillBorder = Color.lerp(
-      col.withValues(alpha: 0.85),
-      Colors.white.withValues(alpha: 0.96),
-      fw,
-    )!;
 
     canvas.drawRRect(
       rrect,
-      Paint()..color = pillBg.withValues(alpha: pillBg.a * alpha),
+      Paint()..color = const Color(0xFF141211).withValues(alpha: 0.92 * a),
     );
     canvas.drawRRect(
       rrect,
       Paint()
-        ..color = pillBorder.withValues(alpha: pillBorder.a * alpha)
+        ..color = col.withValues(alpha: 0.92 * a)
         ..style = PaintingStyle.stroke
-        ..strokeWidth = (1.0 + 0.45 * fw) * invZoom,
+        ..strokeWidth = 1.2 * invZoom,
     );
-
-    if (fw < 0.95) {
-      canvas.drawCircle(
-        Offset(pillRect.left + padX + dotR, pillRect.center.dy),
-        dotR * (1.0 - 0.5 * fw),
-        Paint()..color = col.withValues(alpha: alpha * (1.0 - fw)),
-      );
-    }
+    canvas.drawCircle(
+      Offset(pillRect.left + padX + dotR, pillRect.center.dy),
+      dotR,
+      Paint()..color = col.withValues(alpha: a),
+    );
 
     tp.paint(
       canvas,

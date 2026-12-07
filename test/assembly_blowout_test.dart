@@ -441,4 +441,199 @@ void main() {
       );
     }
   });
+
+  test(
+    'Seam covers sit 100% on true inter-piece joint edges with 0 overlaps & exact border-stub alignment across Small & Medium panels',
+    () {
+      bool pathCoversPt(Path path, Offset pt, double tol) {
+        if (path.contains(pt)) return true;
+        return path.contains(Offset(pt.dx + tol, pt.dy)) ||
+            path.contains(Offset(pt.dx - tol, pt.dy)) ||
+            path.contains(Offset(pt.dx, pt.dy + tol)) ||
+            path.contains(Offset(pt.dx, pt.dy - tol)) ||
+            path.contains(Offset(pt.dx + tol * 0.707, pt.dy + tol * 0.707)) ||
+            path.contains(Offset(pt.dx - tol * 0.707, pt.dy + tol * 0.707)) ||
+            path.contains(Offset(pt.dx + tol * 0.707, pt.dy - tol * 0.707)) ||
+            path.contains(Offset(pt.dx - tol * 0.707, pt.dy - tol * 0.707));
+      }
+
+      void verifySeamInvariants({
+        required PanelConfig config,
+        required Uint8List frameBytes,
+        required String label,
+        required double minCoverageRatio,
+      }) {
+        final grid = KumikoGrid.fromConfig(config);
+        final cells = <String, TriangleCellDesign>{
+          for (final c in grid.cells)
+            c.key: const TriangleCellDesign(
+              patternId: 'asanoha',
+              color: Color(0xFFD3B7A7),
+            ),
+        };
+        final project = KumikoProject(
+          id: 'seam_$label',
+          name: 'Seam $label',
+          createdAt: DateTime(2026),
+          updatedAt: DateTime(2026),
+          config: config,
+          cells: cells,
+        );
+        final calc = PanelCalculator.calculate(config, cells);
+        final res = MakerWorldAutomator.compile(
+          project: project,
+          frameTemplateBytes: frameBytes,
+          insertsTemplateBytes: bytesInserts,
+          encodeZip: false,
+        );
+        final plan = AssemblyBlowoutBuilder.build(
+          project: project,
+          grid: grid,
+          calc: calc,
+          exportResult: res,
+        );
+
+        // Reconstruct diagonal lattice edges from grid
+        final edges = <({Offset p25, Offset p50, Offset p75})>[];
+        final seen = <String>{};
+        String pk(Offset p) => '${(p.dx * 10).round()},${(p.dy * 10).round()}';
+        for (final c in grid.cells) {
+          final v = c.outlineVertices;
+          for (final (u, w) in [(v[0], v[1]), (v[1], v[2]), (v[2], v[0])]) {
+            if ((u.dx - w.dx).abs() < 10.0 || (u.dy - w.dy).abs() < 5.0) continue;
+            final ku = pk(u), kw = pk(w);
+            final k = ku.compareTo(kw) <= 0 ? '$ku|$kw' : '$kw|$ku';
+            if (!seen.add(k)) continue;
+            edges.add((
+              p25: Offset.lerp(u, w, 0.25)!,
+              p50: Offset.lerp(u, w, 0.50)!,
+              p75: Offset.lerp(u, w, 0.75)!,
+            ));
+          }
+        }
+
+        // Compute true shared joint edges S = { e : ownerCount >= 2 }
+        final owners = List.generate(edges.length, (_) => <String>{});
+        for (final p in plan.pieces) {
+          if (p.layer == AssemblyLayer.inner ||
+              p.role == BlowoutPartRole.cornerFrame ||
+              p.role == BlowoutPartRole.horizFrame ||
+              p.role == BlowoutPartRole.vertFrame) {
+            final inf = p.assembledBoundsMm.inflate(4.6);
+            for (var i = 0; i < edges.length; i++) {
+              final e = edges[i];
+              if (!inf.contains(e.p50)) continue;
+              if (pathCoversPt(p.meshPathMm, e.p50, 2.6) &&
+                  pathCoversPt(p.meshPathMm, e.p25, 2.6) &&
+                  pathCoversPt(p.meshPathMm, e.p75, 2.6)) {
+                owners[i].add(p.id);
+              }
+            }
+          }
+        }
+        final jointSet = <int>{
+          for (var i = 0; i < edges.length; i++)
+            if (owners[i].length >= 2) i,
+        };
+        expect(jointSet, isNotEmpty, reason: '$label should have shared joints');
+
+        final seams = plan.piecesForLayer(AssemblyLayerFilter.seamCovers);
+        final placed = seams.where((s) => s.shortLabel != 'Spare Seam').toList();
+        expect(placed, isNotEmpty, reason: '$label should place seams');
+
+        final coveredJoints = <int>{};
+        var nonJointHits = 0;
+        var overlapHits = 0;
+
+        for (final s in placed) {
+          final r = s.assembledBoundsMm;
+          final inf = r.inflate(4.3);
+          var pieceCov = 0;
+          for (var i = 0; i < edges.length; i++) {
+            final e = edges[i];
+            if (!inf.contains(e.p50)) continue;
+            if (pathCoversPt(s.meshPathMm, e.p50, 2.3) &&
+                pathCoversPt(s.meshPathMm, e.p25, 2.3) &&
+                pathCoversPt(s.meshPathMm, e.p75, 2.3)) {
+              pieceCov++;
+              if (!jointSet.contains(i)) {
+                nonJointHits++;
+              } else if (!coveredJoints.add(i)) {
+                overlapHits++;
+              }
+            }
+          }
+          expect(pieceCov, greaterThan(0),
+              reason: '$label ${s.id} (${s.shortLabel}) must cover >= 1 joint');
+
+          // Border-stubbed seams must sit strictly at top or bottom border
+          if (r.height <= r.width + 2.0) {
+            final rem = r.height - (r.height / 25.0).floor() * 25.0;
+            if (rem > 4.1) {
+              final atTop = r.top <= 4.0;
+              final atBot = r.bottom >= grid.innerHeightMm - 4.0;
+              expect(atTop || atBot, isTrue,
+                  reason:
+                      '$label border-stubbed seam ${s.id} (${r.width.toStringAsFixed(1)}x${r.height.toStringAsFixed(1)}) must sit on top or bottom border, got y=${r.top.toStringAsFixed(1)}..${r.bottom.toStringAsFixed(1)}');
+            }
+          }
+        }
+
+        expect(nonJointHits, equals(0),
+            reason: '$label must have ZERO seam bars on non-joint struts');
+        expect(overlapHits, equals(0),
+            reason: '$label must have ZERO overlapping seam covers');
+        final ratio = coveredJoints.length / jointSet.length;
+        expect(
+          ratio,
+          greaterThanOrEqualTo(minCoverageRatio),
+          reason:
+              '$label covered ${coveredJoints.length}/${jointSet.length} (${(ratio * 100).toStringAsFixed(1)}%) < ${(minCoverageRatio * 100).toStringAsFixed(1)}%',
+        );
+      }
+
+      // Small 180mm bed configs (note: Small 5x5 max mathematically possible is 32/34 = 94.1%)
+      verifySeamInvariants(
+        config: const PanelConfig(
+            widthTriangles: 5,
+            heightTriangles: 4,
+            bedPreset: PrinterBedPreset.small180),
+        frameBytes: bytes180,
+        label: 'Small_5x4',
+        minCoverageRatio: 23 / 24 - 1e-6,
+      );
+      verifySeamInvariants(
+        config: const PanelConfig(
+            widthTriangles: 5,
+            heightTriangles: 5,
+            bedPreset: PrinterBedPreset.small180),
+        frameBytes: bytes180,
+        label: 'Small_5x5',
+        minCoverageRatio: 32 / 34 - 1e-6,
+      );
+      verifySeamInvariants(
+        config: const PanelConfig(
+            widthTriangles: 8,
+            heightTriangles: 8,
+            bedPreset: PrinterBedPreset.small180),
+        frameBytes: bytes180,
+        label: 'Small_8x8',
+        minCoverageRatio: 90 / 92 - 1e-6,
+      );
+
+      // Medium 250mm bed configs achieve exact 100.0% cover!
+      for (final (w, h) in const [(8, 8), (12, 14), (16, 14)]) {
+        verifySeamInvariants(
+          config: PanelConfig(
+            widthTriangles: w,
+            heightTriangles: h,
+            bedPreset: PrinterBedPreset.medium250,
+          ),
+          frameBytes: bytes250,
+          label: 'Medium_${w}x$h',
+          minCoverageRatio: 1.0 - 1e-6,
+        );
+      }
+    },
+  );
 }

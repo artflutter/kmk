@@ -198,6 +198,201 @@ class _FinalPlate {
   });
 }
 
+class _FrameTemplateIndex {
+  final Archive archive;
+  final Map<String, ArchiveFile> archiveMap;
+  final XmlDocument modelDoc;
+  final XmlDocument relsDoc;
+  final Map<String, dynamic> rawProjectSettings;
+  final double physicalBed;
+  final Map<int, XmlElement> objectSettingsMap;
+  final Map<int, String> objectNameMap;
+  final Map<int, ({_Mat34 transform, bool printable})> buildItemMap;
+  final Map<int, List<_RootComponent>> rootComponentMap;
+  final Map<int, String> brimEarBySourceRootId;
+  final Map<int, List<int>> origPlateObjectIds;
+
+  // Lazily parsed & cached per submodel path and per root object ID
+  final Map<(String, int), _RawMesh> subMeshes = {};
+  final Set<String> parsedSubPaths = {};
+  final Map<int, _TemplateRootObject> rootObjects = {};
+  int maxLoadedSubObjectId = 1000;
+
+  _FrameTemplateIndex({
+    required this.archive,
+    required this.archiveMap,
+    required this.modelDoc,
+    required this.relsDoc,
+    required this.rawProjectSettings,
+    required this.physicalBed,
+    required this.objectSettingsMap,
+    required this.objectNameMap,
+    required this.buildItemMap,
+    required this.rootComponentMap,
+    required this.brimEarBySourceRootId,
+    required this.origPlateObjectIds,
+  });
+
+  /// Lazily parses only the submodel `.model` file(s) needed by [rootId].
+  _TemplateRootObject? resolveRootObject(int rootId) {
+    final cached = rootObjects[rootId];
+    if (cached != null) return cached;
+
+    final buildInfo = buildItemMap[rootId];
+    final comps = rootComponentMap[rootId];
+    if (buildInfo == null || comps == null) return null;
+
+    final worldVerts = <Vec3>[];
+    final worldTris = <Tri3>[];
+    var minX = double.infinity;
+    var maxX = double.negativeInfinity;
+    var minY = double.infinity;
+    var maxY = double.negativeInfinity;
+    var minZ = double.infinity;
+    var maxZ = double.negativeInfinity;
+
+    for (final c in comps) {
+      _ensureSubModelParsed(c.subModelPath);
+      final raw = subMeshes[(c.subModelPath, c.subObjectId)];
+      if (raw == null) continue;
+      final combined = buildInfo.transform.multiply(c.transform);
+      final vOff = worldVerts.length;
+      for (final v in raw.vertices) {
+        final wp = combined.apply(v);
+        worldVerts.add(wp);
+        if (wp.x < minX) minX = wp.x;
+        if (wp.x > maxX) maxX = wp.x;
+        if (wp.y < minY) minY = wp.y;
+        if (wp.y > maxY) maxY = wp.y;
+        if (wp.z < minZ) minZ = wp.z;
+        if (wp.z > maxZ) maxZ = wp.z;
+      }
+      for (final t in raw.triangles) {
+        worldTris.add(Tri3(vOff + t.v1, vOff + t.v2, vOff + t.v3));
+      }
+    }
+    if (worldVerts.isEmpty) return null;
+
+    final obj = _TemplateRootObject(
+      id: rootId,
+      components: comps,
+      buildTransform: buildInfo.transform,
+      printable: buildInfo.printable,
+      settingsElement: objectSettingsMap[rootId],
+      name: objectNameMap[rootId] ?? 'Object_$rootId',
+      worldVerts: worldVerts,
+      worldTris: worldTris,
+      minX: minX,
+      maxX: maxX,
+      minY: minY,
+      maxY: maxY,
+      minZ: minZ,
+      maxZ: maxZ,
+    );
+    rootObjects[rootId] = obj;
+    return obj;
+  }
+
+  void _ensureSubModelParsed(String leadingPath) {
+    if (parsedSubPaths.contains(leadingPath)) return;
+    parsedSubPaths.add(leadingPath);
+    final zipKey =
+        leadingPath.startsWith('/') ? leadingPath.substring(1) : leadingPath;
+    final file = archiveMap[zipKey];
+    if (file == null) return;
+    final subDoc = XmlDocument.parse(utf8.decode(file.content as List<int>));
+    for (final obj in subDoc.findAllElements('object')) {
+      final oid = int.parse(obj.getAttribute('id')!);
+      if (oid > maxLoadedSubObjectId) maxLoadedSubObjectId = oid;
+      final verts = <Vec3>[];
+      for (final v in obj.findAllElements('vertex')) {
+        verts.add(Vec3(
+          double.parse(v.getAttribute('x')!),
+          double.parse(v.getAttribute('y')!),
+          double.parse(v.getAttribute('z')!),
+        ));
+      }
+      final tris = <Tri3>[];
+      for (final t in obj.findAllElements('triangle')) {
+        tris.add(Tri3(
+          int.parse(t.getAttribute('v1')!),
+          int.parse(t.getAttribute('v2')!),
+          int.parse(t.getAttribute('v3')!),
+        ));
+      }
+      subMeshes[(leadingPath, oid)] = _RawMesh(verts, tris);
+    }
+  }
+}
+
+class _InsertsTemplateIndex {
+  final Map<String, ArchiveFile> files;
+  final Map<int, List<_RootComponent>> rootComponentMap;
+  final Map<(String, int), _RawMesh> subMeshes = {};
+  final Set<String> parsedSubPaths = {};
+  final Map<int, _RawMesh> resolvedMeshes = {};
+
+  _InsertsTemplateIndex({
+    required this.files,
+    required this.rootComponentMap,
+  });
+
+  _RawMesh? resolveInsert(int rootId) {
+    final cached = resolvedMeshes[rootId];
+    if (cached != null) return cached;
+    final comps = rootComponentMap[rootId];
+    if (comps == null) return null;
+    final mergedVerts = <Vec3>[];
+    final mergedTris = <Tri3>[];
+    for (final c in comps) {
+      _ensureSubParsed(c.subModelPath);
+      final raw = subMeshes[(c.subModelPath, c.subObjectId)];
+      if (raw == null) continue;
+      final off = mergedVerts.length;
+      for (final v in raw.vertices) {
+        mergedVerts.add(c.transform.apply(v));
+      }
+      for (final t in raw.triangles) {
+        mergedTris.add(Tri3(off + t.v1, off + t.v2, off + t.v3));
+      }
+    }
+    if (mergedVerts.isEmpty) return null;
+    final res = _RawMesh(mergedVerts, mergedTris);
+    resolvedMeshes[rootId] = res;
+    return res;
+  }
+
+  void _ensureSubParsed(String leadingPath) {
+    if (parsedSubPaths.contains(leadingPath)) return;
+    parsedSubPaths.add(leadingPath);
+    final zipKey =
+        leadingPath.startsWith('/') ? leadingPath.substring(1) : leadingPath;
+    final file = files[zipKey];
+    if (file == null) return;
+    final subDoc = XmlDocument.parse(utf8.decode(file.content as List<int>));
+    for (final obj in subDoc.findAllElements('object')) {
+      final oid = int.parse(obj.getAttribute('id')!);
+      final verts = <Vec3>[];
+      for (final v in obj.findAllElements('vertex')) {
+        verts.add(Vec3(
+          double.parse(v.getAttribute('x')!),
+          double.parse(v.getAttribute('y')!),
+          double.parse(v.getAttribute('z')!),
+        ));
+      }
+      final tris = <Tri3>[];
+      for (final t in obj.findAllElements('triangle')) {
+        tris.add(Tri3(
+          int.parse(t.getAttribute('v1')!),
+          int.parse(t.getAttribute('v2')!),
+          int.parse(t.getAttribute('v3')!),
+        ));
+      }
+      subMeshes[(leadingPath, oid)] = _RawMesh(verts, tris);
+    }
+  }
+}
+
 /// Real MakerWorld `.3mf` template compiler:
 /// Compiles Paper View's official `180by180_v1.3mf` / `250by250_v1.3mf` +
 /// `Inserts.3mf` directly into a ready-to-slice Bambu Studio `.3mf` file
@@ -210,37 +405,30 @@ class MakerWorldAutomator {
   static const _prodNs =
       'http://schemas.microsoft.com/3dmanufacturing/production/2015/06';
 
-  static ThreeMfExportResult compile({
-    required KumikoProject project,
-    required Uint8List frameTemplateBytes,
-    required Uint8List insertsTemplateBytes,
-    ThreeMfExportOptions options = const ThreeMfExportOptions(),
-  }) {
-    final config = project.config;
-    final spec = MakerWorldProfileSpec.forConfig(config);
-    final plan = spec.planFor(config.widthTriangles, config.heightTriangles);
-    final calc = PanelCalculator.calculate(project.config, project.cells);
+  static final Map<int, _FrameTemplateIndex> _frameIndexCache = {};
+  static final Map<int, _InsertsTemplateIndex> _insertsIndexCache = {};
 
-    final wantsAnyFrame = options.includeFrameSubpanels ||
-        options.includeBordersAndSeams ||
-        options.includeWallHangers;
-
-    if (wantsAnyFrame && !plan.isSupportedByProfile) {
-      throw MakerWorldUnsupportedSizeException(
-        plan.unsupportedReason ??
-            'Selected panel dimensions are smaller than the official MakerWorld profile minimum.',
+  static int _bytesCacheKey(Uint8List bytes) => Object.hash(
+        bytes.length,
+        bytes.isNotEmpty ? bytes[0] : 0,
+        bytes.length > 64 ? bytes[64] : 0,
+        bytes.length > 512 ? bytes[bytes.length ~/ 3] : 0,
+        bytes.length > 1024 ? bytes[bytes.length ~/ 2] : 0,
+        bytes.length > 1024 ? bytes[bytes.length - 1] : 0,
       );
-    }
 
-    // -------------------------------------------------------------------------
-    // STAGE 1: Parse Official Frame Template Archive
-    // -------------------------------------------------------------------------
+  static _FrameTemplateIndex _getFrameIndex(
+    Uint8List frameTemplateBytes,
+    MakerWorldProfileSpec spec,
+  ) {
+    final key = _bytesCacheKey(frameTemplateBytes);
+    final cached = _frameIndexCache[key];
+    if (cached != null) return cached;
+
     final templateArchive = ZipDecoder().decodeBytes(frameTemplateBytes);
     final archiveMap = <String, ArchiveFile>{};
     for (final file in templateArchive.files) {
-      if (file.isFile) {
-        archiveMap[file.name] = file;
-      }
+      if (file.isFile) archiveMap[file.name] = file;
     }
 
     final modelDoc = XmlDocument.parse(
@@ -256,50 +444,15 @@ class MakerWorldAutomator {
         archiveMap['Metadata/model_settings.config']!.content as List<int>,
       ),
     );
-    final projectSettings = jsonDecode(
+    final rawProjectSettings = jsonDecode(
       utf8.decode(
         archiveMap['Metadata/project_settings.config']!.content as List<int>,
       ),
     ) as Map<String, dynamic>;
 
-    // Read physical bed size directly from printable_area (fallback to spec)
-    final physicalBed = _parseBedSize(projectSettings) ?? spec.physicalBedSizeMm;
-    final stride = physicalBed * 1.2;
+    final physicalBed =
+        _parseBedSize(rawProjectSettings) ?? spec.physicalBedSizeMm;
 
-    // Parse all submodel meshes & find package-wide max sub-object ID
-    final subMeshes = <(String, int), _RawMesh>{};
-    var maxSubObjectId = 0;
-    for (final entry in archiveMap.entries) {
-      if (entry.key.startsWith('3D/Objects/') && entry.key.endsWith('.model')) {
-        final subDoc = XmlDocument.parse(
-          utf8.decode(entry.value.content as List<int>),
-        );
-        final leadingPath = '/${entry.key}';
-        for (final obj in subDoc.findAllElements('object')) {
-          final oid = int.parse(obj.getAttribute('id')!);
-          if (oid > maxSubObjectId) maxSubObjectId = oid;
-          final verts = <Vec3>[];
-          for (final v in obj.findAllElements('vertex')) {
-            verts.add(Vec3(
-              double.parse(v.getAttribute('x')!),
-              double.parse(v.getAttribute('y')!),
-              double.parse(v.getAttribute('z')!),
-            ));
-          }
-          final tris = <Tri3>[];
-          for (final t in obj.findAllElements('triangle')) {
-            tris.add(Tri3(
-              int.parse(t.getAttribute('v1')!),
-              int.parse(t.getAttribute('v2')!),
-              int.parse(t.getAttribute('v3')!),
-            ));
-          }
-          subMeshes[(leadingPath, oid)] = _RawMesh(verts, tris);
-        }
-      }
-    }
-
-    // Parse model_settings <object> elements
     final objectSettingsMap = <int, XmlElement>{};
     final objectNameMap = <int, String>{};
     for (final objEl in settingsDoc.rootElement.findElements('object')) {
@@ -312,7 +465,6 @@ class MakerWorldAutomator {
       }
     }
 
-    // Parse build items (objectid -> transform, printable)
     final buildItemMap = <int, ({_Mat34 transform, bool printable})>{};
     final buildEl = modelDoc.rootElement.findElements('build').first;
     for (final itemEl in buildEl.findElements('item')) {
@@ -322,8 +474,6 @@ class MakerWorldAutomator {
       buildItemMap[oid] = (transform: tr, printable: pr);
     }
 
-    // Parse optional Metadata/brim_ear_points.txt keyed by 1-based model-object ordinal
-    // (Bambu Studio bbs_3mf.cpp:2530 matches manual brim ears by 1-based resource order).
     final brimEarByOrigOrdinal = <int, String>{};
     final brimFile = archiveMap['Metadata/brim_ear_points.txt'];
     if (brimFile != null) {
@@ -340,8 +490,7 @@ class MakerWorldAutomator {
       }
     }
 
-    // Parse root objects with world-space transformed vertices & map original brim ears
-    final rootObjects = <int, _TemplateRootObject>{};
+    final rootComponentMap = <int, List<_RootComponent>>{};
     final brimEarBySourceRootId = <int, String>{};
     final resourcesEl = modelDoc.rootElement.findElements('resources').first;
     var origResourceOrdinal = 0;
@@ -349,11 +498,7 @@ class MakerWorldAutomator {
       origResourceOrdinal++;
       final oid = int.parse(objEl.getAttribute('id')!);
       final brimPayload = brimEarByOrigOrdinal[origResourceOrdinal];
-      if (brimPayload != null) {
-        brimEarBySourceRootId[oid] = brimPayload;
-      }
-      final buildInfo = buildItemMap[oid];
-      if (buildInfo == null) continue;
+      if (brimPayload != null) brimEarBySourceRootId[oid] = brimPayload;
       final comps = <_RootComponent>[];
       final compsEl = objEl.findElements('components').firstOrNull;
       if (compsEl != null) {
@@ -370,53 +515,9 @@ class MakerWorldAutomator {
           ));
         }
       }
-      final worldVerts = <Vec3>[];
-      final worldTris = <Tri3>[];
-      var minX = double.infinity;
-      var maxX = double.negativeInfinity;
-      var minY = double.infinity;
-      var maxY = double.negativeInfinity;
-      var minZ = double.infinity;
-      var maxZ = double.negativeInfinity;
-      for (final c in comps) {
-        final raw = subMeshes[(c.subModelPath, c.subObjectId)];
-        if (raw == null) continue;
-        final combined = buildInfo.transform.multiply(c.transform);
-        final vOff = worldVerts.length;
-        for (final v in raw.vertices) {
-          final wp = combined.apply(v);
-          worldVerts.add(wp);
-          if (wp.x < minX) minX = wp.x;
-          if (wp.x > maxX) maxX = wp.x;
-          if (wp.y < minY) minY = wp.y;
-          if (wp.y > maxY) maxY = wp.y;
-          if (wp.z < minZ) minZ = wp.z;
-          if (wp.z > maxZ) maxZ = wp.z;
-        }
-        for (final t in raw.triangles) {
-          worldTris.add(Tri3(vOff + t.v1, vOff + t.v2, vOff + t.v3));
-        }
-      }
-      if (worldVerts.isEmpty) continue;
-      rootObjects[oid] = _TemplateRootObject(
-        id: oid,
-        components: comps,
-        buildTransform: buildInfo.transform,
-        printable: buildInfo.printable,
-        settingsElement: objectSettingsMap[oid],
-        name: objectNameMap[oid] ?? 'Object_$oid',
-        worldVerts: worldVerts,
-        worldTris: worldTris,
-        minX: minX,
-        maxX: maxX,
-        minY: minY,
-        maxY: maxY,
-        minZ: minZ,
-        maxZ: maxZ,
-      );
+      rootComponentMap[oid] = comps;
     }
 
-    // Parse original 21 plates
     final origPlateObjectIds = <int, List<int>>{};
     for (final plEl in settingsDoc.rootElement.findElements('plate')) {
       var pid = 0;
@@ -436,38 +537,121 @@ class MakerWorldAutomator {
       if (pid > 0) origPlateObjectIds[pid] = oids;
     }
 
+    final idx = _FrameTemplateIndex(
+      archive: templateArchive,
+      archiveMap: archiveMap,
+      modelDoc: modelDoc,
+      relsDoc: relsDoc,
+      rawProjectSettings: rawProjectSettings,
+      physicalBed: physicalBed,
+      objectSettingsMap: objectSettingsMap,
+      objectNameMap: objectNameMap,
+      buildItemMap: buildItemMap,
+      rootComponentMap: rootComponentMap,
+      brimEarBySourceRootId: brimEarBySourceRootId,
+      origPlateObjectIds: origPlateObjectIds,
+    );
+    _frameIndexCache[key] = idx;
+    return idx;
+  }
+
+  static _InsertsTemplateIndex _getInsertsIndex(Uint8List bytes) {
+    final key = _bytesCacheKey(bytes);
+    final cached = _insertsIndexCache[key];
+    if (cached != null) return cached;
+
+    final archive = ZipDecoder().decodeBytes(bytes);
+    final files = <String, ArchiveFile>{
+      for (final f in archive.files)
+        if (f.isFile) f.name: f,
+    };
+    final modelDoc = XmlDocument.parse(
+      utf8.decode(files['3D/3dmodel.model']!.content as List<int>),
+    );
+    final rootComponentMap = <int, List<_RootComponent>>{};
+    final resources = modelDoc.rootElement.findElements('resources').first;
+    for (final obj in resources.findElements('object')) {
+      final rootId = int.parse(obj.getAttribute('id')!);
+      final compsEl = obj.findElements('components').firstOrNull;
+      if (compsEl == null) continue;
+      final comps = <_RootComponent>[];
+      for (final comp in compsEl.findElements('component')) {
+        final p = comp.getAttribute('path', namespaceUri: _prodNs) ??
+            comp.getAttribute('p:path') ??
+            '';
+        final cid = int.parse(comp.getAttribute('objectid')!);
+        final ctr = _Mat34.parse(comp.getAttribute('transform'));
+        comps.add(_RootComponent(
+          subModelPath: p,
+          subObjectId: cid,
+          transform: ctr,
+        ));
+      }
+      rootComponentMap[rootId] = comps;
+    }
+    final idx = _InsertsTemplateIndex(
+      files: files,
+      rootComponentMap: rootComponentMap,
+    );
+    _insertsIndexCache[key] = idx;
+    return idx;
+  }
+
+  /// Non-blocking, time-sliced async compiler for Flutter Web & Desktop UI.
+  ///
+  /// Yields to the browser paint loop every ~10ms, reports fine-grained
+  /// `(progress: 0.0..1.0, status)` updates, supports instant cancellation, and
+  /// skips expensive ZIP encoding when `encodeZip == false` (live preview mode).
+  static Future<ThreeMfExportResult> compileAsync({
+    required KumikoProject project,
+    required Uint8List frameTemplateBytes,
+    required Uint8List insertsTemplateBytes,
+    ThreeMfExportOptions options = const ThreeMfExportOptions(),
+    bool encodeZip = true,
+    void Function(double progress, String status)? onProgress,
+    bool Function()? isCancelled,
+  }) async {
+    final sw = Stopwatch()..start();
+    Future<void> maybeYield({bool force = false}) async {
+      if (isCancelled?.call() == true) throw const PackCancelledException();
+      if (force || sw.elapsedMilliseconds >= 10) {
+        await Future<void>.delayed(Duration.zero);
+        sw.reset();
+        if (isCancelled?.call() == true) throw const PackCancelledException();
+      }
+    }
+
+    final config = project.config;
+    final spec = MakerWorldProfileSpec.forConfig(config);
+    final plan = spec.planFor(config.widthTriangles, config.heightTriangles);
+    final calc = PanelCalculator.calculate(project.config, project.cells);
+
+    final wantsAnyFrame = options.includeFrameSubpanels ||
+        options.includeBordersAndSeams ||
+        options.includeWallHangers;
+
+    if (wantsAnyFrame && !plan.isSupportedByProfile) {
+      throw MakerWorldUnsupportedSizeException(
+        plan.unsupportedReason ??
+            'Selected panel dimensions are smaller than the official MakerWorld profile minimum.',
+      );
+    }
+
     // -------------------------------------------------------------------------
-    // STAGE 2: Global Demand Pooling & High-Density Frame Plate Packing
+    // STAGE 1 (0.00 .. 0.18): Index Frame Template & Lazily Parse Needed Parts
     // -------------------------------------------------------------------------
-    // All 21 official plates share 0.20mm layer height and Extruder 1 while every
-    // individual object preserves its own exact per-object print overrides
-    // (wall_loops, infill, wall_generator, brim_type, brim_ear_points).
-    // Pooling object demands globally and nesting real 1mm triangle footprints
-    // eliminates half-empty plates & cuts total frame plates by 45–65%!
+    onProgress?.call(0.03, 'Indexing official ${spec.label} template...');
+    await maybeYield(force: true);
+    final frameIdx = _getFrameIndex(frameTemplateBytes, spec);
+    final physicalBed = frameIdx.physicalBed;
+    final stride = physicalBed * 1.2;
+
     final finalPlates = <_FinalPlate>[];
     final frameHex = colorToHex(config.frameColor);
     final frameName = nearestFilamentName(config.frameColor);
 
     if (wantsAnyFrame) {
-      final protoCache = <int, PackPrototype>{};
-      final demandMap = <int, ({_TemplateRootObject obj, String tag, int qty})>{};
-
-      void addFrameDemand(int oid, String tag, int qty) {
-        if (qty <= 0 || spec.discPlaceholderIds.contains(oid)) return;
-        final obj = rootObjects[oid];
-        if (obj == null) {
-          throw StateError(
-            'Template ${spec.id} is missing verified object $oid ($tag).',
-          );
-        }
-        final prev = demandMap[oid];
-        if (prev == null) {
-          demandMap[oid] = (obj: obj, tag: tag, qty: qty);
-        } else {
-          demandMap[oid] = (obj: prev.obj, tag: prev.tag, qty: prev.qty + qty);
-        }
-      }
-
+      final rawDemandMap = <int, ({String tag, int qty})>{};
       for (var pid = 1; pid <= 21; pid++) {
         final q = plan.plateQuantities[pid] ?? 0;
         if (q <= 0) continue;
@@ -481,74 +665,232 @@ class MakerWorldAutomator {
         if (isBorderSeamPlate && !options.includeBordersAndSeams) continue;
         if (isHangerPlate && !options.includeWallHangers) continue;
 
-        final tag = switch (pid) {
-          1 => 'ML',
-          2 => 'TL',
-          3 => 'TL Border',
-          4 => 'TR',
-          5 => 'TR Border',
-          6 => 'MR',
-          7 => 'BR',
-          8 => 'BR Border',
-          9 => 'BL',
-          10 => 'BL Border',
-          11 => 'Horiz Frame',
-          12 => 'Vert Frame',
-          13 => 'Vert Border',
-          14 => 'Vert Seam',
-          15 => 'Horiz Seam',
-          16 => 'Edge Seam',
-          17 => 'Horiz BB',
-          18 => 'Vert BB',
-          19 => 'TL Hanger',
-          20 => 'Even TR Hanger',
-          21 => 'Odd TR Hanger',
-          _ => 'Frame',
-        };
-
-        final sourceIds = switch (pid) {
-          4 => plan.selectedTrSubpanelIds,
-          5 => plan.selectedTrBorderIds,
-          6 => plan.selectedMrBundleIds,
-          7 => plan.selectedBrSubpanelIds,
-          8 => plan.selectedBrBorderIds,
-          9 => plan.selectedBlSubpanelIds,
-          10 => plan.selectedBlBorderIds,
-          _ => origPlateObjectIds[pid] ?? const <int>[],
-        };
-
+        final tag = _plateShortTag(pid);
+        final sourceIds = _sourceObjectIdsForPlate(pid, plan, frameIdx);
         for (final oid in sourceIds) {
-          addFrameDemand(oid, tag, q);
+          if (spec.discPlaceholderIds.contains(oid)) continue;
+          final prev = rawDemandMap[oid];
+          rawDemandMap[oid] = prev == null
+              ? (tag: tag, qty: q)
+              : (tag: prev.tag, qty: prev.qty + q);
         }
       }
 
-      final packDemands = <PackDemand<({_TemplateRootObject obj, String tag})>>[];
-      for (final entry in demandMap.values) {
-        final obj = entry.obj;
-        final proto = protoCache.putIfAbsent(obj.id, () {
-          final cx = obj.centerX;
-          final cy = obj.centerY;
-          final mz = obj.minZ;
-          final centered = [
-            for (final v in obj.worldVerts) Vec3(v.x - cx, v.y - cy, v.z - mz),
-          ];
-          final isSlenderOrSeam =
-              obj.height <= 6.5 || math.min(obj.width, obj.depth) <= 50.0;
-          return PackPrototype(
-            key: '${spec.id}_obj_${obj.id}',
-            label: obj.name,
-            categoryTag: entry.tag,
-            centeredVerts: centered,
-            triangles: obj.worldTris,
-            widthMm: obj.width,
-            depthMm: obj.depth,
-            allowExtendedAngles: isSlenderOrSeam,
+      // Lazily parse ONLY the ~15-25 submodels actually needed by this panel!
+      final packDemands =
+          <PackDemand<({_TemplateRootObject obj, String tag})>>[];
+      var resolved = 0;
+      final totalUnique = rawDemandMap.length;
+      for (final entry in rawDemandMap.entries) {
+        onProgress?.call(
+          0.05 + (resolved / math.max(1, totalUnique)) * 0.13,
+          'Loading official CAD mesh ${resolved + 1}/$totalUnique...',
+        );
+        await maybeYield();
+        final obj = frameIdx.resolveRootObject(entry.key);
+        if (obj == null) {
+          throw StateError(
+            'Template ${spec.id} is missing verified object ${entry.key} (${entry.value.tag}).',
           );
-        });
+        }
         packDemands.add(PackDemand(
-          prototype: proto,
-          payload: (obj: obj, tag: entry.tag),
-          quantity: entry.qty,
+          prototype: _buildPrototype(spec.id, obj, entry.value.tag),
+          payload: (obj: obj, tag: entry.value.tag),
+          quantity: entry.value.qty,
+        ));
+        resolved++;
+      }
+
+      // -----------------------------------------------------------------------
+      // STAGE 2 (0.18 .. 0.72): Cooperative Real-Geometry 2D Plate Packing
+      // -----------------------------------------------------------------------
+      final packedBeds = await HighDensityPlatePacker.packAllAsync(
+        demands: packDemands,
+        bedSizeMm: physicalBed,
+        clearanceMm: 4.0,
+        edgeMarginMm: 2.0,
+        isCancelled: isCancelled,
+        onProgress: (p, msg) => onProgress?.call(0.18 + p * 0.54, msg),
+      );
+
+      for (var bIdx = 0; bIdx < packedBeds.length; bIdx++) {
+        finalPlates.add(_buildFinalFramePlate(
+          bIdx: bIdx,
+          bed: packedBeds[bIdx],
+          frameColor: config.frameColor,
+          frameName: frameName,
+        ));
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // STAGE 3 (0.72 .. 0.88): Lazily Load Inserts.3mf & Pack Inserts / BG
+    // -------------------------------------------------------------------------
+    final insertMeshes = <String, Mesh3D>{};
+    final filamentColors = <String>[frameHex];
+    final origFilColours =
+        (frameIdx.rawProjectSettings['filament_colour'] as List?)
+                ?.cast<String>() ??
+            ['#D2AC86'];
+    while (filamentColors.length < origFilColours.length) {
+      filamentColors.add(origFilColours[filamentColors.length]);
+    }
+
+    int registerFilament(String hex) {
+      final norm = hex.toUpperCase();
+      final existing =
+          filamentColors.indexWhere((c) => c.toUpperCase() == norm);
+      if (existing >= 0) return existing + 1;
+      filamentColors.add(norm);
+      return filamentColors.length;
+    }
+
+    final wantsInserts =
+        options.includeBackgroundTriangles || options.includePatternInserts;
+
+    if (wantsInserts) {
+      onProgress?.call(0.74, 'Loading official Inserts.3mf catalog...');
+      await maybeYield(force: true);
+      final insertsIdx = _getInsertsIndex(insertsTemplateBytes);
+      final scaleXY = config.pitchMm / 50.0;
+      final scaleZ = ((config.frameDepthMm - 1.0).clamp(2.0, 40.0)) / 11.0;
+
+      if (options.includeBackgroundTriangles && calc.bgColorCounts.isNotEmpty) {
+        onProgress?.call(0.77, 'Packing Background Triangles...');
+        await maybeYield();
+        _appendBgPlates(
+          insertsIdx: insertsIdx,
+          calc: calc,
+          config: config,
+          physicalBed: physicalBed,
+          options: options,
+          scaleXY: scaleXY,
+          insertMeshes: insertMeshes,
+          registerFilament: registerFilament,
+          finalPlates: finalPlates,
+        );
+      }
+
+      if (options.includePatternInserts && calc.insertGroups.isNotEmpty) {
+        onProgress?.call(0.80, 'Slicing & packing #1–#40 Pattern Inserts...');
+        await maybeYield();
+        await _appendPatternInsertPlatesAsync(
+          insertsIdx: insertsIdx,
+          calc: calc,
+          physicalBed: physicalBed,
+          options: options,
+          scaleXY: scaleXY,
+          scaleZ: scaleZ,
+          insertMeshes: insertMeshes,
+          registerFilament: registerFilament,
+          finalPlates: finalPlates,
+          maybeYield: maybeYield,
+          onProgress: onProgress,
+        );
+      }
+    }
+
+    if (finalPlates.isEmpty) {
+      throw StateError('No plates selected for export.');
+    }
+
+    // -------------------------------------------------------------------------
+    // STAGE 4 (0.88 .. 1.00): Build Previews & Optionally Package .3mf ZIP
+    // -------------------------------------------------------------------------
+    onProgress?.call(
+      0.89,
+      encodeZip
+          ? 'Packaging Bambu Studio .3mf (${finalPlates.length} plates)...'
+          : 'Building preview for ${finalPlates.length} plates...',
+    );
+    await maybeYield(force: true);
+
+    final result = await _serializePlatesAsync(
+      frameIdx: frameIdx,
+      finalPlates: finalPlates,
+      insertMeshes: insertMeshes,
+      filamentColors: filamentColors,
+      stride: stride,
+      encodeZip: encodeZip,
+      maybeYield: maybeYield,
+      onProgress: onProgress,
+    );
+
+    onProgress?.call(1.0, 'Ready (${result.plates.length} plates)');
+    return result;
+  }
+
+  /// Synchronous compiler entry point (used in synchronous unit tests).
+  static ThreeMfExportResult compile({
+    required KumikoProject project,
+    required Uint8List frameTemplateBytes,
+    required Uint8List insertsTemplateBytes,
+    ThreeMfExportOptions options = const ThreeMfExportOptions(),
+    bool encodeZip = true,
+  }) {
+    final config = project.config;
+    final spec = MakerWorldProfileSpec.forConfig(config);
+    final plan = spec.planFor(config.widthTriangles, config.heightTriangles);
+    final calc = PanelCalculator.calculate(project.config, project.cells);
+
+    final wantsAnyFrame = options.includeFrameSubpanels ||
+        options.includeBordersAndSeams ||
+        options.includeWallHangers;
+
+    if (wantsAnyFrame && !plan.isSupportedByProfile) {
+      throw MakerWorldUnsupportedSizeException(
+        plan.unsupportedReason ??
+            'Selected panel dimensions are smaller than the official MakerWorld profile minimum.',
+      );
+    }
+
+    final frameIdx = _getFrameIndex(frameTemplateBytes, spec);
+    final physicalBed = frameIdx.physicalBed;
+    final stride = physicalBed * 1.2;
+
+    final finalPlates = <_FinalPlate>[];
+    final frameHex = colorToHex(config.frameColor);
+    final frameName = nearestFilamentName(config.frameColor);
+
+    if (wantsAnyFrame) {
+      final rawDemandMap = <int, ({String tag, int qty})>{};
+      for (var pid = 1; pid <= 21; pid++) {
+        final q = plan.plateQuantities[pid] ?? 0;
+        if (q <= 0) continue;
+
+        final isSubpanelPlate = const {1, 2, 4, 6, 7, 9}.contains(pid);
+        final isBorderSeamPlate =
+            const {3, 5, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18}.contains(pid);
+        final isHangerPlate = const {19, 20, 21}.contains(pid);
+
+        if (isSubpanelPlate && !options.includeFrameSubpanels) continue;
+        if (isBorderSeamPlate && !options.includeBordersAndSeams) continue;
+        if (isHangerPlate && !options.includeWallHangers) continue;
+
+        final tag = _plateShortTag(pid);
+        final sourceIds = _sourceObjectIdsForPlate(pid, plan, frameIdx);
+        for (final oid in sourceIds) {
+          if (spec.discPlaceholderIds.contains(oid)) continue;
+          final prev = rawDemandMap[oid];
+          rawDemandMap[oid] = prev == null
+              ? (tag: tag, qty: q)
+              : (tag: prev.tag, qty: prev.qty + q);
+        }
+      }
+
+      final packDemands =
+          <PackDemand<({_TemplateRootObject obj, String tag})>>[];
+      for (final entry in rawDemandMap.entries) {
+        final obj = frameIdx.resolveRootObject(entry.key);
+        if (obj == null) {
+          throw StateError(
+            'Template ${spec.id} is missing verified object ${entry.key} (${entry.value.tag}).',
+          );
+        }
+        packDemands.add(PackDemand(
+          prototype: _buildPrototype(spec.id, obj, entry.value.tag),
+          payload: (obj: obj, tag: entry.value.tag),
+          quantity: entry.value.qty,
         ));
       }
 
@@ -560,58 +902,20 @@ class MakerWorldAutomator {
       );
 
       for (var bIdx = 0; bIdx < packedBeds.length; bIdx++) {
-        final bed = packedBeds[bIdx];
-        final instances = <_PlacedTemplateInstance>[];
-        final tagCounts = <String, int>{};
-
-        for (final p in bed.placements) {
-          final obj = p.payload.obj;
-          tagCounts[p.payload.tag] = (tagCounts[p.payload.tag] ?? 0) + 1;
-          final rad = p.rotZDeg * math.pi / 180.0;
-          final localTr = _Mat34.translation(p.centerXMm, p.centerYMm, 0)
-              .multiply(_Mat34.rotationZ(rad))
-              .multiply(_Mat34.translation(-obj.centerX, -obj.centerY, 0))
-              .multiply(obj.buildTransform);
-          instances.add(_PlacedTemplateInstance(
-            source: obj,
-            plateLocalTransform: localTr,
-            localCenterX: p.centerXMm,
-            localCenterY: p.centerYMm,
-            rotZDeg: p.rotZDeg,
-          ));
-        }
-
-        // Build clean summary title from the top 3 part groups on this plate
-        final sortedTags = tagCounts.entries.toList()
-          ..sort((a, b) => b.value.compareTo(a.value));
-        final summary = sortedTags
-            .take(3)
-            .map((e) => e.value > 1 ? '${e.value}× ${e.key}' : e.key)
-            .join(', ');
-        final more = sortedTags.length > 3 ? ' +${sortedTags.length - 3}' : '';
-        final utilPct = (bed.utilizationRatio * 100).round();
-
-        finalPlates.add(_FinalPlate(
-          name: 'Frame ${bIdx + 1}: $summary$more ($utilPct% bed)',
-          category: 'Frame Components',
-          filamentColor: config.frameColor,
-          filamentName: frameName,
-          settings: ThreeMfPrintSettings.subpanel,
-          isFramePlate: true,
-          frameInstances: instances,
+        finalPlates.add(_buildFinalFramePlate(
+          bIdx: bIdx,
+          bed: packedBeds[bIdx],
+          frameColor: config.frameColor,
+          frameName: frameName,
         ));
       }
     }
 
-    // -------------------------------------------------------------------------
-    // STAGE 3: Extract Real Official Inserts & BG Triangle from Inserts.3mf
-    // -------------------------------------------------------------------------
     final insertMeshes = <String, Mesh3D>{};
     final filamentColors = <String>[frameHex];
-
-    // Also preserve slots 2 & 3 from template so existing frame extruder refs remain valid
     final origFilColours =
-        (projectSettings['filament_colour'] as List?)?.cast<String>() ??
+        (frameIdx.rawProjectSettings['filament_colour'] as List?)
+                ?.cast<String>() ??
             ['#D2AC86'];
     while (filamentColors.length < origFilColours.length) {
       filamentColors.add(origFilColours[filamentColors.length]);
@@ -619,7 +923,8 @@ class MakerWorldAutomator {
 
     int registerFilament(String hex) {
       final norm = hex.toUpperCase();
-      final existing = filamentColors.indexWhere((c) => c.toUpperCase() == norm);
+      final existing =
+          filamentColors.indexWhere((c) => c.toUpperCase() == norm);
       if (existing >= 0) return existing + 1;
       filamentColors.add(norm);
       return filamentColors.length;
@@ -629,174 +934,36 @@ class MakerWorldAutomator {
         options.includeBackgroundTriangles || options.includePatternInserts;
 
     if (wantsInserts) {
-      final officialInserts = _parseInsertsTemplate(insertsTemplateBytes);
+      final insertsIdx = _getInsertsIndex(insertsTemplateBytes);
       final scaleXY = config.pitchMm / 50.0;
       final scaleZ = ((config.frameDepthMm - 1.0).clamp(2.0, 40.0)) / 11.0;
 
-      // 3A. Official Background Triangles (FULL + real plane-sliced HALF)
       if (options.includeBackgroundTriangles && calc.bgColorCounts.isNotEmpty) {
-        final rawBg = officialInserts[MakerWorldInsertsSpec.bgTriangleObjectId];
-        if (rawBg == null) {
-          throw StateError(
-            'Official Inserts.3mf is missing BG triangle oid=${MakerWorldInsertsSpec.bgTriangleObjectId}.',
-          );
-        }
-        final bgScaleZ = config.bgInsertThicknessMm / 0.6;
-        final fullBgMesh = _scaleAndNormalizeMesh(
-          rawBg,
-          name: 'BG_Triangle_Full',
+        _appendBgPlates(
+          insertsIdx: insertsIdx,
+          calc: calc,
+          config: config,
+          physicalBed: physicalBed,
+          options: options,
           scaleXY: scaleXY,
-          scaleZ: bgScaleZ,
+          insertMeshes: insertMeshes,
+          registerFilament: registerFilament,
+          finalPlates: finalPlates,
         );
-        final halfBgMesh = clipMeshByYPlane(
-          fullBgMesh,
-          keepPositiveY: true,
-          name: 'BG_Triangle_Half',
-        );
-        insertMeshes['bg_full'] = fullBgMesh;
-        insertMeshes['bg_half'] = halfBgMesh;
-
-        for (final entry in calc.bgColorCounts.entries) {
-          final colorHex = entry.key;
-          final data = entry.value;
-          final extIdx = registerFilament(colorHex);
-          final colorName = nearestFilamentName(data.color);
-          final toPack = <({String key, String name, Mesh3D mesh})>[
-            for (var i = 0; i < data.fullCount; i++)
-              (key: 'bg_full', name: 'BG_Full_${i + 1}', mesh: fullBgMesh),
-            for (var i = 0; i < data.halfCount; i++)
-              (key: 'bg_half', name: 'BG_Half_${i + 1}', mesh: halfBgMesh),
-          ];
-          final packedBeds = _packTrianglesInterleaved(
-            items: toPack,
-            bedSizeMm: physicalBed,
-            edgeMarginMm: options.edgeMarginMm,
-            spacingMm: math.max(2.5, options.partSpacingMm * 0.75),
-            extruderIndex: extIdx,
-            settings: ThreeMfPrintSettings.bgInsert,
-          );
-          for (var p = 0; p < packedBeds.length; p++) {
-            finalPlates.add(_FinalPlate(
-              name: packedBeds.length == 1
-                  ? 'BG Triangles — $colorName (${toPack.length} pcs)'
-                  : 'BG Triangles — $colorName (${p + 1}/${packedBeds.length})',
-              category: 'Background Inserts',
-              filamentColor: data.color,
-              filamentName: colorName,
-              settings: ThreeMfPrintSettings.bgInsert,
-              isFramePlate: false,
-              insertInstances: packedBeds[p],
-            ));
-          }
-        }
       }
 
-      // 3B. Official #1-#40 Pattern Inserts (FULL + real plane-sliced Half A/B)
       if (options.includePatternInserts && calc.insertGroups.isNotEmpty) {
-        final byColor = <String, List<InsertGroupSummary>>{};
-        for (final g in calc.insertGroups) {
-          byColor.putIfAbsent(g.colorHex, () => []).add(g);
-        }
-        for (final entry in byColor.entries) {
-          final colorHex = entry.key;
-          final groups = entry.value;
-          final color = groups.first.color;
-          final colorName = nearestFilamentName(color);
-          final extIdx = registerFilament(colorHex);
-
-          final toPack = <({String key, String name, Mesh3D mesh})>[];
-          for (final g in groups) {
-            final pat = kKumikoPatternById[g.patternId];
-            if (pat == null || pat.makerWorldNumber <= 0) continue;
-            final mwNum = pat.makerWorldNumber;
-            final insertOid = MakerWorldInsertsSpec.patternObjectIds[mwNum];
-            final rawMesh =
-                insertOid != null ? officialInserts[insertOid] : null;
-            if (rawMesh == null) continue;
-
-            final fullKey = 'mw_insert_${mwNum}_full';
-            final fullMesh = insertMeshes.putIfAbsent(
-              fullKey,
-              () => _scaleAndNormalizeMesh(
-                rawMesh,
-                name: 'Insert_${mwNum}_Full',
-                scaleXY: scaleXY,
-                scaleZ: scaleZ,
-              ),
-            );
-
-            for (var i = 0; i < g.fullCount; i++) {
-              toPack.add((
-                key: fullKey,
-                name: '${pat.makerWorldLabel}_Full_${i + 1}',
-                mesh: fullMesh,
-              ));
-            }
-            if (g.leftHalfCount > 0) {
-              final leftKey = 'mw_insert_${mwNum}_half_a';
-              final leftMesh = insertMeshes.putIfAbsent(
-                leftKey,
-                () => clipMeshByYPlane(
-                  fullMesh,
-                  keepPositiveY: true,
-                  name: 'Insert_${mwNum}_HalfA',
-                ),
-              );
-              if (!leftMesh.isEmpty) {
-                for (var i = 0; i < g.leftHalfCount; i++) {
-                  toPack.add((
-                    key: leftKey,
-                    name: '${pat.makerWorldLabel}_HalfA_${i + 1}',
-                    mesh: leftMesh,
-                  ));
-                }
-              }
-            }
-            if (g.rightHalfCount > 0) {
-              final rightKey = 'mw_insert_${mwNum}_half_b';
-              final rightMesh = insertMeshes.putIfAbsent(
-                rightKey,
-                () => clipMeshByYPlane(
-                  fullMesh,
-                  keepPositiveY: false,
-                  name: 'Insert_${mwNum}_HalfB',
-                ),
-              );
-              if (!rightMesh.isEmpty) {
-                for (var i = 0; i < g.rightHalfCount; i++) {
-                  toPack.add((
-                    key: rightKey,
-                    name: '${pat.makerWorldLabel}_HalfB_${i + 1}',
-                    mesh: rightMesh,
-                  ));
-                }
-              }
-            }
-          }
-
-          if (toPack.isEmpty) continue;
-          final packedBeds = _packTrianglesInterleaved(
-            items: toPack,
-            bedSizeMm: physicalBed,
-            edgeMarginMm: options.edgeMarginMm,
-            spacingMm: options.partSpacingMm,
-            extruderIndex: extIdx,
-            settings: ThreeMfPrintSettings.patternInsert,
-          );
-          for (var p = 0; p < packedBeds.length; p++) {
-            finalPlates.add(_FinalPlate(
-              name: packedBeds.length == 1
-                  ? 'Pattern Inserts — $colorName (${toPack.length} pcs)'
-                  : 'Pattern Inserts — $colorName (${p + 1}/${packedBeds.length})',
-              category: 'Pattern Inserts',
-              filamentColor: color,
-              filamentName: colorName,
-              settings: ThreeMfPrintSettings.patternInsert,
-              isFramePlate: false,
-              insertInstances: packedBeds[p],
-            ));
-          }
-        }
+        _appendPatternInsertPlates(
+          insertsIdx: insertsIdx,
+          calc: calc,
+          physicalBed: physicalBed,
+          options: options,
+          scaleXY: scaleXY,
+          scaleZ: scaleZ,
+          insertMeshes: insertMeshes,
+          registerFilament: registerFilament,
+          finalPlates: finalPlates,
+        );
       }
     }
 
@@ -804,14 +971,325 @@ class MakerWorldAutomator {
       throw StateError('No plates selected for export.');
     }
 
-    // -------------------------------------------------------------------------
-    // STAGE 4: Global Multi-Plate Placement & Archive Serialization
-    // -------------------------------------------------------------------------
+    return _serializePlates(
+      frameIdx: frameIdx,
+      finalPlates: finalPlates,
+      insertMeshes: insertMeshes,
+      filamentColors: filamentColors,
+      stride: stride,
+      encodeZip: encodeZip,
+    );
+  }
+
+  static String _plateShortTag(int pid) => switch (pid) {
+        1 => 'ML',
+        2 => 'TL',
+        3 => 'TL Border',
+        4 => 'TR',
+        5 => 'TR Border',
+        6 => 'MR',
+        7 => 'BR',
+        8 => 'BR Border',
+        9 => 'BL',
+        10 => 'BL Border',
+        11 => 'Horiz Frame',
+        12 => 'Vert Frame',
+        13 => 'Vert Border',
+        14 => 'Vert Seam',
+        15 => 'Horiz Seam',
+        16 => 'Edge Seam',
+        17 => 'Horiz BB',
+        18 => 'Vert BB',
+        19 => 'TL Hanger',
+        20 => 'Even TR Hanger',
+        21 => 'Odd TR Hanger',
+        _ => 'Frame',
+      };
+
+  static List<int> _sourceObjectIdsForPlate(
+    int pid,
+    MakerWorldPanelPlan plan,
+    _FrameTemplateIndex frameIdx,
+  ) =>
+      switch (pid) {
+        4 => plan.selectedTrSubpanelIds,
+        5 => plan.selectedTrBorderIds,
+        6 => plan.selectedMrBundleIds,
+        7 => plan.selectedBrSubpanelIds,
+        8 => plan.selectedBrBorderIds,
+        9 => plan.selectedBlSubpanelIds,
+        10 => plan.selectedBlBorderIds,
+        _ => frameIdx.origPlateObjectIds[pid] ?? const <int>[],
+      };
+
+  static PackPrototype _buildPrototype(
+    String specId,
+    _TemplateRootObject obj,
+    String tag,
+  ) {
+    final cx = obj.centerX;
+    final cy = obj.centerY;
+    final mz = obj.minZ;
+    final centered = [
+      for (final v in obj.worldVerts) Vec3(v.x - cx, v.y - cy, v.z - mz),
+    ];
+    final isSlenderOrSeam =
+        obj.height <= 6.5 || math.min(obj.width, obj.depth) <= 50.0;
+    return PackPrototype(
+      key: '${specId}_obj_${obj.id}',
+      label: obj.name,
+      categoryTag: tag,
+      centeredVerts: centered,
+      triangles: obj.worldTris,
+      widthMm: obj.width,
+      depthMm: obj.depth,
+      allowExtendedAngles: isSlenderOrSeam,
+    );
+  }
+
+  static _FinalPlate _buildFinalFramePlate({
+    required int bIdx,
+    required PackedBed<({_TemplateRootObject obj, String tag})> bed,
+    required Color frameColor,
+    required String frameName,
+  }) {
+    final instances = <_PlacedTemplateInstance>[];
+    final tagCounts = <String, int>{};
+
+    for (final p in bed.placements) {
+      final obj = p.payload.obj;
+      tagCounts[p.payload.tag] = (tagCounts[p.payload.tag] ?? 0) + 1;
+      final rad = p.rotZDeg * math.pi / 180.0;
+      final localTr = _Mat34.translation(p.centerXMm, p.centerYMm, 0)
+          .multiply(_Mat34.rotationZ(rad))
+          .multiply(_Mat34.translation(-obj.centerX, -obj.centerY, 0))
+          .multiply(obj.buildTransform);
+      instances.add(_PlacedTemplateInstance(
+        source: obj,
+        plateLocalTransform: localTr,
+        localCenterX: p.centerXMm,
+        localCenterY: p.centerYMm,
+        rotZDeg: p.rotZDeg,
+      ));
+    }
+
+    final sortedTags = tagCounts.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    final summary = sortedTags
+        .take(3)
+        .map((e) => e.value > 1 ? '${e.value}× ${e.key}' : e.key)
+        .join(', ');
+    final more = sortedTags.length > 3 ? ' +${sortedTags.length - 3}' : '';
+    final utilPct = (bed.utilizationRatio * 100).round();
+
+    return _FinalPlate(
+      name: 'Frame ${bIdx + 1}: $summary$more ($utilPct% bed)',
+      category: 'Frame Components',
+      filamentColor: frameColor,
+      filamentName: frameName,
+      settings: ThreeMfPrintSettings.subpanel,
+      isFramePlate: true,
+      frameInstances: instances,
+    );
+  }
+
+  static void _appendBgPlates({
+    required _InsertsTemplateIndex insertsIdx,
+    required PanelCalculationResult calc,
+    required PanelConfig config,
+    required double physicalBed,
+    required ThreeMfExportOptions options,
+    required double scaleXY,
+    required Map<String, Mesh3D> insertMeshes,
+    required int Function(String hex) registerFilament,
+    required List<_FinalPlate> finalPlates,
+  }) {
+    final rawBg =
+        insertsIdx.resolveInsert(MakerWorldInsertsSpec.bgTriangleObjectId);
+    if (rawBg == null) {
+      throw StateError(
+        'Official Inserts.3mf is missing BG triangle oid=${MakerWorldInsertsSpec.bgTriangleObjectId}.',
+      );
+    }
+    final bgScaleZ = config.bgInsertThicknessMm / 0.6;
+    final fullBgMesh = _scaleAndNormalizeMesh(
+      rawBg,
+      name: 'BG_Triangle_Full',
+      scaleXY: scaleXY,
+      scaleZ: bgScaleZ,
+    );
+    final halfBgMesh = clipMeshByYPlane(
+      fullBgMesh,
+      keepPositiveY: true,
+      name: 'BG_Triangle_Half',
+    );
+    insertMeshes['bg_full'] = fullBgMesh;
+    insertMeshes['bg_half'] = halfBgMesh;
+
+    for (final entry in calc.bgColorCounts.entries) {
+      final colorHex = entry.key;
+      final data = entry.value;
+      final extIdx = registerFilament(colorHex);
+      final colorName = nearestFilamentName(data.color);
+      final toPack = <({String key, String name, Mesh3D mesh})>[
+        for (var i = 0; i < data.fullCount; i++)
+          (key: 'bg_full', name: 'BG_Full_${i + 1}', mesh: fullBgMesh),
+        for (var i = 0; i < data.halfCount; i++)
+          (key: 'bg_half', name: 'BG_Half_${i + 1}', mesh: halfBgMesh),
+      ];
+      final packedBeds = _packTrianglesInterleaved(
+        items: toPack,
+        bedSizeMm: physicalBed,
+        edgeMarginMm: options.edgeMarginMm,
+        spacingMm: math.max(2.5, options.partSpacingMm * 0.75),
+        extruderIndex: extIdx,
+        settings: ThreeMfPrintSettings.bgInsert,
+      );
+      for (var p = 0; p < packedBeds.length; p++) {
+        finalPlates.add(_FinalPlate(
+          name: packedBeds.length == 1
+              ? 'BG Triangles — $colorName (${toPack.length} pcs)'
+              : 'BG Triangles — $colorName (${p + 1}/${packedBeds.length})',
+          category: 'Background Inserts',
+          filamentColor: data.color,
+          filamentName: colorName,
+          settings: ThreeMfPrintSettings.bgInsert,
+          isFramePlate: false,
+          insertInstances: packedBeds[p],
+        ));
+      }
+    }
+  }
+
+  static void _appendPatternInsertPlates({
+    required _InsertsTemplateIndex insertsIdx,
+    required PanelCalculationResult calc,
+    required double physicalBed,
+    required ThreeMfExportOptions options,
+    required double scaleXY,
+    required double scaleZ,
+    required Map<String, Mesh3D> insertMeshes,
+    required int Function(String hex) registerFilament,
+    required List<_FinalPlate> finalPlates,
+  }) {
+    final byColor = <String, List<InsertGroupSummary>>{};
+    for (final g in calc.insertGroups) {
+      byColor.putIfAbsent(g.colorHex, () => []).add(g);
+    }
+    for (final entry in byColor.entries) {
+      final colorHex = entry.key;
+      final groups = entry.value;
+      final color = groups.first.color;
+      final colorName = nearestFilamentName(color);
+      final extIdx = registerFilament(colorHex);
+
+      final toPack = <({String key, String name, Mesh3D mesh})>[];
+      for (final g in groups) {
+        final pat = kKumikoPatternById[g.patternId];
+        if (pat == null || pat.makerWorldNumber <= 0) continue;
+        final mwNum = pat.makerWorldNumber;
+        final insertOid = MakerWorldInsertsSpec.patternObjectIds[mwNum];
+        final rawMesh =
+            insertOid != null ? insertsIdx.resolveInsert(insertOid) : null;
+        if (rawMesh == null) continue;
+
+        final fullKey = 'mw_insert_${mwNum}_full';
+        final fullMesh = insertMeshes.putIfAbsent(
+          fullKey,
+          () => _scaleAndNormalizeMesh(
+            rawMesh,
+            name: 'Insert_${mwNum}_Full',
+            scaleXY: scaleXY,
+            scaleZ: scaleZ,
+          ),
+        );
+
+        for (var i = 0; i < g.fullCount; i++) {
+          toPack.add((
+            key: fullKey,
+            name: '${pat.makerWorldLabel}_Full_${i + 1}',
+            mesh: fullMesh,
+          ));
+        }
+        if (g.leftHalfCount > 0) {
+          final leftKey = 'mw_insert_${mwNum}_half_a';
+          final leftMesh = insertMeshes.putIfAbsent(
+            leftKey,
+            () => clipMeshByYPlane(
+              fullMesh,
+              keepPositiveY: true,
+              name: 'Insert_${mwNum}_HalfA',
+            ),
+          );
+          if (!leftMesh.isEmpty) {
+            for (var i = 0; i < g.leftHalfCount; i++) {
+              toPack.add((
+                key: leftKey,
+                name: '${pat.makerWorldLabel}_HalfA_${i + 1}',
+                mesh: leftMesh,
+              ));
+            }
+          }
+        }
+        if (g.rightHalfCount > 0) {
+          final rightKey = 'mw_insert_${mwNum}_half_b';
+          final rightMesh = insertMeshes.putIfAbsent(
+            rightKey,
+            () => clipMeshByYPlane(
+              fullMesh,
+              keepPositiveY: false,
+              name: 'Insert_${mwNum}_HalfB',
+            ),
+          );
+          if (!rightMesh.isEmpty) {
+            for (var i = 0; i < g.rightHalfCount; i++) {
+              toPack.add((
+                key: rightKey,
+                name: '${pat.makerWorldLabel}_HalfB_${i + 1}',
+                mesh: rightMesh,
+              ));
+            }
+          }
+        }
+      }
+
+      if (toPack.isEmpty) continue;
+      final packedBeds = _packTrianglesInterleaved(
+        items: toPack,
+        bedSizeMm: physicalBed,
+        edgeMarginMm: options.edgeMarginMm,
+        spacingMm: options.partSpacingMm,
+        extruderIndex: extIdx,
+        settings: ThreeMfPrintSettings.patternInsert,
+      );
+      for (var p = 0; p < packedBeds.length; p++) {
+        finalPlates.add(_FinalPlate(
+          name: packedBeds.length == 1
+              ? 'Pattern Inserts — $colorName (${toPack.length} pcs)'
+              : 'Pattern Inserts — $colorName (${p + 1}/${packedBeds.length})',
+          category: 'Pattern Inserts',
+          filamentColor: color,
+          filamentName: colorName,
+          settings: ThreeMfPrintSettings.patternInsert,
+          isFramePlate: false,
+          insertInstances: packedBeds[p],
+        ));
+      }
+    }
+  }
+
+  static ThreeMfExportResult _serializePlates({
+    required _FrameTemplateIndex frameIdx,
+    required List<_FinalPlate> finalPlates,
+    required Map<String, Mesh3D> insertMeshes,
+    required List<String> filamentColors,
+    required double stride,
+    required bool encodeZip,
+  }) {
     final totalPlates = finalPlates.length;
     final gridCols = math.max(1, math.sqrt(totalPlates).ceil());
 
-    // Allocate unique submodel files & globally unique mesh IDs for inserts
-    var nextSubMeshId = maxSubObjectId + 1;
+    var nextSubMeshId = math.max(10000, frameIdx.maxLoadedSubObjectId + 1);
     final insertSubInfo =
         <String, ({String path, int subObjId, Mesh3D mesh})>{};
     var insertFileCounter = 1;
@@ -821,8 +1299,6 @@ class MakerWorldAutomator {
       insertSubInfo[entry.key] = (path: path, subObjId: sid, mesh: entry.value);
     }
 
-    // Build clean root 3D/3dmodel.model, Metadata/model_settings.config,
-    // and collect referenced submodel paths + UI preview meshes
     var nextRootId = 1;
     var nextIdentifyId = 10000;
     final usedSubModelPaths = <String>{};
@@ -838,11 +1314,9 @@ class MakerWorldAutomator {
     final uiMeshes = <String, Mesh3D>{...insertMeshes};
     var totalInstances = 0;
 
-    // Cache converted Mesh3D previews for each template root object ID
     final framePreviewCache = <int, Mesh3D>{};
     Mesh3D previewMeshFor(_TemplateRootObject src) {
       return framePreviewCache.putIfAbsent(src.id, () {
-        // Shift vertices so centered at (0,0) and z_min = 0 (for 2D preview)
         final cx = src.centerX;
         final cy = src.centerY;
         final mz = src.minZ;
@@ -873,63 +1347,59 @@ class MakerWorldAutomator {
       if (fp.isFramePlate) {
         for (final inst in fp.frameInstances) {
           final src = inst.source;
-          final rootId = nextRootId++;
-          final identifyId = nextIdentifyId++;
           totalInstances++;
-
-          // Remap original manual brim-ear coordinates to this new 1-based object ordinal
-          final srcBrim = brimEarBySourceRootId[src.id];
-          if (srcBrim != null) {
-            brimEarLines.add('object_id=$rootId|$srcBrim');
-          }
-
-          final worldTr = toWorld.multiply(inst.plateLocalTransform);
-          final worldTrAttr = worldTr.toAttr();
-
-          // 1) Root <object> referencing UNCHANGED original submodel paths & IDs
-          rootResourcesBuf.writeln(
-            '  <object id="$rootId" p:UUID="${_uuid.v4()}" type="model">',
-          );
-          rootResourcesBuf.writeln('   <components>');
           for (final c in src.components) {
             usedSubModelPaths.add(c.subModelPath);
-            rootResourcesBuf.writeln(
-              '    <component p:path="${_xmlEscape(c.subModelPath)}" objectid="${c.subObjectId}" transform="${c.transform.toAttr()}"/>',
-            );
           }
-          rootResourcesBuf.writeln('   </components>');
-          rootResourcesBuf.writeln('  </object>');
 
-          // 2) Build <item> (always printable="1"!)
-          rootBuildBuf.writeln(
-            '  <item objectid="$rootId" p:UUID="${_uuid.v4()}" transform="$worldTrAttr" printable="1"/>',
-          );
+          if (encodeZip) {
+            final rootId = nextRootId++;
+            final identifyId = nextIdentifyId++;
+            final srcBrim = frameIdx.brimEarBySourceRootId[src.id];
+            if (srcBrim != null) {
+              brimEarLines.add('object_id=$rootId|$srcBrim');
+            }
+            final worldTr = toWorld.multiply(inst.plateLocalTransform);
+            final worldTrAttr = worldTr.toAttr();
 
-          // 3) Clone original <object> settings tree with new rootId
-          if (src.settingsElement != null) {
-            final cloned = src.settingsElement!.copy();
-            cloned.setAttribute('id', '$rootId');
-            configObjectsBuf.writeln(cloned.toXmlString(pretty: true));
-          } else {
-            configObjectsBuf.writeln('''  <object id="$rootId">
+            rootResourcesBuf.writeln(
+              '  <object id="$rootId" p:UUID="${_uuid.v4()}" type="model">',
+            );
+            rootResourcesBuf.writeln('   <components>');
+            for (final c in src.components) {
+              rootResourcesBuf.writeln(
+                '    <component p:path="${_xmlEscape(c.subModelPath)}" objectid="${c.subObjectId}" transform="${c.transform.toAttr()}"/>',
+              );
+            }
+            rootResourcesBuf.writeln('   </components>');
+            rootResourcesBuf.writeln('  </object>');
+
+            rootBuildBuf.writeln(
+              '  <item objectid="$rootId" p:UUID="${_uuid.v4()}" transform="$worldTrAttr" printable="1"/>',
+            );
+
+            if (src.settingsElement != null) {
+              final cloned = src.settingsElement!.copy();
+              cloned.setAttribute('id', '$rootId');
+              configObjectsBuf.writeln(cloned.toXmlString(pretty: true));
+            } else {
+              configObjectsBuf.writeln('''  <object id="$rootId">
     <metadata key="name" value="${_xmlEscape(src.name)}"/>
     <metadata key="extruder" value="1"/>
   </object>''');
-          }
+            }
 
-          // 4) Plate <model_instance>
-          plateInstancesXml.writeln('''    <model_instance>
+            plateInstancesXml.writeln('''    <model_instance>
       <metadata key="object_id" value="$rootId"/>
       <metadata key="instance_id" value="0"/>
       <metadata key="identify_id" value="$identifyId"/>
     </model_instance>''');
 
-          // 5) Assemble item matching world transform
-          configAssembleBuf.writeln(
-            '    <assemble_item object_id="$rootId" instance_id="0" transform="$worldTrAttr" offset="0 0 0"/>',
-          );
+            configAssembleBuf.writeln(
+              '    <assemble_item object_id="$rootId" instance_id="0" transform="$worldTrAttr" offset="0 0 0"/>',
+            );
+          }
 
-          // 6) UI preview item
           final pKey = 'tpl_obj_${src.id}';
           uiMeshes.putIfAbsent(pKey, () => previewMeshFor(src));
           uiItems.add(PlacedPlateItem(
@@ -943,37 +1413,37 @@ class MakerWorldAutomator {
           ));
         }
       } else {
-        // Insert / BG plate
         for (final item in fp.insertInstances) {
           final info = insertSubInfo[item.meshKey];
           if (info == null) continue;
-          final rootId = nextRootId++;
-          final identifyId = nextIdentifyId++;
           totalInstances++;
           usedSubModelPaths.add(info.path);
 
-          final rad = item.rotZDeg * math.pi / 180.0;
-          final localTr = _Mat34.translation(item.xMm, item.yMm, 0)
-              .multiply(_Mat34.rotationZ(rad));
-          final worldTr = toWorld.multiply(localTr);
-          final worldTrAttr = worldTr.toAttr();
+          if (encodeZip) {
+            final rootId = nextRootId++;
+            final identifyId = nextIdentifyId++;
+            final rad = item.rotZDeg * math.pi / 180.0;
+            final localTr = _Mat34.translation(item.xMm, item.yMm, 0)
+                .multiply(_Mat34.rotationZ(rad));
+            final worldTr = toWorld.multiply(localTr);
+            final worldTrAttr = worldTr.toAttr();
 
-          rootResourcesBuf.writeln(
-            '  <object id="$rootId" p:UUID="${_uuid.v4()}" type="model">',
-          );
-          rootResourcesBuf.writeln('   <components>');
-          rootResourcesBuf.writeln(
-            '    <component p:path="${_xmlEscape(info.path)}" objectid="${info.subObjId}" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>',
-          );
-          rootResourcesBuf.writeln('   </components>');
-          rootResourcesBuf.writeln('  </object>');
+            rootResourcesBuf.writeln(
+              '  <object id="$rootId" p:UUID="${_uuid.v4()}" type="model">',
+            );
+            rootResourcesBuf.writeln('   <components>');
+            rootResourcesBuf.writeln(
+              '    <component p:path="${_xmlEscape(info.path)}" objectid="${info.subObjId}" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>',
+            );
+            rootResourcesBuf.writeln('   </components>');
+            rootResourcesBuf.writeln('  </object>');
 
-          rootBuildBuf.writeln(
-            '  <item objectid="$rootId" p:UUID="${_uuid.v4()}" transform="$worldTrAttr" printable="1"/>',
-          );
+            rootBuildBuf.writeln(
+              '  <item objectid="$rootId" p:UUID="${_uuid.v4()}" transform="$worldTrAttr" printable="1"/>',
+            );
 
-          final s = item.settings;
-          configObjectsBuf.writeln('''  <object id="$rootId">
+            final s = item.settings;
+            configObjectsBuf.writeln('''  <object id="$rootId">
     <metadata key="name" value="${_xmlEscape(item.displayName)}"/>
     <metadata key="extruder" value="${item.extruderIndex}"/>
     <metadata key="layer_height" value="${s.layerHeight}"/>
@@ -992,30 +1462,32 @@ class MakerWorldAutomator {
     </part>
   </object>''');
 
-          plateInstancesXml.writeln('''    <model_instance>
+            plateInstancesXml.writeln('''    <model_instance>
       <metadata key="object_id" value="$rootId"/>
       <metadata key="instance_id" value="0"/>
       <metadata key="identify_id" value="$identifyId"/>
     </model_instance>''');
 
-          configAssembleBuf.writeln(
-            '    <assemble_item object_id="$rootId" instance_id="0" transform="$worldTrAttr" offset="0 0 0"/>',
-          );
+            configAssembleBuf.writeln(
+              '    <assemble_item object_id="$rootId" instance_id="0" transform="$worldTrAttr" offset="0 0 0"/>',
+            );
+          }
 
           uiItems.add(item);
         }
       }
 
-      // Plate XML entry (no stale thumbnail references!)
-      final plateLayerHeightXml = fp.isFramePlate
-          ? ''
-          : '\n    <metadata key="layer_height" value="${fp.settings.layerHeight}"/>';
-      configPlatesBuf.writeln('''  <plate>
+      if (encodeZip) {
+        final plateLayerHeightXml = fp.isFramePlate
+            ? ''
+            : '\n    <metadata key="layer_height" value="${fp.settings.layerHeight}"/>';
+        configPlatesBuf.writeln('''  <plate>
     <metadata key="plater_id" value="$plateId"/>
     <metadata key="plater_name" value="${_xmlEscape(fp.name)}"/>
     <metadata key="locked" value="false"/>
     <metadata key="filament_map_mode" value="Auto For Flush"/>$plateLayerHeightXml
 $plateInstancesXml  </plate>''');
+      }
 
       uiPlates.add(BuildPlatePlan(
         plateId: plateId,
@@ -1028,18 +1500,28 @@ $plateInstancesXml  </plate>''');
       ));
     }
 
-    // -------------------------------------------------------------------------
-    // STAGE 5: Reconcile Metadata & Package Final ZIP
-    // -------------------------------------------------------------------------
+    if (!encodeZip) {
+      return ThreeMfExportResult(
+        bytes: Uint8List(0),
+        plates: uiPlates,
+        meshes: uiMeshes,
+        filamentHexes: filamentColors,
+        totalObjectInstances: totalInstances,
+        uniqueMeshCount: usedSubModelPaths.length,
+      );
+    }
+
+    // Deep-copy projectSettings so cached template settings are never mutated!
+    final projectSettings = jsonDecode(
+      jsonEncode(frameIdx.rawProjectSettings),
+    ) as Map<String, dynamic>;
     _reconcileProjectSettings(projectSettings, filamentColors);
 
     final outArchive = Archive();
 
-    // Copy retained non-stale template files
-    for (final file in templateArchive.files) {
+    for (final file in frameIdx.archive.files) {
       if (!file.isFile) continue;
       final name = file.name;
-      // Skip files we regenerate or stale thumbnails/slice info
       if (name == '3D/3dmodel.model' ||
           name == '3D/_rels/3dmodel.model.rels' ||
           name == 'Metadata/model_settings.config' ||
@@ -1051,7 +1533,6 @@ $plateInstancesXml  </plate>''');
           name.startsWith('Metadata/pick_')) {
         continue;
       }
-      // Garbage-collect unreferenced 3D/Objects/*.model files!
       if (name.startsWith('3D/Objects/') && name.endsWith('.model')) {
         if (!usedSubModelPaths.contains('/$name')) continue;
       }
@@ -1059,16 +1540,14 @@ $plateInstancesXml  </plate>''');
       outArchive.addFile(ArchiveFile(name, content.length, content));
     }
 
-    // Add newly generated insert submodel files
     for (final info in insertSubInfo.values) {
       if (!usedSubModelPaths.contains(info.path)) continue;
       final bytes = utf8.encode(_buildSubModelXml(info.subObjId, info.mesh));
-      final zipPath = info.path.substring(1); // strip leading '/'
+      final zipPath = info.path.substring(1);
       outArchive.addFile(ArchiveFile(zipPath, bytes.length, bytes));
     }
 
-    // Write updated 3D/3dmodel.model
-    final origMetaXml = modelDoc.rootElement
+    final origMetaXml = frameIdx.modelDoc.rootElement
         .findElements('metadata')
         .map((e) => ' ${e.toXmlString()}')
         .join('\n');
@@ -1086,15 +1565,13 @@ $rootBuildBuf </build>
       ArchiveFile('3D/3dmodel.model', rootModelBytes.length, rootModelBytes),
     );
 
-    // Write updated 3D/_rels/3dmodel.model.rels listing EVERY retained/added submodel
     final relsBuf = StringBuffer()
       ..writeln('<?xml version="1.0" encoding="UTF-8"?>')
       ..writeln(
         '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">',
       );
     var relIdx = 1;
-    // Keep non-object relationships from original rels if any
-    for (final rel in relsDoc.rootElement.findElements('Relationship')) {
+    for (final rel in frameIdx.relsDoc.rootElement.findElements('Relationship')) {
       final target = rel.getAttribute('Target') ?? '';
       if (!target.startsWith('/3D/Objects/')) {
         relsBuf.writeln(' ${rel.toXmlString()}');
@@ -1112,7 +1589,6 @@ $rootBuildBuf </build>
       ArchiveFile('3D/_rels/3dmodel.model.rels', relsBytes.length, relsBytes),
     );
 
-    // Write updated Metadata/model_settings.config
     final modelSettingsXml = '''<?xml version="1.0" encoding="UTF-8"?>
 <config>
 $configObjectsBuf$configPlatesBuf  <assemble>
@@ -1124,7 +1600,6 @@ $configAssembleBuf  </assemble>
       ArchiveFile('Metadata/model_settings.config', msBytes.length, msBytes),
     );
 
-    // Write updated Metadata/project_settings.config
     final psBytes = utf8.encode(
       const JsonEncoder.withIndent('  ').convert(projectSettings),
     );
@@ -1132,7 +1607,6 @@ $configAssembleBuf  </assemble>
       ArchiveFile('Metadata/project_settings.config', psBytes.length, psBytes),
     );
 
-    // Write remapped Metadata/brim_ear_points.txt if any retained object had manual brim ears
     if (brimEarLines.isNotEmpty) {
       final brimBytes = utf8.encode(
         'brim_points_format_version=0\n${brimEarLines.join('\n')}\n',
@@ -1154,90 +1628,512 @@ $configAssembleBuf  </assemble>
     );
   }
 
-  static final Map<int, Map<int, _RawMesh>> _insertsCache = {};
+  static Future<void> _appendPatternInsertPlatesAsync({
+    required _InsertsTemplateIndex insertsIdx,
+    required PanelCalculationResult calc,
+    required double physicalBed,
+    required ThreeMfExportOptions options,
+    required double scaleXY,
+    required double scaleZ,
+    required Map<String, Mesh3D> insertMeshes,
+    required int Function(String hex) registerFilament,
+    required List<_FinalPlate> finalPlates,
+    required Future<void> Function({bool force}) maybeYield,
+    void Function(double progress, String status)? onProgress,
+  }) async {
+    final byColor = <String, List<InsertGroupSummary>>{};
+    for (final g in calc.insertGroups) {
+      byColor.putIfAbsent(g.colorHex, () => []).add(g);
+    }
+    var processedGroups = 0;
+    final totalGroups = math.max(1, calc.insertGroups.length);
 
-  /// Parses all meshes from Paper View's official `Inserts.3mf` keyed by root objectId
-  /// (cached by archive identity/length so repeat compiles take <1ms).
-  static Map<int, _RawMesh> _parseInsertsTemplate(Uint8List bytes) {
-    final cacheKey = Object.hash(
-      bytes.length,
-      bytes.isNotEmpty ? bytes[0] : 0,
-      bytes.length > 64 ? bytes[64] : 0,
-      bytes.length > 1024 ? bytes[bytes.length - 1] : 0,
-    );
-    final cached = _insertsCache[cacheKey];
-    if (cached != null) return cached;
+    for (final entry in byColor.entries) {
+      final colorHex = entry.key;
+      final groups = entry.value;
+      final color = groups.first.color;
+      final colorName = nearestFilamentName(color);
+      final extIdx = registerFilament(colorHex);
 
-    final archive = ZipDecoder().decodeBytes(bytes);
-    final files = <String, ArchiveFile>{
-      for (final f in archive.files)
-        if (f.isFile) f.name: f,
-    };
+      final toPack = <({String key, String name, Mesh3D mesh})>[];
+      for (final g in groups) {
+        await maybeYield();
+        final pat = kKumikoPatternById[g.patternId];
+        if (pat == null || pat.makerWorldNumber <= 0) continue;
+        final mwNum = pat.makerWorldNumber;
+        final insertOid = MakerWorldInsertsSpec.patternObjectIds[mwNum];
+        final rawMesh =
+            insertOid != null ? insertsIdx.resolveInsert(insertOid) : null;
+        if (rawMesh == null) continue;
 
-    final modelDoc = XmlDocument.parse(
-      utf8.decode(files['3D/3dmodel.model']!.content as List<int>),
-    );
-
-    final subMeshes = <(String, int), _RawMesh>{};
-    for (final entry in files.entries) {
-      if (entry.key.startsWith('3D/Objects/') && entry.key.endsWith('.model')) {
-        final subDoc = XmlDocument.parse(
-          utf8.decode(entry.value.content as List<int>),
+        final fullKey = 'mw_insert_${mwNum}_full';
+        final fullMesh = insertMeshes.putIfAbsent(
+          fullKey,
+          () => _scaleAndNormalizeMesh(
+            rawMesh,
+            name: 'Insert_${mwNum}_Full',
+            scaleXY: scaleXY,
+            scaleZ: scaleZ,
+          ),
         );
-        final leadingPath = '/${entry.key}';
-        for (final obj in subDoc.findAllElements('object')) {
-          final oid = int.parse(obj.getAttribute('id')!);
-          final verts = <Vec3>[];
-          for (final v in obj.findAllElements('vertex')) {
-            verts.add(Vec3(
-              double.parse(v.getAttribute('x')!),
-              double.parse(v.getAttribute('y')!),
-              double.parse(v.getAttribute('z')!),
-            ));
-          }
-          final tris = <Tri3>[];
-          for (final t in obj.findAllElements('triangle')) {
-            tris.add(Tri3(
-              int.parse(t.getAttribute('v1')!),
-              int.parse(t.getAttribute('v2')!),
-              int.parse(t.getAttribute('v3')!),
-            ));
-          }
-          subMeshes[(leadingPath, oid)] = _RawMesh(verts, tris);
+
+        for (var i = 0; i < g.fullCount; i++) {
+          toPack.add((
+            key: fullKey,
+            name: '${pat.makerWorldLabel}_Full_${i + 1}',
+            mesh: fullMesh,
+          ));
         }
+        if (g.leftHalfCount > 0) {
+          await maybeYield();
+          final leftKey = 'mw_insert_${mwNum}_half_a';
+          final leftMesh = insertMeshes.putIfAbsent(
+            leftKey,
+            () => clipMeshByYPlane(
+              fullMesh,
+              keepPositiveY: true,
+              name: 'Insert_${mwNum}_HalfA',
+            ),
+          );
+          if (!leftMesh.isEmpty) {
+            for (var i = 0; i < g.leftHalfCount; i++) {
+              toPack.add((
+                key: leftKey,
+                name: '${pat.makerWorldLabel}_HalfA_${i + 1}',
+                mesh: leftMesh,
+              ));
+            }
+          }
+        }
+        if (g.rightHalfCount > 0) {
+          await maybeYield();
+          final rightKey = 'mw_insert_${mwNum}_half_b';
+          final rightMesh = insertMeshes.putIfAbsent(
+            rightKey,
+            () => clipMeshByYPlane(
+              fullMesh,
+              keepPositiveY: false,
+              name: 'Insert_${mwNum}_HalfB',
+            ),
+          );
+          if (!rightMesh.isEmpty) {
+            for (var i = 0; i < g.rightHalfCount; i++) {
+              toPack.add((
+                key: rightKey,
+                name: '${pat.makerWorldLabel}_HalfB_${i + 1}',
+                mesh: rightMesh,
+              ));
+            }
+          }
+        }
+        processedGroups++;
+        onProgress?.call(
+          0.80 + (processedGroups / totalGroups) * 0.08,
+          'Preparing pattern inserts ($processedGroups/$totalGroups)...',
+        );
       }
+
+      if (toPack.isEmpty) continue;
+      await maybeYield();
+      final packedBeds = _packTrianglesInterleaved(
+        items: toPack,
+        bedSizeMm: physicalBed,
+        edgeMarginMm: options.edgeMarginMm,
+        spacingMm: options.partSpacingMm,
+        extruderIndex: extIdx,
+        settings: ThreeMfPrintSettings.patternInsert,
+      );
+      for (var p = 0; p < packedBeds.length; p++) {
+        finalPlates.add(_FinalPlate(
+          name: packedBeds.length == 1
+              ? 'Pattern Inserts — $colorName (${toPack.length} pcs)'
+              : 'Pattern Inserts — $colorName (${p + 1}/${packedBeds.length})',
+          category: 'Pattern Inserts',
+          filamentColor: color,
+          filamentName: colorName,
+          settings: ThreeMfPrintSettings.patternInsert,
+          isFramePlate: false,
+          insertInstances: packedBeds[p],
+        ));
+      }
+    }
+  }
+
+  static Future<ThreeMfExportResult> _serializePlatesAsync({
+    required _FrameTemplateIndex frameIdx,
+    required List<_FinalPlate> finalPlates,
+    required Map<String, Mesh3D> insertMeshes,
+    required List<String> filamentColors,
+    required double stride,
+    required bool encodeZip,
+    required Future<void> Function({bool force}) maybeYield,
+    void Function(double progress, String status)? onProgress,
+  }) async {
+    final totalPlates = finalPlates.length;
+    final gridCols = math.max(1, math.sqrt(totalPlates).ceil());
+
+    var nextSubMeshId = math.max(10000, frameIdx.maxLoadedSubObjectId + 1);
+    final insertSubInfo =
+        <String, ({String path, int subObjId, Mesh3D mesh})>{};
+    var insertFileCounter = 1;
+    for (final entry in insertMeshes.entries) {
+      final path = '/3D/Objects/kmk_insert_${insertFileCounter++}.model';
+      final sid = nextSubMeshId++;
+      insertSubInfo[entry.key] = (path: path, subObjId: sid, mesh: entry.value);
     }
 
-    final result = <int, _RawMesh>{};
-    final resources = modelDoc.rootElement.findElements('resources').first;
-    for (final obj in resources.findElements('object')) {
-      final rootId = int.parse(obj.getAttribute('id')!);
-      final compsEl = obj.findElements('components').firstOrNull;
-      if (compsEl == null) continue;
-      final mergedVerts = <Vec3>[];
-      final mergedTris = <Tri3>[];
-      for (final comp in compsEl.findElements('component')) {
-        final p = comp.getAttribute('path', namespaceUri: _prodNs) ??
-            comp.getAttribute('p:path') ??
-            '';
-        final cid = int.parse(comp.getAttribute('objectid')!);
-        final ctr = _Mat34.parse(comp.getAttribute('transform'));
-        final raw = subMeshes[(p, cid)];
-        if (raw == null) continue;
-        final off = mergedVerts.length;
-        for (final v in raw.vertices) {
-          mergedVerts.add(ctr.apply(v));
+    var nextRootId = 1;
+    var nextIdentifyId = 10000;
+    final usedSubModelPaths = <String>{};
+
+    final rootResourcesBuf = StringBuffer();
+    final rootBuildBuf = StringBuffer();
+    final configObjectsBuf = StringBuffer();
+    final configPlatesBuf = StringBuffer();
+    final configAssembleBuf = StringBuffer();
+    final brimEarLines = <String>[];
+
+    final uiPlates = <BuildPlatePlan>[];
+    final uiMeshes = <String, Mesh3D>{...insertMeshes};
+    var totalInstances = 0;
+
+    final framePreviewCache = <int, Mesh3D>{};
+    Mesh3D previewMeshFor(_TemplateRootObject src) {
+      return framePreviewCache.putIfAbsent(src.id, () {
+        final cx = src.centerX;
+        final cy = src.centerY;
+        final mz = src.minZ;
+        final centeredVerts = [
+          for (final v in src.worldVerts) Vec3(v.x - cx, v.y - cy, v.z - mz),
+        ];
+        return Mesh3D(
+          name: src.name,
+          vertices: centeredVerts,
+          triangles: src.worldTris,
+          widthMm: src.width,
+          depthMm: src.depth,
+          heightMm: src.height,
+        );
+      });
+    }
+
+    for (var pIdx0 = 0; pIdx0 < totalPlates; pIdx0++) {
+      await maybeYield();
+      final plateId = pIdx0 + 1;
+      final fp = finalPlates[pIdx0];
+      final plateOriginX = (pIdx0 % gridCols) * stride;
+      final plateOriginY = -(pIdx0 ~/ gridCols) * stride;
+      final toWorld = _Mat34.translation(plateOriginX, plateOriginY, 0);
+
+      final plateInstancesXml = StringBuffer();
+      final uiItems = <PlacedPlateItem>[];
+
+      if (fp.isFramePlate) {
+        for (final inst in fp.frameInstances) {
+          final src = inst.source;
+          totalInstances++;
+          for (final c in src.components) {
+            usedSubModelPaths.add(c.subModelPath);
+          }
+
+          if (encodeZip) {
+            final rootId = nextRootId++;
+            final identifyId = nextIdentifyId++;
+            final srcBrim = frameIdx.brimEarBySourceRootId[src.id];
+            if (srcBrim != null) {
+              brimEarLines.add('object_id=$rootId|$srcBrim');
+            }
+            final worldTr = toWorld.multiply(inst.plateLocalTransform);
+            final worldTrAttr = worldTr.toAttr();
+
+            rootResourcesBuf.writeln(
+              '  <object id="$rootId" p:UUID="${_uuid.v4()}" type="model">',
+            );
+            rootResourcesBuf.writeln('   <components>');
+            for (final c in src.components) {
+              rootResourcesBuf.writeln(
+                '    <component p:path="${_xmlEscape(c.subModelPath)}" objectid="${c.subObjectId}" transform="${c.transform.toAttr()}"/>',
+              );
+            }
+            rootResourcesBuf.writeln('   </components>');
+            rootResourcesBuf.writeln('  </object>');
+
+            rootBuildBuf.writeln(
+              '  <item objectid="$rootId" p:UUID="${_uuid.v4()}" transform="$worldTrAttr" printable="1"/>',
+            );
+
+            if (src.settingsElement != null) {
+              final cloned = src.settingsElement!.copy();
+              cloned.setAttribute('id', '$rootId');
+              configObjectsBuf.writeln(cloned.toXmlString(pretty: true));
+            } else {
+              configObjectsBuf.writeln('''  <object id="$rootId">
+    <metadata key="name" value="${_xmlEscape(src.name)}"/>
+    <metadata key="extruder" value="1"/>
+  </object>''');
+            }
+
+            plateInstancesXml.writeln('''    <model_instance>
+      <metadata key="object_id" value="$rootId"/>
+      <metadata key="instance_id" value="0"/>
+      <metadata key="identify_id" value="$identifyId"/>
+    </model_instance>''');
+
+            configAssembleBuf.writeln(
+              '    <assemble_item object_id="$rootId" instance_id="0" transform="$worldTrAttr" offset="0 0 0"/>',
+            );
+          }
+
+          final pKey = 'tpl_obj_${src.id}';
+          uiMeshes.putIfAbsent(pKey, () => previewMeshFor(src));
+          uiItems.add(PlacedPlateItem(
+            meshKey: pKey,
+            displayName: src.name,
+            xMm: inst.localCenterX,
+            yMm: inst.localCenterY,
+            rotZDeg: inst.rotZDeg,
+            extruderIndex: 1,
+            settings: fp.settings,
+          ));
         }
-        for (final t in raw.triangles) {
-          mergedTris.add(Tri3(off + t.v1, off + t.v2, off + t.v3));
+      } else {
+        for (final item in fp.insertInstances) {
+          final info = insertSubInfo[item.meshKey];
+          if (info == null) continue;
+          totalInstances++;
+          usedSubModelPaths.add(info.path);
+
+          if (encodeZip) {
+            final rootId = nextRootId++;
+            final identifyId = nextIdentifyId++;
+            final rad = item.rotZDeg * math.pi / 180.0;
+            final localTr = _Mat34.translation(item.xMm, item.yMm, 0)
+                .multiply(_Mat34.rotationZ(rad));
+            final worldTr = toWorld.multiply(localTr);
+            final worldTrAttr = worldTr.toAttr();
+
+            rootResourcesBuf.writeln(
+              '  <object id="$rootId" p:UUID="${_uuid.v4()}" type="model">',
+            );
+            rootResourcesBuf.writeln('   <components>');
+            rootResourcesBuf.writeln(
+              '    <component p:path="${_xmlEscape(info.path)}" objectid="${info.subObjId}" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>',
+            );
+            rootResourcesBuf.writeln('   </components>');
+            rootResourcesBuf.writeln('  </object>');
+
+            rootBuildBuf.writeln(
+              '  <item objectid="$rootId" p:UUID="${_uuid.v4()}" transform="$worldTrAttr" printable="1"/>',
+            );
+
+            final s = item.settings;
+            configObjectsBuf.writeln('''  <object id="$rootId">
+    <metadata key="name" value="${_xmlEscape(item.displayName)}"/>
+    <metadata key="extruder" value="${item.extruderIndex}"/>
+    <metadata key="layer_height" value="${s.layerHeight}"/>
+    <metadata key="initial_layer_print_height" value="${s.initialLayerHeight}"/>
+    <metadata key="wall_loops" value="${s.wallLoops}"/>
+    <metadata key="sparse_infill_density" value="${s.infillDensity}"/>
+    <metadata key="sparse_infill_pattern" value="${s.infillPattern}"/>
+    <metadata key="wall_generator" value="${s.wallGenerator}"/>
+    <metadata key="top_shell_layers" value="${s.topShellLayers}"/>
+    <metadata key="bottom_shell_layers" value="${s.bottomShellLayers}"/>
+    <part id="${info.subObjId}" subtype="normal_part">
+      <metadata key="name" value="${_xmlEscape(item.displayName)}"/>
+      <metadata key="extruder" value="${item.extruderIndex}"/>
+      <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>
+      <mesh_stat edges_fixed="0" degenerate_facets="0" facets_removed="0" facets_reversed="0" backwards_edges="0"/>
+    </part>
+  </object>''');
+
+            plateInstancesXml.writeln('''    <model_instance>
+      <metadata key="object_id" value="$rootId"/>
+      <metadata key="instance_id" value="0"/>
+      <metadata key="identify_id" value="$identifyId"/>
+    </model_instance>''');
+
+            configAssembleBuf.writeln(
+              '    <assemble_item object_id="$rootId" instance_id="0" transform="$worldTrAttr" offset="0 0 0"/>',
+            );
+          }
+
+          uiItems.add(item);
         }
       }
-      if (mergedVerts.isNotEmpty) {
-        result[rootId] = _RawMesh(mergedVerts, mergedTris);
+
+      if (encodeZip) {
+        final plateLayerHeightXml = fp.isFramePlate
+            ? ''
+            : '\n    <metadata key="layer_height" value="${fp.settings.layerHeight}"/>';
+        configPlatesBuf.writeln('''  <plate>
+    <metadata key="plater_id" value="$plateId"/>
+    <metadata key="plater_name" value="${_xmlEscape(fp.name)}"/>
+    <metadata key="locked" value="false"/>
+    <metadata key="filament_map_mode" value="Auto For Flush"/>$plateLayerHeightXml
+$plateInstancesXml  </plate>''');
+      }
+
+      uiPlates.add(BuildPlatePlan(
+        plateId: plateId,
+        name: fp.name,
+        category: fp.category,
+        filamentColor: fp.filamentColor,
+        filamentName: fp.filamentName,
+        settings: fp.settings,
+        items: uiItems,
+      ));
+
+      onProgress?.call(
+        0.89 + ((pIdx0 + 1) / math.max(1, totalPlates)) * (encodeZip ? 0.03 : 0.10),
+        encodeZip
+            ? 'Building .3mf XML (plate $plateId/$totalPlates)...'
+            : 'Preparing preview (plate $plateId/$totalPlates)...',
+      );
+    }
+
+    if (!encodeZip) {
+      return ThreeMfExportResult(
+        bytes: Uint8List(0),
+        plates: uiPlates,
+        meshes: uiMeshes,
+        filamentHexes: filamentColors,
+        totalObjectInstances: totalInstances,
+        uniqueMeshCount: usedSubModelPaths.length,
+      );
+    }
+
+    final projectSettings = jsonDecode(
+      jsonEncode(frameIdx.rawProjectSettings),
+    ) as Map<String, dynamic>;
+    _reconcileProjectSettings(projectSettings, filamentColors);
+
+    final outArchive = Archive();
+
+    for (final file in frameIdx.archive.files) {
+      if (!file.isFile) continue;
+      final name = file.name;
+      if (name == '3D/3dmodel.model' ||
+          name == '3D/_rels/3dmodel.model.rels' ||
+          name == 'Metadata/model_settings.config' ||
+          name == 'Metadata/project_settings.config' ||
+          name == 'Metadata/slice_info.config' ||
+          name == 'Metadata/brim_ear_points.txt' ||
+          name.startsWith('Metadata/plate_') ||
+          name.startsWith('Metadata/top_') ||
+          name.startsWith('Metadata/pick_')) {
+        continue;
+      }
+      if (name.startsWith('3D/Objects/') && name.endsWith('.model')) {
+        if (!usedSubModelPaths.contains('/$name')) continue;
+      }
+      await maybeYield();
+      final content = file.content as List<int>;
+      outArchive.addFile(ArchiveFile(name, content.length, content));
+    }
+
+    for (final info in insertSubInfo.values) {
+      if (!usedSubModelPaths.contains(info.path)) continue;
+      await maybeYield();
+      final bytes = utf8.encode(_buildSubModelXml(info.subObjId, info.mesh));
+      final zipPath = info.path.substring(1);
+      outArchive.addFile(ArchiveFile(zipPath, bytes.length, bytes));
+    }
+
+    await maybeYield();
+    final origMetaXml = frameIdx.modelDoc.rootElement
+        .findElements('metadata')
+        .map((e) => ' ${e.toXmlString()}')
+        .join('\n');
+    final rootModelXml = '''<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xml:lang="en-US" xmlns="$_coreNs" xmlns:BambuStudio="http://schemas.bambulab.com/package/2021" xmlns:p="$_prodNs" requiredextensions="p">
+$origMetaXml
+ <resources>
+$rootResourcesBuf </resources>
+ <build>
+$rootBuildBuf </build>
+</model>
+''';
+    final rootModelBytes = utf8.encode(rootModelXml);
+    outArchive.addFile(
+      ArchiveFile('3D/3dmodel.model', rootModelBytes.length, rootModelBytes),
+    );
+
+    final relsBuf = StringBuffer()
+      ..writeln('<?xml version="1.0" encoding="UTF-8"?>')
+      ..writeln(
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">',
+      );
+    var relIdx = 1;
+    for (final rel in frameIdx.relsDoc.rootElement.findElements('Relationship')) {
+      final target = rel.getAttribute('Target') ?? '';
+      if (!target.startsWith('/3D/Objects/')) {
+        relsBuf.writeln(' ${rel.toXmlString()}');
       }
     }
-    _insertsCache[cacheKey] = result;
-    return result;
+    final sortedSubPaths = usedSubModelPaths.toList()..sort();
+    for (final sp in sortedSubPaths) {
+      relsBuf.writeln(
+        ' <Relationship Target="${_xmlEscape(sp)}" Id="rel-${relIdx++}" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>',
+      );
+    }
+    relsBuf.writeln('</Relationships>');
+    final relsBytes = utf8.encode(relsBuf.toString());
+    outArchive.addFile(
+      ArchiveFile('3D/_rels/3dmodel.model.rels', relsBytes.length, relsBytes),
+    );
+
+    final modelSettingsXml = '''<?xml version="1.0" encoding="UTF-8"?>
+<config>
+$configObjectsBuf$configPlatesBuf  <assemble>
+$configAssembleBuf  </assemble>
+</config>
+''';
+    final msBytes = utf8.encode(modelSettingsXml);
+    outArchive.addFile(
+      ArchiveFile('Metadata/model_settings.config', msBytes.length, msBytes),
+    );
+
+    final psBytes = utf8.encode(
+      const JsonEncoder.withIndent('  ').convert(projectSettings),
+    );
+    outArchive.addFile(
+      ArchiveFile('Metadata/project_settings.config', psBytes.length, psBytes),
+    );
+
+    if (brimEarLines.isNotEmpty) {
+      final brimBytes = utf8.encode(
+        'brim_points_format_version=0\n${brimEarLines.join('\n')}\n',
+      );
+      outArchive.addFile(
+        ArchiveFile('Metadata/brim_ear_points.txt', brimBytes.length, brimBytes),
+      );
+    }
+
+    // Incremental per-entry ZIP compression so even large .3mf archives never
+    // block the browser UI thread!
+    final output = OutputMemoryStream();
+    final encoder = ZipEncoder();
+    encoder.startEncode(output, level: DeflateLevel.bestSpeed);
+    final totalEntries = math.max(1, outArchive.files.length);
+    for (var i = 0; i < outArchive.files.length; i++) {
+      onProgress?.call(
+        0.92 + ((i + 1) / totalEntries) * 0.07,
+        'Compressing .3mf archive (${i + 1}/$totalEntries files)...',
+      );
+      await maybeYield();
+      encoder.add(outArchive.files[i]);
+    }
+    encoder.endEncode(comment: outArchive.comment);
+    final encoded = output.getBytes();
+
+    return ThreeMfExportResult(
+      bytes: encoded,
+      plates: uiPlates,
+      meshes: uiMeshes,
+      filamentHexes: filamentColors,
+      totalObjectInstances: totalInstances,
+      uniqueMeshCount: usedSubModelPaths.length,
+    );
   }
 
   /// Normalizes a raw mesh from `Inserts.3mf` so `z_min = 0` and XY center is `(0, 0)`

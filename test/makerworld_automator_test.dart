@@ -9,6 +9,7 @@ import 'package:kmk/data/kumiko_patterns.dart';
 import 'package:kmk/data/makerworld_templates.dart';
 import 'package:kmk/engine/kumiko_grid.dart';
 import 'package:kmk/engine/makerworld_automator.dart';
+import 'package:kmk/engine/plate_packer.dart';
 import 'package:kmk/engine/threemf_exporter.dart';
 import 'package:kmk/models/kumiko_project.dart';
 import 'package:xml/xml.dart';
@@ -427,6 +428,78 @@ void main() {
       File('/tmp/test_7x7_small.3mf').writeAsBytesSync(resSmall.bytes);
       // ignore: avoid_print
       print('>>> 7x7 Small full: ${resSmall.plates.length} plates (was 48!)');
+    });
+
+    test('compileAsync reports monotonic progress, supports deferred ZIP & instant cancellation', () async {
+      const cfg = PanelConfig(
+        widthTriangles: 8,
+        heightTriangles: 8,
+        bedPreset: PrinterBedPreset.medium250,
+      );
+      final grid = KumikoGrid.fromConfig(cfg);
+      final cells = <String, TriangleCellDesign>{
+        for (var i = 0; i < grid.cells.length; i++)
+          grid.cells[i].key: const TriangleCellDesign(
+            patternId: 'asanoha',
+            color: Color(0xFFD3B7A7),
+          ),
+      };
+      final proj = KumikoProject(
+        id: 'async-8x8',
+        name: 'Async 8x8',
+        createdAt: DateTime(2026),
+        updatedAt: DateTime(2026),
+        config: cfg,
+        cells: cells,
+      );
+
+      final previewProgress = <double>[];
+      final previewRes = await MakerWorldAutomator.compileAsync(
+        project: proj,
+        frameTemplateBytes: bytes250,
+        insertsTemplateBytes: bytesInserts,
+        encodeZip: false,
+        onProgress: (p, _) => previewProgress.add(p),
+      );
+      expect(previewRes.bytes, isEmpty);
+      expect(previewRes.plates.length, greaterThanOrEqualTo(5));
+      expect(previewProgress.length, greaterThan(3));
+      expect(previewProgress.last, closeTo(1.0, 1e-6));
+      for (var i = 1; i < previewProgress.length; i++) {
+        expect(previewProgress[i], greaterThanOrEqualTo(previewProgress[i - 1] - 1e-9));
+      }
+
+      final zipProgress = <double>[];
+      final zipRes = await MakerWorldAutomator.compileAsync(
+        project: proj,
+        frameTemplateBytes: bytes250,
+        insertsTemplateBytes: bytesInserts,
+        encodeZip: true,
+        onProgress: (p, _) => zipProgress.add(p),
+      );
+      expect(zipRes.plates.length, equals(previewRes.plates.length));
+      expect(zipRes.bytes.length, greaterThan(10000));
+      expect(zipProgress.last, closeTo(1.0, 1e-6));
+      verifyBambuStudio3mf(
+        bytes: zipRes.bytes,
+        expectedBedMm: 256.0,
+        expectedMinPlates: 5,
+        forbiddenDiscIds: MakerWorldProfileSpec.medium250.discPlaceholderIds,
+        caseName: 'Async_250_8x8',
+      );
+
+      // Verify instant cancellation mid-compile
+      var calls = 0;
+      await expectLater(
+        MakerWorldAutomator.compileAsync(
+          project: proj,
+          frameTemplateBytes: bytes250,
+          insertsTemplateBytes: bytesInserts,
+          encodeZip: false,
+          isCancelled: () => ++calls >= 3,
+        ),
+        throwsA(isA<PackCancelledException>()),
+      );
     });
   });
 }

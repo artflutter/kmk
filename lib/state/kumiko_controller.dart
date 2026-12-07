@@ -888,17 +888,39 @@ class KumikoController extends ChangeNotifier {
   /// official MakerWorld #1614814 templates (`180by180_v1.3mf` / `250by250_v1.3mf`
   /// + `Inserts.3mf`) using exact 21-plate manual splitting, selection, quantity,
   /// wall-hanger unsuppression, and real `#1`-`#40` insert meshes.
+  ///
+  /// Uses cooperative async time-slicing so the UI never freezes, with live
+  /// progress callbacks and instant cancellation support.
   Future<ThreeMfExportResult> compileOfficialThreeMf({
     required ThreeMfExportOptions options,
+    bool encodeZip = true,
+    void Function(double progress, String status)? onProgress,
+    bool Function()? isCancelled,
   }) async {
+    onProgress?.call(0.01, 'Loading official MakerWorld templates...');
     final frameBytes = _makerWorldBytes ??
         await MakerWorldAssetLoader.loadFrameTemplate(_project.config);
+    if (isCancelled?.call() == true) {
+      return MakerWorldAutomator.compileAsync(
+        project: _project,
+        frameTemplateBytes: frameBytes,
+        insertsTemplateBytes: Uint8List(0),
+        options: options,
+        encodeZip: encodeZip,
+        onProgress: onProgress,
+        isCancelled: isCancelled,
+      );
+    }
+    onProgress?.call(0.02, 'Loading official Inserts.3mf catalog...');
     final insertsBytes = await MakerWorldAssetLoader.loadInsertsTemplate();
-    return MakerWorldAutomator.compile(
+    return MakerWorldAutomator.compileAsync(
       project: _project,
       frameTemplateBytes: frameBytes,
       insertsTemplateBytes: insertsBytes,
       options: options,
+      encodeZip: encodeZip,
+      onProgress: onProgress,
+      isCancelled: isCancelled,
     );
   }
 
@@ -906,8 +928,17 @@ class KumikoController extends ChangeNotifier {
     required ThreeMfExportOptions options,
     bool mergeWithMakerWorld = false,
     ThreeMfExportResult? precompiled,
+    void Function(double progress, String status)? onProgress,
+    bool Function()? isCancelled,
   }) async {
-    final res = precompiled ?? await compileOfficialThreeMf(options: options);
+    final res = (precompiled != null && precompiled.bytes.isNotEmpty)
+        ? precompiled
+        : await compileOfficialThreeMf(
+            options: options,
+            encodeZip: true,
+            onProgress: onProgress,
+            isCancelled: isCancelled,
+          );
     final safeName = _project.name
         .replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_')
         .replaceAll(RegExp(r'_+'), '_');

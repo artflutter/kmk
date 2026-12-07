@@ -99,6 +99,12 @@ class _OrientationMask {
   });
 }
 
+/// Exception thrown when an in-flight async packing/compilation is superseded by
+/// a newer user edit or checkbox toggle.
+class PackCancelledException implements Exception {
+  const PackCancelledException();
+}
+
 /// High-density 1mm bitset real-geometry 2D bin-packer with active plate elimination.
 ///
 /// Key properties:
@@ -135,11 +141,249 @@ class HighDensityPlatePacker {
     });
   }
 
-  /// Globally packs all compatible [demands] onto the minimum number of
-  /// `[bedSizeMm × bedSizeMm]` beds with at least [clearanceMm] body-to-body gap
-  /// and [edgeMarginMm] keepout around the bed perimeter (automatically relaxed
-  /// only for a single physically oversized part like the 179.5mm diagonal L-border
-  /// on a 180mm bed).
+  /// Cooperative async version of [packAll] that yields to the UI event loop
+  /// every ~10ms, reports fine-grained progress (`0.0 .. 1.0`), and supports
+  /// instant cancellation so Flutter Web NEVER freezes while nesting plates.
+  static Future<List<PackedBed<T>>> packAllAsync<T>({
+    required List<PackDemand<T>> demands,
+    required double bedSizeMm,
+    double clearanceMm = 4.0,
+    double edgeMarginMm = 2.0,
+    void Function(double progress, String message)? onProgress,
+    bool Function()? isCancelled,
+  }) async {
+    if (demands.isEmpty) return const [];
+
+    final sw = Stopwatch()..start();
+    Future<void> maybeYield() async {
+      if (isCancelled?.call() == true) throw const PackCancelledException();
+      if (sw.elapsedMilliseconds >= 10) {
+        await Future<void>.delayed(Duration.zero);
+        sw.reset();
+        if (isCancelled?.call() == true) throw const PackCancelledException();
+      }
+    }
+
+    final gridN = bedSizeMm.floor();
+    final bedWordsPerRow = (gridN + 31) >> 5;
+    final dilateR = clearanceMm.ceil();
+    final marginCells = edgeMarginMm.ceil();
+
+    final instances = <({PackPrototype proto, T payload})>[];
+    for (final d in demands) {
+      for (var i = 0; i < d.quantity; i++) {
+        instances.add((proto: d.prototype, payload: d.payload));
+      }
+    }
+    if (instances.isEmpty) return const [];
+
+    // Phase 0 (0.0 .. 0.25): Rasterize unique prototypes once (cached across runs!)
+    final stdMasks = <String, List<_OrientationMask>>{};
+    final uniqueDemands = <String, PackDemand<T>>{
+      for (final d in demands) d.prototype.key: d,
+    };
+    var doneProto = 0;
+    final totalProto = uniqueDemands.length;
+    for (final d in uniqueDemands.values) {
+      onProgress?.call(
+        (doneProto / math.max(1, totalProto)) * 0.25,
+        'Analyzing CAD footprint ${doneProto + 1}/$totalProto...',
+      );
+      await maybeYield();
+      stdMasks[d.prototype.key] = _getOrientations(
+        d.prototype,
+        bedSizeMm: bedSizeMm,
+        edgeMarginMm: edgeMarginMm,
+        extended: false, // 4 primary angles upfront (3x faster); extended used in repair!
+      );
+      doneProto++;
+    }
+
+    instances.sort((a, b) {
+      final ma = stdMasks[a.proto.key]!.first;
+      final mb = stdMasks[b.proto.key]!.first;
+      final spanA = math.max(a.proto.widthMm, a.proto.depthMm);
+      final spanB = math.max(b.proto.widthMm, b.proto.depthMm);
+      final bigA = spanA > bedSizeMm * 0.62 ? 1 : 0;
+      final bigB = spanB > bedSizeMm * 0.62 ? 1 : 0;
+      if (bigA != bigB) return bigB.compareTo(bigA);
+      final spanDiff = spanB.compareTo(spanA);
+      if (spanDiff.abs() > 12.0) return spanDiff;
+      final areaDiff = mb.areaCells.compareTo(ma.areaCells);
+      if (areaDiff != 0) return areaDiff;
+      return a.proto.key.compareTo(b.proto.key);
+    });
+
+    final beds = <_BitsetBed<T>>[];
+
+    // Phase 1 (0.25 .. 0.78): Best-fit global placement across open beds
+    for (var i = 0; i < instances.length; i++) {
+      final inst = instances[i];
+      onProgress?.call(
+        0.25 + (i / math.max(1, instances.length)) * 0.53,
+        'Nesting frame part ${i + 1}/${instances.length} (${beds.length} plates)...',
+      );
+      await maybeYield();
+
+      final masks = stdMasks[inst.proto.key]!;
+      _CandidatePos? bestCand;
+      _BitsetBed<T>? bestBed;
+      for (final bed in beds) {
+        await maybeYield();
+        final cand = _findBestPlacement(
+          bed: bed,
+          masks: masks,
+          gridN: gridN,
+          marginCells: marginCells,
+          scanStep: masks.first.areaCells > 2200 ? 3 : 2,
+          clearanceMm: clearanceMm,
+        );
+        if (cand != null) {
+          if (bestCand == null || cand.score < bestCand.score) {
+            bestCand = cand;
+            bestBed = bed;
+          }
+        }
+      }
+
+      if (bestCand != null && bestBed != null) {
+        bestBed.place(
+          proto: inst.proto,
+          payload: inst.payload,
+          mask: bestCand.mask,
+          gx: bestCand.gx,
+          gy: bestCand.gy,
+          dilateR: dilateR,
+        );
+      } else {
+        final bed = _BitsetBed<T>(gridN: gridN, wordsPerRow: bedWordsPerRow);
+        var cand = _findBestPlacement(
+          bed: bed,
+          masks: masks,
+          gridN: gridN,
+          marginCells: marginCells,
+          scanStep: 1,
+          clearanceMm: clearanceMm,
+        );
+        cand ??= _findBestPlacement(
+          bed: bed,
+          masks: masks,
+          gridN: gridN,
+          marginCells: 0,
+          scanStep: 1,
+          clearanceMm: clearanceMm,
+        );
+        if (cand == null) {
+          throw StateError(
+            'Object "${inst.proto.label}" (${inst.proto.widthMm.toStringAsFixed(1)}×'
+            '${inst.proto.depthMm.toStringAsFixed(1)} mm) exceeds bed size ${bedSizeMm.round()}×${bedSizeMm.round()} mm.',
+          );
+        }
+        bed.place(
+          proto: inst.proto,
+          payload: inst.payload,
+          mask: cand.mask,
+          gx: cand.gx,
+          gy: cand.gy,
+          dilateR: dilateR,
+        );
+        beds.add(bed);
+      }
+    }
+
+    // Phase 2 (0.78 .. 0.98): Active Plate-Elimination Pass
+    var improved = true;
+    var rounds = 0;
+    const maxRounds = 10;
+    while (improved && beds.length > 1 && rounds++ < maxRounds) {
+      improved = false;
+      onProgress?.call(
+        0.78 + ((rounds - 1) / maxRounds) * 0.20,
+        'Compacting sparse plates (${beds.length} plates)...',
+      );
+      await maybeYield();
+
+      final order = List<int>.generate(beds.length, (i) => i)
+        ..sort((a, b) => beds[a].occupiedCells.compareTo(beds[b].occupiedCells));
+
+      for (final victimIdx in order) {
+        await maybeYield();
+        final victim = beds[victimIdx];
+        if (victim.items.isEmpty) {
+          beds.removeAt(victimIdx);
+          improved = true;
+          break;
+        }
+        if (victim.items.length > 8) continue;
+
+        final clones = <int, _BitsetBed<T>>{};
+        _BitsetBed<T> getClone(int idx) =>
+            clones.putIfAbsent(idx, () => beds[idx].clone());
+
+        var allMoved = true;
+        final victimItems = List<_PlacedBitItem<T>>.from(victim.items)
+          ..sort((a, b) => b.mask.areaCells.compareTo(a.mask.areaCells));
+
+        for (final vItem in victimItems) {
+          await maybeYield();
+          final extMasks = _getOrientations(
+            vItem.proto,
+            bedSizeMm: bedSizeMm,
+            edgeMarginMm: edgeMarginMm,
+            extended: vItem.proto.allowExtendedAngles,
+          );
+          _CandidatePos? bestCand;
+          int? bestTargetIdx;
+          for (var tIdx = 0; tIdx < beds.length; tIdx++) {
+            if (tIdx == victimIdx) continue;
+            await maybeYield();
+            final tBed = getClone(tIdx);
+            final cand = _findBestPlacement(
+              bed: tBed,
+              masks: extMasks,
+              gridN: gridN,
+              marginCells: marginCells,
+              scanStep: 1,
+              clearanceMm: clearanceMm,
+            );
+            if (cand != null) {
+              if (bestCand == null || cand.score < bestCand.score) {
+                bestCand = cand;
+                bestTargetIdx = tIdx;
+              }
+            }
+          }
+          if (bestCand != null && bestTargetIdx != null) {
+            getClone(bestTargetIdx).place(
+              proto: vItem.proto,
+              payload: vItem.payload,
+              mask: bestCand.mask,
+              gx: bestCand.gx,
+              gy: bestCand.gy,
+              dilateR: dilateR,
+            );
+          } else {
+            allMoved = false;
+            break;
+          }
+        }
+
+        if (allMoved) {
+          for (final entry in clones.entries) {
+            beds[entry.key] = entry.value;
+          }
+          beds.removeAt(victimIdx);
+          improved = true;
+          break;
+        }
+      }
+    }
+
+    onProgress?.call(1.0, 'Packed into ${beds.length} build plates');
+    return _finalizeBeds(beds, gridN, bedSizeMm);
+  }
+
+  /// Synchronous version of [packAllAsync] (used in synchronous unit tests).
   static List<PackedBed<T>> packAll<T>({
     required List<PackDemand<T>> demands,
     required double bedSizeMm,
@@ -361,7 +605,14 @@ class HighDensityPlatePacker {
       }
     }
 
-    // Phase 3: Center every final bed cleanly inside [0..bedSizeMm] × [0..bedSizeMm]
+    return _finalizeBeds(beds, gridN, bedSizeMm);
+  }
+
+  static List<PackedBed<T>> _finalizeBeds<T>(
+    List<_BitsetBed<T>> beds,
+    int gridN,
+    double bedSizeMm,
+  ) {
     final totalBedCells = (gridN * gridN).toDouble();
     return beds.map((bed) {
       var mnX = double.infinity;
@@ -382,7 +633,6 @@ class HighDensityPlatePacker {
       }
       var shiftX = bedSizeMm * 0.5 - (mnX + mxX) * 0.5;
       var shiftY = bedSizeMm * 0.5 - (mnY + mxY) * 0.5;
-      // Clamp shift so no vertex ever leaves [0..bedSizeMm]
       if (mnX + shiftX < 0) shiftX = -mnX;
       if (mxX + shiftX > bedSizeMm) shiftX = bedSizeMm - mxX;
       if (mnY + shiftY < 0) shiftY = -mnY;
@@ -680,13 +930,12 @@ class HighDensityPlatePacker {
       final cx = rx[t.v3];
       final cy = ry[t.v3];
 
-      // Skip vertical wall triangles whose 2D area is ~0
+      // Only rasterize upward-facing projected triangles (cuts work by 50% since
+      // closed watertight meshes have symmetric top & bottom faces!).
       final area2 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-      if (area2.abs() < 1e-4) continue;
+      if (area2 <= 1e-4) continue;
 
-      if (area2 > 0) {
-        triBuf.addAll([ax, ay, bx, by, cx, cy]);
-      }
+      triBuf.addAll([ax, ay, bx, by, cx, cy]);
 
       // Rasterize triangle onto 1mm grid (both cell centers and triangle vertices/edges)
       final tMinX = math.min(ax, math.min(bx, cx));

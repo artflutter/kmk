@@ -130,11 +130,11 @@ class _SetupScreenState extends State<SetupScreen> {
               spacing: 8,
               runSpacing: 8,
               children: [
-                _quickSizeChip('Small Desk (6×6)', 6, 6),
-                _quickSizeChip('Medium Art (8×10)', 8, 10),
+                _quickSizeChip('Compact (8×6)', 8, 6),
+                _quickSizeChip('Square (8×8)', 8, 8),
                 _quickSizeChip('Doc Example (12×14)', 12, 14),
-                _quickSizeChip('Large Wall (16×14)', 16, 14),
-                _quickSizeChip('Wide Panorama (18×10)', 18, 10),
+                _quickSizeChip('Manual Hero (16×14)', 16, 14),
+                _quickSizeChip('Patreon V2 (18×24)', 18, 24),
               ],
             ),
           ] else ...[
@@ -456,8 +456,12 @@ class _SetupScreenState extends State<SetupScreen> {
                       '${cfg.fullTriangleCount} Full + ${cfg.halfTriangleCount} Half',
                     ),
                     _statPill(
+                      'MakerWorld Profile',
+                      '${calc.makerWorldPlan.profile.id == "small_180" ? "180×180" : "256×256"} (${calc.makerWorldPlan.totalFramePlatesToPrint} frame plates)',
+                    ),
+                    _statPill(
                       'Subpanels',
-                      '${calc.subpanels.length} pcs (BR: ${calc.lastColWidth}×${calc.lastRowHeight})',
+                      '${calc.nCols}×${calc.nRows} (BR C${calc.lastColWidth}×R${calc.lastRowHeight})',
                     ),
                     _statPill(
                       'Wall Hanger',
@@ -473,10 +477,16 @@ class _SetupScreenState extends State<SetupScreen> {
                     ),
                   ],
                 ),
-                if (calc.hasUnsupportedBrCorner ||
+                if (!calc.makerWorldPlan.isSupportedByProfile ||
+                    calc.hasUnsupportedBrCorner ||
                     calc.needsSuperGlueForSize ||
                     calc.needsLongLedStrip) ...[
                   const SizedBox(height: 10),
+                  if (!calc.makerWorldPlan.isSupportedByProfile)
+                    _warningLine(
+                      calc.makerWorldPlan.unsupportedReason ??
+                          'Panel size is below the official MakerWorld profile minimum.',
+                    ),
                   if (calc.hasUnsupportedBrCorner)
                     _warningLine(
                       'BR corner is 1 triangle wide/tall — add a drop of super glue during assembly (Step 1.1).',

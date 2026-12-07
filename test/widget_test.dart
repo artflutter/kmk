@@ -1,6 +1,8 @@
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kmk/data/makerworld_asset_loader.dart';
+import 'package:kmk/data/makerworld_templates.dart';
 import 'package:kmk/main.dart';
 import 'package:kmk/models/kumiko_project.dart';
 import 'package:kmk/state/kumiko_controller.dart';
@@ -62,10 +64,18 @@ void main() {
     expect(find.text('3D-Printable Patterns'), findsOneWidget);
     expect(find.text('#1–#40'), findsOneWidget);
 
+    // Preload bundled MakerWorld .3mf assets in real async zone (needed for Chrome HTTP asset fetch)
+    await tester.runAsync(() async {
+      await MakerWorldAssetLoader.loadAsset(
+        MakerWorldProfileSpec.medium250.assetPath,
+      );
+      await MakerWorldAssetLoader.loadInsertsTemplate();
+    });
+
     // Navigate to Step 3: 3MF Export
     await tester.tap(find.text('3. 3MF Export'));
     await tester.pumpAndSettle();
-    expect(find.text('Bambu Studio .3mf Export'), findsOneWidget);
+    expect(find.text('Official MakerWorld .3mf Compiler'), findsOneWidget);
     expect(find.textContaining('Download .3mf'), findsOneWidget);
 
     // Navigate to Step 4: Assembly Guide

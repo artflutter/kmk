@@ -1,8 +1,9 @@
 import 'dart:math' as math;
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import '../data/makerworld_templates.dart';
 import '../engine/mesh_builder.dart';
 import '../engine/threemf_exporter.dart';
+import '../models/kumiko_project.dart';
 import '../state/kumiko_controller.dart';
 
 class ExportScreen extends StatefulWidget {
@@ -23,6 +24,9 @@ class _ExportScreenState extends State<ExportScreen> {
   bool _isExporting = false;
   String? _statusMessage;
 
+  String? _compiledKey;
+  Future<ThreeMfExportResult>? _compileFuture;
+
   ThreeMfExportOptions get _options => ThreeMfExportOptions(
         includeFrameSubpanels: _includeSubpanels,
         includeBordersAndSeams: _includeBorders,
@@ -32,23 +36,46 @@ class _ExportScreenState extends State<ExportScreen> {
         edgeMarginMm: _edgeMarginMm,
       );
 
-  Future<void> _downloadThreeMf({bool mergeMakerWorld = false}) async {
+  String _computeCacheKey() {
+    final p = widget.controller.project;
+    final c = p.config;
+    return '${p.id}|${p.updatedAt.microsecondsSinceEpoch}|${p.cells.length}|'
+        '${c.widthTriangles}x${c.heightTriangles}|${c.effectiveBedSizeMm}|'
+        '${c.pitchMm}|${c.frameDepthMm}|${c.frameColor.toARGB32()}|'
+        '$_includeSubpanels|$_includeBorders|$_includeHangers|'
+        '$_includeBgTriangles|$_includePatternInserts|$_edgeMarginMm|'
+        '${widget.controller.makerWorldInfo?.fileName ?? "bundled"}';
+  }
+
+  Future<ThreeMfExportResult> _ensureCompiled() {
+    final key = _computeCacheKey();
+    if (_compiledKey != key || _compileFuture == null) {
+      _compiledKey = key;
+      _compileFuture = widget.controller.compileOfficialThreeMf(
+        options: _options,
+      );
+    }
+    return _compileFuture!;
+  }
+
+  Future<void> _downloadThreeMf([ThreeMfExportResult? precompiled]) async {
     setState(() {
       _isExporting = true;
       _statusMessage = null;
     });
-    // Yield a frame so spinner renders smoothly
-    await Future<void>.delayed(const Duration(milliseconds: 40));
+    await Future<void>.delayed(const Duration(milliseconds: 30));
     try {
       final out = await widget.controller.exportThreeMf(
         options: _options,
-        mergeWithMakerWorld: mergeMakerWorld,
+        precompiled: precompiled,
       );
       if (!mounted) return;
       final kb = (out.result.bytes.length / 1024.0).toStringAsFixed(1);
       setState(() {
         _statusMessage = out.savedLocation != null
-            ? 'Saved Bambu Studio .3mf (${out.result.plates.length} plates, ${out.result.totalObjectInstances} objects, $kb KB) → ${out.savedLocation}'
+            ? 'Saved official MakerWorld Bambu Studio .3mf '
+                '(${out.result.plates.length} plates, '
+                '${out.result.totalObjectInstances} parts, $kb KB) → ${out.savedLocation}'
             : 'Export cancelled.';
       });
     } catch (e) {
@@ -59,36 +86,19 @@ class _ExportScreenState extends State<ExportScreen> {
     }
   }
 
-  Future<void> _pickMakerWorldFile() async {
-    final f = await FilePicker.pickFile(
-      type: FileType.custom,
-      allowedExtensions: ['3mf'],
-    );
-    if (f == null) return;
-    try {
-      final bytes = await f.readAsBytes();
-      widget.controller.setMakerWorldProfile(bytes, f.name);
-      setState(() {
-        _statusMessage =
-            'Loaded MakerWorld profile "${f.name}" — ready to merge with your custom inserts & BG triangles!';
-      });
-    } catch (e) {
-      setState(() => _statusMessage = 'Could not read .3mf file: $e');
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final ctrl = widget.controller;
     final cfg = ctrl.config;
     final calc = ctrl.calc;
+    final plan = calc.makerWorldPlan;
+    final profile = plan.profile;
+    final bedSize = profile.physicalBedSizeMm;
+    final wantsFrame =
+        _includeSubpanels || _includeBorders || _includeHangers;
+    final blockedByMinSize = wantsFrame && !plan.isSupportedByProfile;
 
-    // Preview build plate plan synchronously for instant plate gallery!
-    final previewResult = BambuThreeMfExporter.exportProject(
-      project: ctrl.project,
-      options: _options,
-    );
-
+    final compileFuture = blockedByMinSize ? null : _ensureCompiled();
     final wide = MediaQuery.of(context).size.width >= 980;
 
     final leftConfigPane = SingleChildScrollView(
@@ -97,50 +107,205 @@ class _ExportScreenState extends State<ExportScreen> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           const Text(
-            'Bambu Studio .3mf Export',
+            'Official MakerWorld .3mf Compiler',
             style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
           ),
           const SizedBox(height: 4),
           Text(
-            'Packs every required plate with embedded Arachne wall generator, Lightning/Gyroid infill, 0.1mm BG triangles, 0.2mm inserts & filament colors.',
+            'Compiles directly from Paper View\'s official MakerWorld #1614814 '
+            'models (${profile.id == "small_180" ? "180by180_v1.3mf" : "250by250_v1.3mf"} + Inserts.3mf) '
+            'using exact 21-plate manual splitting, selections, quantities & wall hangers.',
             style: TextStyle(
               fontSize: 12,
-              color: Colors.white.withValues(alpha: 0.65),
+              color: Colors.white.withValues(alpha: 0.68),
             ),
           ),
-          const SizedBox(height: 16),
-          SizedBox(
-            height: 52,
-            child: FilledButton.icon(
-              onPressed: _isExporting ? null : () => _downloadThreeMf(),
-              icon: _isExporting
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.download_for_offline),
-              label: Text(
-                _isExporting
-                    ? 'Generating .3mf...'
-                    : 'Download .3mf (${previewResult.plates.length} Plates)',
-                style:
-                    const TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
+          const SizedBox(height: 12),
+          // Active Official Profile Summary Card
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: const Color(0xFF231F1D),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: plan.isSupportedByProfile
+                    ? const Color(0xFF4DB6AC).withValues(alpha: 0.5)
+                    : const Color(0xFFE57373).withValues(alpha: 0.7),
               ),
             ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      plan.isSupportedByProfile
+                          ? Icons.verified
+                          : Icons.warning_amber_rounded,
+                      size: 16,
+                      color: plan.isSupportedByProfile
+                          ? const Color(0xFF4DB6AC)
+                          : const Color(0xFFE57373),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        profile.label,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 13,
+                        ),
+                      ),
+                    ),
+                    Text(
+                      '${bedSize.round()}×${bedSize.round()} mm',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFFD99B5E),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                if (plan.isSupportedByProfile)
+                  Text(
+                    'Grid: ${plan.nCols} cols × ${plan.nRows} rows • '
+                    'TR/MR Col ${plan.colIdx}, BL Row ${plan.rowIdx}, '
+                    'BR C${plan.colIdx}×R${plan.rowIdx} • '
+                    '${calc.wallHangerVariant} TR Hanger auto-enabled',
+                    style: const TextStyle(
+                      fontSize: 11,
+                      color: Color(0xFFB2DFDB),
+                    ),
+                  )
+                else ...[
+                  Text(
+                    plan.unsupportedReason ??
+                        'Panel is smaller than this MakerWorld profile minimum.',
+                    style: const TextStyle(
+                      fontSize: 11,
+                      color: Color(0xFFFFCDD2),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      if (profile.id == 'medium_250' &&
+                          cfg.widthTriangles >=
+                              MakerWorldProfileSpec.small180.minWidthTriangles &&
+                          cfg.heightTriangles >=
+                              MakerWorldProfileSpec.small180.minHeightTriangles)
+                        FilledButton.tonal(
+                          onPressed: () {
+                            ctrl.updateConfig(
+                              cfg.copyWith(bedPreset: PrinterBedPreset.small180),
+                            );
+                          },
+                          child: const Text(
+                            'Use Small 180×180 Profile',
+                            style: TextStyle(fontSize: 11),
+                          ),
+                        ),
+                      FilledButton.tonal(
+                        onPressed: () {
+                          ctrl.updateConfig(
+                            cfg.copyWith(
+                              widthTriangles: math.max(
+                                cfg.widthTriangles,
+                                profile.minWidthTriangles,
+                              ),
+                              heightTriangles: math.max(
+                                cfg.heightTriangles,
+                                profile.minHeightTriangles,
+                              ),
+                            ),
+                          );
+                        },
+                        child: Text(
+                          'Resize to ≥${profile.minWidthTriangles}×${profile.minHeightTriangles}',
+                          style: const TextStyle(fontSize: 11),
+                        ),
+                      ),
+                      OutlinedButton(
+                        onPressed: () => setState(() {
+                          _includeSubpanels = false;
+                          _includeBorders = false;
+                          _includeHangers = false;
+                        }),
+                        child: const Text(
+                          'Inserts & BG Only',
+                          style: TextStyle(fontSize: 11),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
+          FutureBuilder<ThreeMfExportResult>(
+            future: compileFuture,
+            builder: (context, snap) {
+              final plateCount = snap.data?.plates.length;
+              return SizedBox(
+                height: 52,
+                child: FilledButton.icon(
+                  onPressed: (_isExporting || blockedByMinSize || snap.hasError)
+                      ? null
+                      : () => _downloadThreeMf(snap.data),
+                  icon: (_isExporting ||
+                          (compileFuture != null &&
+                              snap.connectionState == ConnectionState.waiting))
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.download_for_offline),
+                  label: Text(
+                    _isExporting
+                        ? 'Saving .3mf...'
+                        : plateCount != null
+                            ? 'Download .3mf ($plateCount Plates)'
+                            : blockedByMinSize
+                                ? 'Adjust Size or Export Inserts Only'
+                                : 'Compiling Official .3mf...',
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w700,
+                      fontSize: 15,
+                    ),
+                  ),
+                ),
+              );
+            },
           ),
           if (_statusMessage != null) ...[
             const SizedBox(height: 10),
             Container(
               padding: const EdgeInsets.all(10),
               decoration: BoxDecoration(
-                color: const Color(0xFF28342A),
+                color: _statusMessage!.startsWith('Export failed')
+                    ? const Color(0xFF3A2020)
+                    : const Color(0xFF28342A),
                 borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: const Color(0xFF4CAF50)),
+                border: Border.all(
+                  color: _statusMessage!.startsWith('Export failed')
+                      ? const Color(0xFFE57373)
+                      : const Color(0xFF4CAF50),
+                ),
               ),
               child: Text(
                 _statusMessage!,
-                style: const TextStyle(fontSize: 12, color: Color(0xFFC8E6C9)),
+                style: TextStyle(
+                  fontSize: 12,
+                  color: _statusMessage!.startsWith('Export failed')
+                      ? const Color(0xFFFFCDD2)
+                      : const Color(0xFFC8E6C9),
+                ),
               ),
             ),
           ],
@@ -153,9 +318,11 @@ class _ExportScreenState extends State<ExportScreen> {
           CheckboxListTile(
             dense: true,
             contentPadding: EdgeInsets.zero,
-            title: Text('Frame Subpanels (${calc.subpanels.length} pcs)'),
+            title: Text(
+              'Frame Subpanels (Plates 1, 2, 4, 6, 7, 9)',
+            ),
             subtitle: const Text(
-              'TL/ML/BL/TR/MR/BR • 1 wall, 30% Lightning, Arachne',
+              'Exact official TL/ML/TR/MR/BL/BR meshes & print overrides',
               style: TextStyle(fontSize: 11),
             ),
             value: _includeSubpanels,
@@ -164,9 +331,9 @@ class _ExportScreenState extends State<ExportScreen> {
           CheckboxListTile(
             dense: true,
             contentPadding: EdgeInsets.zero,
-            title: const Text('Outer Borders, Seams & LED Rails'),
+            title: const Text('Borders, Seams & Border BG (Plates 3, 5, 8, 10–18)'),
             subtitle: const Text(
-              '10% Gyroid borders + front joint seams + LED standoff rails',
+              'Exact corner borders, full-length bars, zigzag seams & LED rails',
               style: TextStyle(fontSize: 11),
             ),
             value: _includeBorders,
@@ -175,9 +342,11 @@ class _ExportScreenState extends State<ExportScreen> {
           CheckboxListTile(
             dense: true,
             contentPadding: EdgeInsets.zero,
-            title: Text('Wall Hangers (TL + ${calc.wallHangerVariant} TR)'),
+            title: Text(
+              'Wall Hangers (Plate 19 + ${calc.wallHangerVariant} TR)',
+            ),
             subtitle: const Text(
-              '3.6mm reinforced French cleats + drill templates • 5 walls, 15% Gyroid',
+              'Official French cleats + drill templates • auto-unsuppressed',
               style: TextStyle(fontSize: 11),
             ),
             value: _includeHangers,
@@ -190,7 +359,7 @@ class _ExportScreenState extends State<ExportScreen> {
               'Background Triangles (${cfg.fullTriangleCount} Full + ${cfg.halfTriangleCount} Half)',
             ),
             subtitle: const Text(
-              'Dedicated 0.10mm layer height plate(s) • 30% Lightning, Arachne',
+              'Official Inserts.3mf BG mesh + exact half-cuts • 0.10mm layer',
               style: TextStyle(fontSize: 11),
             ),
             value: _includeBgTriangles,
@@ -203,7 +372,7 @@ class _ExportScreenState extends State<ExportScreen> {
               'Designed Pattern Inserts (${calc.totalDesignedInserts} pcs)',
             ),
             subtitle: const Text(
-              'Auto-grouped by color (single material per plate) + exact half-cuts',
+              'Official Inserts.3mf #1–#40 meshes, single-material per plate',
               style: TextStyle(fontSize: 11),
             ),
             value: _includePatternInserts,
@@ -215,7 +384,7 @@ class _ExportScreenState extends State<ExportScreen> {
             children: [
               const Expanded(
                 child: Text(
-                  'Plate Edge Keepout Margin',
+                  'Insert Plate Edge Margin',
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
                 ),
@@ -239,83 +408,6 @@ class _ExportScreenState extends State<ExportScreen> {
             divisions: 9,
             onChanged: (v) => setState(() => _edgeMarginMm = v),
           ),
-
-          const Divider(height: 28),
-          // Optional MakerWorld 3MF Frame Profile Merger
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: const Color(0xFF231F1D),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: const Color(0xFF3A332E)),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Row(
-                  children: [
-                    Icon(Icons.merge_type, size: 18, color: Color(0xFF4DB6AC)),
-                    SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        'Optional: Merge Official MakerWorld .3mf',
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontWeight: FontWeight.w700,
-                          fontSize: 13,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  'Want to combine Paper View\'s official MakerWorld #1614814 frame profile with your auto-generated Pattern Inserts & BG Triangles? Import the downloaded .3mf here.',
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: Colors.white.withValues(alpha: 0.65),
-                  ),
-                ),
-                const SizedBox(height: 8),
-                if (ctrl.makerWorldInfo != null) ...[
-                  Text(
-                    'Loaded: ${ctrl.makerWorldInfo!.fileName} (${ctrl.makerWorldInfo!.plateCount} plates, ${ctrl.makerWorldInfo!.objectCount} objects)',
-                    style: const TextStyle(
-                      fontSize: 12,
-                      color: Color(0xFF80CBC4),
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: FilledButton.tonalIcon(
-                          onPressed: _isExporting
-                              ? null
-                              : () => _downloadThreeMf(mergeMakerWorld: true),
-                          icon: const Icon(Icons.layers, size: 18),
-                          label: const Text('Export Merged .3mf'),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      IconButton(
-                        tooltip: 'Remove imported profile',
-                        icon: const Icon(Icons.close, size: 18),
-                        onPressed: ctrl.clearMakerWorldProfile,
-                      ),
-                    ],
-                  ),
-                ] else
-                  OutlinedButton.icon(
-                    onPressed: _pickMakerWorldFile,
-                    icon: const Icon(Icons.upload_file, size: 18),
-                    label: const Text('Import MakerWorld Frame .3mf'),
-                  ),
-              ],
-            ),
-          ),
-
           const Divider(height: 28),
           const Text(
             'Filament Shopping List',
@@ -381,84 +473,148 @@ class _ExportScreenState extends State<ExportScreen> {
       ),
     );
 
-    final rightGalleryPane = Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-          color: const Color(0xFF211E1C),
-          child: Wrap(
-            spacing: 16,
-            runSpacing: 6,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              Text(
-                'Build Plate Preview (${previewResult.plates.length} Plates)',
-                style:
-                    const TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
+    final rightGalleryPane = blockedByMinSize
+        ? Center(
+            child: Padding(
+              padding: const EdgeInsets.all(32),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(
+                    Icons.straighten,
+                    size: 48,
+                    color: Color(0xFFE57373),
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    plan.unsupportedReason ??
+                        'Panel is below minimum modular size.',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(fontSize: 14, color: Colors.white70),
+                  ),
+                ],
               ),
-              _chip(
-                Icons.crop_square,
-                'Bed: ${cfg.effectiveBedSizeMm.round()}×${cfg.effectiveBedSizeMm.round()} mm',
-              ),
-              _chip(
-                Icons.widgets,
-                '${previewResult.totalObjectInstances} parts (${previewResult.uniqueMeshCount} unique meshes)',
-              ),
-              _chip(
-                Icons.palette,
-                '${previewResult.filamentHexes.length} filament color${previewResult.filamentHexes.length == 1 ? "" : "s"}',
-              ),
-              _chip(
-                Icons.file_present,
-                '~${(previewResult.bytes.length / 1024).toStringAsFixed(0)} KB .3mf',
-              ),
-            ],
-          ),
-        ),
-        const Divider(height: 1),
-        Expanded(
-          child: previewResult.plates.isEmpty
-              ? const Center(
+            ),
+          )
+        : FutureBuilder<ThreeMfExportResult>(
+            future: compileFuture,
+            builder: (context, snap) {
+              if (snap.connectionState == ConnectionState.waiting &&
+                  !snap.hasData) {
+                return const Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      CircularProgressIndicator(),
+                      SizedBox(height: 12),
+                      Text(
+                        'Compiling authentic MakerWorld .3mf plates...',
+                        style: TextStyle(color: Colors.white70),
+                      ),
+                    ],
+                  ),
+                );
+              }
+              if (snap.hasError) {
+                return Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Text(
+                      'Could not compile .3mf: ${snap.error}',
+                      style: const TextStyle(color: Color(0xFFFFCDD2)),
+                    ),
+                  ),
+                );
+              }
+              final previewResult = snap.data;
+              if (previewResult == null) {
+                return const Center(
                   child: Text(
                     'Enable at least one plate group on the left to preview build plates.',
                     style: TextStyle(color: Colors.white54),
                   ),
-                )
-              : GridView.builder(
-                  padding: const EdgeInsets.all(20),
-                  gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                    maxCrossAxisExtent: 300,
-                    mainAxisSpacing: 16,
-                    crossAxisSpacing: 16,
-                    childAspectRatio: 0.80,
+                );
+              }
+
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 20,
+                      vertical: 12,
+                    ),
+                    color: const Color(0xFF211E1C),
+                    child: Wrap(
+                      spacing: 16,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(
+                          'Build Plate Preview (${previewResult.plates.length} Plates)',
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 15,
+                          ),
+                        ),
+                        _chip(
+                          Icons.crop_square,
+                          'Bed: ${bedSize.round()}×${bedSize.round()} mm',
+                        ),
+                        _chip(
+                          Icons.widgets,
+                          '${previewResult.totalObjectInstances} parts (${previewResult.uniqueMeshCount} official meshes)',
+                        ),
+                        _chip(
+                          Icons.palette,
+                          '${previewResult.filamentHexes.length} filament slot${previewResult.filamentHexes.length == 1 ? "" : "s"}',
+                        ),
+                        _chip(
+                          Icons.file_present,
+                          '~${(previewResult.bytes.length / 1024).toStringAsFixed(0)} KB .3mf',
+                        ),
+                      ],
+                    ),
                   ),
-                  itemCount: previewResult.plates.length,
-                  itemBuilder: (context, idx) {
-                    final plate = previewResult.plates[idx];
-                    return _BuildPlateCard(
-                      plate: plate,
-                      meshes: previewResult.meshes,
-                      bedSizeMm: cfg.effectiveBedSizeMm,
-                      edgeMarginMm: _edgeMarginMm,
-                      onTap: () => _showPlateInspector(
-                        context,
-                        plate,
-                        previewResult.meshes,
-                        cfg.effectiveBedSizeMm,
+                  const Divider(height: 1),
+                  Expanded(
+                    child: GridView.builder(
+                      padding: const EdgeInsets.all(20),
+                      gridDelegate:
+                          const SliverGridDelegateWithMaxCrossAxisExtent(
+                        maxCrossAxisExtent: 300,
+                        mainAxisSpacing: 16,
+                        crossAxisSpacing: 16,
+                        childAspectRatio: 0.80,
                       ),
-                    );
-                  },
-                ),
-        ),
-      ],
-    );
+                      itemCount: previewResult.plates.length,
+                      itemBuilder: (context, idx) {
+                        final plate = previewResult.plates[idx];
+                        return _BuildPlateCard(
+                          plate: plate,
+                          meshes: previewResult.meshes,
+                          bedSizeMm: bedSize,
+                          edgeMarginMm: _edgeMarginMm,
+                          onTap: () => _showPlateInspector(
+                            context,
+                            plate,
+                            previewResult.meshes,
+                            bedSize,
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              );
+            },
+          );
 
     if (wide) {
       return Row(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          SizedBox(width: 410, child: leftConfigPane),
+          SizedBox(width: 420, child: leftConfigPane),
           const VerticalDivider(width: 1),
           Expanded(child: rightGalleryPane),
         ],
@@ -482,7 +638,10 @@ class _ExportScreenState extends State<ExportScreen> {
       children: [
         Icon(icon, size: 14, color: const Color(0xFFD99B5E)),
         const SizedBox(width: 4),
-        Text(label, style: const TextStyle(fontSize: 12, color: Colors.white70)),
+        Text(
+          label,
+          style: const TextStyle(fontSize: 12, color: Colors.white70),
+        ),
       ],
     );
   }
@@ -639,7 +798,8 @@ class _BuildPlateCard extends StatelessWidget {
             ),
             Expanded(
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
                 child: AspectRatio(
                   aspectRatio: 1,
                   child: CustomPaint(
@@ -743,22 +903,24 @@ class _PlateMiniMapPainter extends CustomPainter {
       canvas.drawLine(Offset(ox, oy + d), Offset(ox + side, oy + d), gridPaint);
     }
 
-    // Safe edge keepout boundary
-    final marginPx = edgeMarginMm * scale;
-    canvas.drawRect(
-      Rect.fromLTWH(
-        ox + marginPx,
-        oy + marginPx,
-        side - 2 * marginPx,
-        side - 2 * marginPx,
-      ),
-      Paint()
-        ..color = const Color(0xFFD99B5E).withValues(alpha: 0.22)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.0,
-    );
+    // Safe edge keepout boundary (for insert plates)
+    if (plate.category.contains('Insert')) {
+      final marginPx = edgeMarginMm * scale;
+      canvas.drawRect(
+        Rect.fromLTWH(
+          ox + marginPx,
+          oy + marginPx,
+          side - 2 * marginPx,
+          side - 2 * marginPx,
+        ),
+        Paint()
+          ..color = const Color(0xFFD99B5E).withValues(alpha: 0.22)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.0,
+      );
+    }
 
-    // Render ACTUAL top-down 3D mesh geometry for every placed item on this plate!
+    // Render ACTUAL top-down 3D mesh geometry (upward-facing triangles, Y-up -> screen Y-down)
     final baseCol = plate.filamentColor;
     final lum = baseCol.computeLuminance();
     final drawCol = lum < 0.04
@@ -770,9 +932,9 @@ class _PlateMiniMapPainter extends CustomPainter {
       ..style = PaintingStyle.fill
       ..isAntiAlias = true;
     final edgePaint = Paint()
-      ..color = Colors.white.withValues(alpha: lum < 0.08 ? 0.25 : 0.12)
+      ..color = Colors.white.withValues(alpha: lum < 0.08 ? 0.22 : 0.10)
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 0.45
+      ..strokeWidth = 0.4
       ..isAntiAlias = true;
 
     for (final item in plate.items) {
@@ -789,20 +951,29 @@ class _PlateMiniMapPainter extends CustomPainter {
         final a = verts[tri.v1];
         final b = verts[tri.v2];
         final c = verts[tri.v3];
-        if (a.z < 0.01 ||
-            (a.z - b.z).abs() > 1e-3 ||
-            (a.z - c.z).abs() > 1e-3) {
-          continue;
-        }
-        final cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-        if (cross <= 0) continue;
+        // Compute 3D face normal; draw all upward-facing faces (nz > 0.25 * len)
+        final ux = b.x - a.x;
+        final uy = b.y - a.y;
+        final uz = b.z - a.z;
+        final vx = c.x - a.x;
+        final vy = c.y - a.y;
+        final vz = c.z - a.z;
+        final nx = uy * vz - uz * vy;
+        final ny = uz * vx - ux * vz;
+        final nz = ux * vy - uy * vx;
+        if (nz <= 1e-6) continue;
+        final nLenSq = nx * nx + ny * ny + nz * nz;
+        if (nz * nz < 0.15 * nLenSq) continue;
 
         final ax = ox + (item.xMm + a.x * cosA - a.y * sinA) * scale;
-        final ay = oy + (item.yMm + a.x * sinA + a.y * cosA) * scale;
+        final ay =
+            oy + (bedSizeMm - (item.yMm + a.x * sinA + a.y * cosA)) * scale;
         final bx = ox + (item.xMm + b.x * cosA - b.y * sinA) * scale;
-        final by = oy + (item.yMm + b.x * sinA + b.y * cosA) * scale;
+        final by =
+            oy + (bedSizeMm - (item.yMm + b.x * sinA + b.y * cosA)) * scale;
         final cx = ox + (item.xMm + c.x * cosA - c.y * sinA) * scale;
-        final cy = oy + (item.yMm + c.x * sinA + c.y * cosA) * scale;
+        final cy =
+            oy + (bedSizeMm - (item.yMm + c.x * sinA + c.y * cosA)) * scale;
 
         path
           ..moveTo(ax, ay)

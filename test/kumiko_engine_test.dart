@@ -33,8 +33,11 @@ void main() {
       expect(calc.maxSubpanelRows, 4);
       expect(calc.nCols, 4);
       expect(calc.nRows, 4);
-      expect(calc.lastColWidth, 4);
+      expect(calc.lastColWidth, 3); // Official 250x250 Col 3 (TL=5 + 2*4 + TR=3 = 16)
       expect(calc.lastRowHeight, 2);
+      expect(calc.makerWorldPlan.plateQuantities[11], 2);
+      expect(calc.makerWorldPlan.plateQuantities[12], 4);
+      expect(calc.makerWorldPlan.plateQuantities[13], 4);
       expect(calc.wallHangerVariant, 'Even Width');
       expect(calc.hasUnsupportedBrCorner, isFalse);
     });
@@ -57,9 +60,12 @@ void main() {
       final calc = PanelCalculator.calculate(cfg, const {});
       expect(calc.nCols, 3);
       expect(calc.nRows, 4);
+      expect(calc.lastColWidth, 3);
+      expect(calc.lastRowHeight, 2);
+      expect(calc.makerWorldPlan.plateQuantities[11], 1);
     });
 
-    test('matches bed presets: 180mm -> 3x3, 250mm -> 4x4, 320mm -> 6x5', () {
+    test('matches official MakerWorld bed profiles: 180mm -> 2x3, 250mm -> 4x4', () {
       final c180 = PanelCalculator.calculate(
         const PanelConfig(bedPreset: PrinterBedPreset.small180),
         const {},
@@ -72,20 +78,20 @@ void main() {
         const PanelConfig(bedPreset: PrinterBedPreset.large320),
         const {},
       );
-      expect((c180.maxSubpanelCols, c180.maxSubpanelRows), (3, 3));
+      expect((c180.maxSubpanelCols, c180.maxSubpanelRows), (2, 3));
       expect((c250.maxSubpanelCols, c250.maxSubpanelRows), (4, 4));
-      expect((c320.maxSubpanelCols, c320.maxSubpanelRows), (6, 5));
+      expect((c320.maxSubpanelCols, c320.maxSubpanelRows), (4, 4));
     });
 
     test('detects odd width hanger and unsupported BR corner', () {
       const cfg = PanelConfig(
-        widthTriangles: 9, // 4 + 4 + 1 -> BR col width = 1!
-        heightTriangles: 8,
+        widthTriangles: 9,
+        heightTriangles: 5, // rowIdx = 1 -> 1-tall BR corner!
         bedPreset: PrinterBedPreset.medium250,
       );
       final calc = PanelCalculator.calculate(cfg, const {});
       expect(calc.wallHangerVariant, 'Odd Width');
-      expect(calc.lastColWidth, 1);
+      expect(calc.lastRowHeight, 1);
       expect(calc.hasUnsupportedBrCorner, isTrue);
     });
   });

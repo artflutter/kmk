@@ -2,6 +2,7 @@ import 'dart:math' as math;
 import 'dart:ui';
 import '../data/kumiko_palette.dart';
 import '../data/kumiko_patterns.dart';
+import '../data/makerworld_templates.dart';
 import '../models/kumiko_project.dart';
 import 'kumiko_grid.dart';
 
@@ -137,6 +138,7 @@ class PanelCalculationResult {
   final List<InsertGroupSummary> insertGroups;
   final Map<String, ({Color color, int fullCount, int halfCount})> bgColorCounts;
   final List<FilamentEstimate> filamentEstimates;
+  final MakerWorldPanelPlan makerWorldPlan;
   final int totalDesignedInserts;
   final int totalEmptyCells;
   final double totalEstimatedGrams;
@@ -158,6 +160,7 @@ class PanelCalculationResult {
     required this.insertGroups,
     required this.bgColorCounts,
     required this.filamentEstimates,
+    required this.makerWorldPlan,
     required this.totalDesignedInserts,
     required this.totalEmptyCells,
     required this.totalEstimatedGrams,
@@ -184,39 +187,32 @@ class PanelCalculator {
     PanelConfig config,
     Map<String, TriangleCellDesign> cells,
   ) {
-    final bed = config.effectiveBedSizeMm;
-    final pitch = config.pitchMm;
-    final colStep = pitch * math.sqrt(3) / 2.0;
-
-    // Matches Paper View's subpanel tiling sizes:
-    // 180mm bed @ 50mm pitch -> 3x3
-    // 250mm bed @ 50mm pitch -> 4x4
-    // 320mm bed @ 50mm pitch -> 6x5
-    final maxSubCols = ((bed - 40.0) / colStep).floor().clamp(1, 12);
-    final maxSubRows =
-        (((bed - config.gridThicknessMm - 2.0) / pitch) - 0.5).floor().clamp(1, 12);
-
+    final profile = MakerWorldProfileSpec.forConfig(config);
     final w = config.widthTriangles;
     final h = config.heightTriangles;
+    final mwPlan = profile.planFor(w, h);
 
-    final nCols = (w / maxSubCols).ceil().clamp(1, 99);
-    final nRows = (h / maxSubRows).ceil().clamp(1, 99);
+    final maxSubCols = profile.subpanelCols;
+    final maxSubRows = profile.subpanelRows;
+    final nCols = mwPlan.nCols;
+    final nRows = mwPlan.nRows;
+    final colIdx = mwPlan.colIdx;
+    final rowIdx = mwPlan.rowIdx;
 
-    final lastColW = w - (nCols - 1) * maxSubCols;
-    final lastRowH = h - (nRows - 1) * maxSubRows;
-
-    // Build exact subpanel slot map
+    // Build exact modular subpanel slot map matching Paper View's official grid:
+    // Left (nCols - 1) columns have stride A; rightmost TR/MR/BR column has
+    // net width (W - (nCols - 1) * A) = colIdx + 1 (including 1-col zigzag interlock).
     final slots = <SubpanelSlot>[];
     for (var r = 0; r < nRows; r++) {
       final isTop = r == 0;
       final isBottom = r == nRows - 1;
       final startRow = r * maxSubRows;
-      final rowH = isBottom ? lastRowH : maxSubRows;
+      final rowH = isBottom ? math.max(1, h - startRow) : maxSubRows;
 
       for (var c = 0; c < nCols; c++) {
         final isRight = c == nCols - 1;
         final startCol = c * maxSubCols;
-        final colW = isRight ? lastColW : maxSubCols;
+        final colW = isRight ? math.max(1, w - startCol) : maxSubCols;
 
         SubpanelType type;
         if (isTop && isRight) {
@@ -245,141 +241,115 @@ class PanelCalculator {
       }
     }
 
-    // Count subpanels by type
-    int countType(SubpanelType t) => slots.where((s) => s.type == t).length;
-    final qML = countType(SubpanelType.ml);
-    final qTL = countType(SubpanelType.tl);
-    final qBL = countType(SubpanelType.bl);
-    final qTR = countType(SubpanelType.tr);
-    final qMR = countType(SubpanelType.mr);
-    final qBR = countType(SubpanelType.br);
-
-    final qHorizMid = math.max<int>(0, nCols - 2);
-    final qVertMid = math.max<int>(0, nRows - 2);
-    final qHorizSeams =
-        math.max<int>(0, nRows - 1) * math.max<int>(0, nCols - 1);
-    final qVertSeams =
-        math.max<int>(0, nRows - 1) * math.max<int>(0, nCols - 2);
-
     final wallHangerVariant = config.isEvenWidth ? 'Even Width' : 'Odd Width';
+    final pq = mwPlan.plateQuantities;
 
-    final framePlates = <FramePlateRequirement>[
-      if (qML > 0)
-        FramePlateRequirement(
-          plateId: 'frame_ml',
-          title: 'ML Subpanels ($maxSubCols×$maxSubRows)',
-          category: 'Subpanels',
-          formulaText: 'Q = (N_rows - 2) × (N_cols - 1) = $qML',
-          quantity: qML,
-          printProfileNote: subpanelSettingsNote,
-        ),
-      if (qTL > 0)
-        FramePlateRequirement(
-          plateId: 'frame_tl',
-          title: 'TL Subpanels ($maxSubCols×$maxSubRows)',
-          category: 'Subpanels',
-          formulaText: 'Q = N_cols - 1 = $qTL',
-          quantity: qTL,
-          printProfileNote: subpanelSettingsNote,
-        ),
-      if (qTR > 0)
-        FramePlateRequirement(
-          plateId: 'frame_tr',
-          title: 'TR Subpanel ($lastColW×${nRows == 1 ? lastRowH : maxSubRows})',
-          category: 'Subpanels',
-          formulaText: 'Print Once (Q = 1)',
-          quantity: qTR,
-          selectionNote: 'MakerWorld Selection: TR column $lastColW',
-          printProfileNote: subpanelSettingsNote,
-        ),
-      if (qMR > 0)
-        FramePlateRequirement(
-          plateId: 'frame_mr',
-          title: 'MR Subpanels ($lastColW×$maxSubRows)',
-          category: 'Subpanels',
-          formulaText: 'Q = N_rows - 2 = $qMR',
-          quantity: qMR,
-          selectionNote: 'MakerWorld Selection: MR column $lastColW',
-          printProfileNote: subpanelSettingsNote,
-        ),
-      if (qBL > 0)
-        FramePlateRequirement(
-          plateId: 'frame_bl',
-          title: 'BL Subpanels ($maxSubCols×$lastRowH)',
-          category: 'Subpanels',
-          formulaText: 'Q = N_cols - 1 = $qBL',
-          quantity: qBL,
-          selectionNote: 'MakerWorld Selection: BL row $lastRowH',
-          printProfileNote: subpanelSettingsNote,
-        ),
-      if (qBR > 0)
-        FramePlateRequirement(
-          plateId: 'frame_br',
-          title: 'BR Subpanel ($lastColW×$lastRowH)',
-          category: 'Subpanels',
-          formulaText: 'Print Once (Q = 1)',
-          quantity: qBR,
-          selectionNote:
-              'MakerWorld Selection: BR grid col $lastColW, row $lastRowH',
-          printProfileNote: subpanelSettingsNote,
-        ),
-      // Corner Borders + Outer Frames
-      const FramePlateRequirement(
-        plateId: 'border_corners',
-        title: 'Corner Borders & Outer Frames (TL, TR, BL, BR)',
-        category: 'Border & Outer Frame',
-        formulaText: 'Print Once (4 corners)',
-        quantity: 4,
-        printProfileNote: borderSettingsNote,
-      ),
-      if (qHorizMid > 0)
-        FramePlateRequirement(
-          plateId: 'border_horiz_mid',
-          title: 'Horizontal Middle Frame, Border & Seam Sets',
-          category: 'Border & Outer Frame',
-          formulaText: 'Top ($qHorizMid) + Bottom ($qHorizMid) = ${qHorizMid * 2}',
-          quantity: qHorizMid * 2,
-          printProfileNote: borderSettingsNote,
-        ),
-      if (qVertMid > 0)
-        FramePlateRequirement(
-          plateId: 'border_vert_mid',
-          title: 'Vertical Middle Outer Frame & Border Rails',
-          category: 'Border & Outer Frame',
-          formulaText: 'Left ($qVertMid) + Right ($qVertMid) = ${qVertMid * 2}',
-          quantity: qVertMid * 2,
-          printProfileNote: borderSettingsNote,
-        ),
-      if (qHorizSeams + qVertSeams > 0)
-        FramePlateRequirement(
-          plateId: 'seams_internal',
-          title: 'Internal Joint Seams (Horizontal & Vertical)',
-          category: 'Seams',
-          formulaText:
-              'Horiz: $qHorizSeams + Vert: $qVertSeams + Edge: ${math.max(0, nRows - 1)}',
-          quantity: qHorizSeams + qVertSeams + math.max<int>(0, nRows - 1),
-          printProfileNote: subpanelSettingsNote,
-        ),
-      FramePlateRequirement(
-        plateId: 'border_bg',
-        title: 'Border Background Rails (LED Standoff Frame)',
-        category: 'Border Background',
-        formulaText:
-            'Corners (4) + Horiz (${qHorizMid * 2}) + Vert (${qVertMid * 2})',
-        quantity: 4 + qHorizMid * 2 + qVertMid * 2,
-        printProfileNote: borderSettingsNote,
-      ),
-      FramePlateRequirement(
-        plateId: 'wall_hangers',
-        title: 'Wall Hangers & Templates (TL + $wallHangerVariant TR)',
-        category: 'Hangers',
-        formulaText: 'Print Once — $wallHangerVariant TR auto-selected (W=$w)',
-        quantity: 2,
+    // Exact 21-plate official MakerWorld #1614814 bill of materials
+    final framePlates = <FramePlateRequirement>[];
+    if (mwPlan.isSupportedByProfile) {
+      void addPlate(
+        int pid,
+        String category,
+        String formula,
+        String profileNote, {
+        String selectionNote = '',
+      }) {
+        final q = pq[pid] ?? 0;
+        if (q <= 0) return;
+        framePlates.add(FramePlateRequirement(
+          plateId: 'mw_plate_$pid',
+          title: 'Plate $pid — ${MakerWorldProfileSpec.officialPlateTitles[pid]}',
+          category: category,
+          formulaText: '$formula = $q',
+          quantity: q,
+          selectionNote: selectionNote,
+          printProfileNote: profileNote,
+        ));
+      }
+
+      addPlate(1, 'Subpanels', 'Q = (N_rows - 2) × (N_cols - 1)', subpanelSettingsNote);
+      addPlate(2, 'Subpanels', 'Q = N_cols - 1', subpanelSettingsNote);
+      addPlate(3, 'Border & Outer Frame', 'Print Once', borderSettingsNote);
+      addPlate(
+        4,
+        'Subpanels',
+        'Print Once',
+        subpanelSettingsNote,
+        selectionNote: 'Official TR Col $colIdx (${mwPlan.selectedTrSubpanelIds.length} parts)',
+      );
+      addPlate(
+        5,
+        'Border & Outer Frame',
+        'Print Once',
+        borderSettingsNote,
+        selectionNote: 'Official TR Col $colIdx (${mwPlan.selectedTrBorderIds.length} parts)',
+      );
+      addPlate(
+        6,
+        'Subpanels',
+        'Q = N_rows - 2',
+        subpanelSettingsNote,
+        selectionNote: 'Official MR Col $colIdx (${mwPlan.selectedMrBundleIds.length} parts)',
+      );
+      addPlate(
+        7,
+        'Subpanels',
+        'Print Once',
+        subpanelSettingsNote,
         selectionNote:
-            'Auto-unsuppressed "$wallHangerVariant - TR Wall Hanger" because width $w is ${config.isEvenWidth ? "even" : "odd"}.',
-        printProfileNote: hangerSettingsNote,
-      ),
-    ];
+            'Official BR Col $colIdx × Row $rowIdx (${mwPlan.selectedBrSubpanelIds.length} parts)',
+      );
+      addPlate(
+        8,
+        'Border & Outer Frame',
+        'Print Once',
+        borderSettingsNote,
+        selectionNote:
+            'Official BR Col $colIdx × Row $rowIdx (${mwPlan.selectedBrBorderIds.length} parts)',
+      );
+      addPlate(
+        9,
+        'Subpanels',
+        'Q = N_cols - 1',
+        subpanelSettingsNote,
+        selectionNote: 'Official BL Row $rowIdx (${mwPlan.selectedBlSubpanelIds.length} parts)',
+      );
+      addPlate(
+        10,
+        'Border & Outer Frame',
+        'Print Once',
+        borderSettingsNote,
+        selectionNote: 'Official BL Row $rowIdx (${mwPlan.selectedBlBorderIds.length} parts)',
+      );
+      addPlate(
+        11,
+        'Border & Outer Frame',
+        'Full-length Horiz Frame+Border+Seam pairs',
+        borderSettingsNote,
+      );
+      addPlate(12, 'Border & Outer Frame', 'Full-length Vert Outer Frame', borderSettingsNote);
+      addPlate(13, 'Border & Outer Frame', 'Full-length Vert Border', borderSettingsNote);
+      addPlate(14, 'Seams', 'Q = (N_rows - 1) × (N_cols - 1)', subpanelSettingsNote);
+      addPlate(15, 'Seams', 'Q = (N_rows - 1) × (N_cols - 2)', subpanelSettingsNote);
+      addPlate(16, 'Seams', 'Q = N_rows - 2', subpanelSettingsNote);
+      addPlate(17, 'Border Background', 'Q = N_cols - 2 (Top+Bottom pair)', borderSettingsNote);
+      addPlate(18, 'Border Background', 'Q = N_rows - 2 (ML vertical)', borderSettingsNote);
+      addPlate(19, 'Hangers', 'Print Once (TL Hanger + Cleat + Template)', hangerSettingsNote);
+      addPlate(
+        20,
+        'Hangers',
+        'Auto-unsuppressed (Even W=$w)',
+        hangerSettingsNote,
+        selectionNote: 'Even Width TR Wall Hanger set printable="1"',
+      );
+      addPlate(
+        21,
+        'Hangers',
+        'Auto-unsuppressed (Odd W=$w)',
+        hangerSettingsNote,
+        selectionNote: 'Odd Width TR Wall Hanger set printable="1"',
+      );
+    }
 
     // Tally BG triangles & Pattern Inserts from the actual grid!
     final grid = KumikoGrid.fromConfig(config);
@@ -510,11 +480,11 @@ class PanelCalculator {
       maxSubpanelRows: maxSubRows,
       nCols: nCols,
       nRows: nRows,
-      lastColWidth: lastColW,
-      lastRowHeight: lastRowH,
+      lastColWidth: colIdx,
+      lastRowHeight: rowIdx,
       subpanels: slots,
-      hasUnsupportedBrCorner: (lastColW == 1 && nCols > 1) ||
-          (lastRowH == 1 && nRows > 1),
+      hasUnsupportedBrCorner: (colIdx == 1 && nCols > 1) ||
+          (rowIdx == 1 && nRows > 1),
       needsSuperGlueForSize: config.totalWidthMm > 914.0, // > 3 ft
       needsLongLedStrip: config.perimeterMeters > 5.0,
       wallHangerVariant: wallHangerVariant,
@@ -522,6 +492,7 @@ class PanelCalculator {
       insertGroups: insertGroups,
       bgColorCounts: bgMap,
       filamentEstimates: filamentEstimates,
+      makerWorldPlan: mwPlan,
       totalDesignedInserts: designedCount,
       totalEmptyCells: emptyCount,
       totalEstimatedGrams: totalGrams,

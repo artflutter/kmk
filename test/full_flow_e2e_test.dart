@@ -4,6 +4,8 @@ import 'package:archive/archive.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kmk/data/makerworld_asset_loader.dart';
+import 'package:kmk/data/makerworld_templates.dart';
 import 'package:kmk/main.dart';
 import 'package:kmk/models/kumiko_project.dart';
 import 'package:kmk/state/kumiko_controller.dart';
@@ -77,17 +79,17 @@ void main() {
     // =========================================================================
     expect(find.text('1. Rectangular Panel Dimensions'), findsOneWidget);
 
-    // Quick-size chip -> Small Desk (6x6)
-    await tester.tap(find.text('Small Desk (6×6)'));
+    // Quick-size chip -> Compact (8x6)
+    await tester.tap(find.text('Compact (8×6)'));
     await tester.pumpAndSettle();
-    expect(ctrl.config.widthTriangles, 6);
+    expect(ctrl.config.widthTriangles, 8);
     expect(ctrl.config.heightTriangles, 6);
 
     // Switch printer bed to Small (180x180)
     await tester.tap(find.text('Small (180×180 mm)'));
     await tester.pumpAndSettle();
     expect(ctrl.config.bedPreset, PrinterBedPreset.small180);
-    expect(ctrl.calc.maxSubpanelCols, 3);
+    expect(ctrl.calc.maxSubpanelCols, 2);
     expect(ctrl.calc.maxSubpanelRows, 3);
 
     // Switch to Dimensions mode and back to Triangles
@@ -196,10 +198,18 @@ void main() {
     await tester.tap(find.text('Export 3MF Plates →'));
     await tester.pumpAndSettle();
 
+    // Preload bundled MakerWorld .3mf assets in real async zone (needed for Chrome HTTP asset fetch)
+    await tester.runAsync(() async {
+      await MakerWorldAssetLoader.loadAsset(
+        MakerWorldProfileSpec.small180.assetPath,
+      );
+      await MakerWorldAssetLoader.loadInsertsTemplate();
+    });
+
     // =========================================================================
     // 3. STEP 3: 3MF EXPORT & BUILD PLATE PREVIEW
     // =========================================================================
-    expect(find.text('Bambu Studio .3mf Export'), findsOneWidget);
+    expect(find.text('Official MakerWorld .3mf Compiler'), findsOneWidget);
     expect(find.text('P1'), findsOneWidget);
 
     // Click Plate 1 card to open Plate Inspector modal!
@@ -230,13 +240,15 @@ void main() {
     expect(plateCount, greaterThanOrEqualTo(6));
     expect(modelDoc.findAllElements('item').length, greaterThan(50));
 
-    // Verify zero duplicate mesh IDs in downloaded 3MF
+    // Verify zero duplicate mesh IDs in downloaded official MakerWorld 3MF
     final seenSubIds = <int>{};
     for (final f in arc.files) {
       if (f.name.startsWith('3D/Objects/') && f.name.endsWith('.model')) {
         final d = XmlDocument.parse(utf8.decode(f.content as List<int>));
-        final id = int.parse(d.findAllElements('object').single.getAttribute('id')!);
-        expect(seenSubIds.add(id), isTrue);
+        for (final obj in d.findAllElements('object')) {
+          final id = int.parse(obj.getAttribute('id')!);
+          expect(seenSubIds.add(id), isTrue);
+        }
       }
     }
 
@@ -280,7 +292,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 700));
     final savedProjects = await storage.loadAllProjects();
     expect(savedProjects.length, 1);
-    expect(savedProjects.first.config.widthTriangles, 6);
+    expect(savedProjects.first.config.widthTriangles, ctrl.config.widthTriangles);
     expect(savedProjects.first.completedPlates.length, 1);
     expect(savedProjects.first.assemblyStepIndex, 7);
   });

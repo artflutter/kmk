@@ -4,7 +4,9 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:uuid/uuid.dart';
+import '../data/makerworld_asset_loader.dart';
 import '../engine/kumiko_grid.dart';
+import '../engine/makerworld_automator.dart';
 import '../engine/panel_calculator.dart';
 import '../engine/threemf_exporter.dart';
 import '../models/kumiko_project.dart';
@@ -882,22 +884,30 @@ class KumikoController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Compiles a 100% authentic Bambu Studio `.3mf` directly from Paper View's
+  /// official MakerWorld #1614814 templates (`180by180_v1.3mf` / `250by250_v1.3mf`
+  /// + `Inserts.3mf`) using exact 21-plate manual splitting, selection, quantity,
+  /// wall-hanger unsuppression, and real `#1`-`#40` insert meshes.
+  Future<ThreeMfExportResult> compileOfficialThreeMf({
+    required ThreeMfExportOptions options,
+  }) async {
+    final frameBytes = _makerWorldBytes ??
+        await MakerWorldAssetLoader.loadFrameTemplate(_project.config);
+    final insertsBytes = await MakerWorldAssetLoader.loadInsertsTemplate();
+    return MakerWorldAutomator.compile(
+      project: _project,
+      frameTemplateBytes: frameBytes,
+      insertsTemplateBytes: insertsBytes,
+      options: options,
+    );
+  }
+
   Future<({ThreeMfExportResult result, String? savedLocation})> exportThreeMf({
     required ThreeMfExportOptions options,
     bool mergeWithMakerWorld = false,
+    ThreeMfExportResult? precompiled,
   }) async {
-    final ThreeMfExportResult res;
-    if (mergeWithMakerWorld && _makerWorldBytes != null) {
-      res = BambuThreeMfExporter.mergeInsertsIntoMakerWorldThreeMf(
-        makerWorldBytes: _makerWorldBytes!,
-        project: _project,
-      );
-    } else {
-      res = BambuThreeMfExporter.exportProject(
-        project: _project,
-        options: options,
-      );
-    }
+    final res = precompiled ?? await compileOfficialThreeMf(options: options);
     final safeName = _project.name
         .replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_')
         .replaceAll(RegExp(r'_+'), '_');

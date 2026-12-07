@@ -64,6 +64,11 @@ flutter:
   # the material Icons class.
   uses-material-design: true
 
+  assets:
+    - assets/makerworld/180by180_v1.3mf
+    - assets/makerworld/250by250_v1.3mf
+    - assets/makerworld/Inserts.3mf
+
   # To add assets to your application, add an assets section, like this:
   # assets:
   #   - images/a_dot_burr.jpeg

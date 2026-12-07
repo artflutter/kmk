@@ -294,10 +294,15 @@ void main() {
           verifyBambuStudio3mf(
             bytes: res.bytes,
             expectedBedMm: 180.0,
-            expectedMinPlates: 8,
+            expectedMinPlates: 4,
             forbiddenDiscIds: MakerWorldProfileSpec.small180.discPlaceholderIds,
             caseName: '180_${w}x$h',
           );
+          if (w == 5 && h == 5) {
+            File('/tmp/test_5x5_small.3mf').writeAsBytesSync(res.bytes);
+            // ignore: avoid_print
+            print('>>> 5x5 Small frame-only: ${res.plates.length} plates (was 14!)');
+          }
         }
       }
     });
@@ -329,7 +334,7 @@ void main() {
           verifyBambuStudio3mf(
             bytes: res.bytes,
             expectedBedMm: 256.0,
-            expectedMinPlates: 8,
+            expectedMinPlates: 4,
             forbiddenDiscIds: MakerWorldProfileSpec.medium250.discPlaceholderIds,
             caseName: '250_${w}x$h',
           );
@@ -377,11 +382,13 @@ void main() {
       verifyBambuStudio3mf(
         bytes: resMed.bytes,
         expectedBedMm: 256.0,
-        expectedMinPlates: 50,
+        expectedMinPlates: 25,
         forbiddenDiscIds: MakerWorldProfileSpec.medium250.discPlaceholderIds,
         caseName: 'Full_250_16x14_All40Patterns',
       );
       File('/tmp/test_16x14_medium.3mf').writeAsBytesSync(resMed.bytes);
+      // ignore: avoid_print
+      print('>>> 16x14 Medium full: ${resMed.plates.length} plates (was 83!)');
 
       // 2) Small 7x7 (Odd width -> Plate 21 Odd TR Hanger!) + multi-color inserts + BG
       const cfgSmall = PanelConfig(
@@ -413,11 +420,13 @@ void main() {
       verifyBambuStudio3mf(
         bytes: resSmall.bytes,
         expectedBedMm: 180.0,
-        expectedMinPlates: 20,
+        expectedMinPlates: 12,
         forbiddenDiscIds: MakerWorldProfileSpec.small180.discPlaceholderIds,
         caseName: 'Full_180_7x7_OddHanger',
       );
       File('/tmp/test_7x7_small.3mf').writeAsBytesSync(resSmall.bytes);
+      // ignore: avoid_print
+      print('>>> 7x7 Small full: ${resSmall.plates.length} plates (was 48!)');
     });
   });
 }

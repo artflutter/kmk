@@ -101,26 +101,32 @@ void main() {
       reason: '$label front schema width should stay compact around panel',
     );
 
-    // Verify distinct per-part highlight colors & exact L-corner polygon hit-testing
+    // Verify every single piece carries a real projected CAD mesh Path!
+    for (final p in plan.pieces) {
+      expect(p.meshTriCount, greaterThan(0), reason: '$label ${p.id} empty mesh');
+    }
+
+    // Verify distinct per-part highlight colors & exact real CAD mesh hit-testing
     final distinctColors = frontOuter.map((p) => p.highlightColor).toSet();
     expect(distinctColors.length, greaterThanOrEqualTo(4), reason: label);
 
-    final tlCorner = frontOuter
+    final tlBorder = frontOuter
         .where((p) =>
-            p.role == BlowoutPartRole.cornerFrame &&
-            p.side == BlowoutSide.topLeft &&
-            p.polygonMm.length == 6)
+            p.role == BlowoutPartRole.cornerBorder &&
+            p.side == BlowoutSide.topLeft)
         .firstOrNull;
-    if (tlCorner != null) {
+    if (tlBorder != null) {
       expect(
-        tlCorner.containsPointMm(tlCorner.labelAnchorMm),
+        tlBorder.containsPointMm(tlBorder.labelAnchorMm, toleranceMm: 2.0),
         isTrue,
-        reason: '$label TL L-corner should hit its arm anchor',
+        reason: '$label TL real CAD corner border should hit its solid arm',
       );
       expect(
-        tlCorner.containsPointMm(const Offset(18, 18)),
+        tlBorder.containsPointMm(
+          Offset(tlBorder.assembledBoundsMm.right - 8, tlBorder.assembledBoundsMm.bottom - 8),
+        ),
         isFalse,
-        reason: '$label TL L-corner must NOT capture interior panel space',
+        reason: '$label TL real CAD L-border must NOT capture hollow interior space',
       );
     }
   }

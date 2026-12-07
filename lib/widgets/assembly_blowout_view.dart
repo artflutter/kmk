@@ -2,7 +2,6 @@ import 'dart:math' as math;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import '../engine/assembly_blowout_builder.dart';
-import '../engine/mesh_builder.dart';
 import '../engine/panel_calculator.dart';
 import 'plate_minimap_painter.dart';
 
@@ -152,9 +151,9 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
     final ptMm = _childToSceneMm(childPos, canvasSize);
     final ordered = _paintOrder(_visiblePieces);
     final effectivePxPerMm = vp.scale * _currentZoom;
-    final slopMm = (6.0 / math.max(0.25, effectivePxPerMm)).clamp(1.2, 8.0);
+    final slopMm = (6.5 / math.max(0.25, effectivePxPerMm)).clamp(1.5, 7.5);
 
-    // Reverse paint order so topmost visible pieces (e.g. seams on top of inner) win!
+    // Reverse paint order so topmost visible real CAD meshes win!
     for (var i = ordered.length - 1; i >= 0; i--) {
       final p = ordered[i];
       if (p.containsPointMm(ptMm, toleranceMm: 0.0)) return p;
@@ -1009,21 +1008,37 @@ class _AssemblySchemaPainter extends CustomPainter {
       );
     }
 
-    // 3. Draw every individual color-coded part (focused piece painted last!)
+    // 3. Draw every REAL 1:1 mm CAD piece shape directly in panel mm space!
     final focusedPieces = <BlowoutPiece>[];
+    final mmPerScreenPx = 1.0 / math.max(0.15, scale * math.max(0.7, zoom));
+
+    canvas.save();
+    canvas.translate(ox, oy);
+    canvas.scale(scale, scale);
+
     for (final piece in visiblePieces) {
       if (piece.id == hoveredId || piece.id == pinnedId) {
         focusedPieces.add(piece);
       } else {
-        _drawPiece(
+        _drawRealCadPieceMm(
           canvas,
           piece,
           isFocus: false,
-          invZoom: invZoom,
-          labelInvScale: labelInvScale,
+          mmPerScreenPx: mmPerScreenPx,
         );
       }
     }
+
+    for (final piece in focusedPieces) {
+      _drawRealCadPieceMm(
+        canvas,
+        piece,
+        isFocus: true,
+        mmPerScreenPx: mmPerScreenPx,
+      );
+    }
+
+    canvas.restore();
 
     // Optional red super-glue dots along horizontal row seams (Step 3 front views)
     final showGlueHere = showGluePoints &&
@@ -1047,272 +1062,92 @@ class _AssemblySchemaPainter extends CustomPainter {
       }
     }
 
-    for (final piece in focusedPieces) {
-      _drawPiece(
+    // 4. Draw crisp scale-compensated `P#` badges on solid material of each piece
+    final hasAnyFocus = hoveredId != null || pinnedId != null;
+    for (final piece in visiblePieces) {
+      final isFocus = piece.id == hoveredId || piece.id == pinnedId;
+      if (isFocus) continue;
+      _drawPieceBadge(
         canvas,
         piece,
+        col: piece.highlightColor,
+        isFocus: false,
+        dimFactor: hasAnyFocus ? 0.32 : 1.0,
+        invZoom: invZoom,
+        labelInvScale: labelInvScale,
+      );
+    }
+    for (final piece in focusedPieces) {
+      _drawPieceBadge(
+        canvas,
+        piece,
+        col: piece.highlightColor,
         isFocus: true,
+        dimFactor: 1.0,
         invZoom: invZoom,
         labelInvScale: labelInvScale,
       );
     }
   }
 
-  void _drawPiece(
+  void _drawRealCadPieceMm(
     Canvas canvas,
     BlowoutPiece piece, {
     required bool isFocus,
-    required double invZoom,
-    required double labelInvScale,
+    required double mmPerScreenPx,
   }) {
     final hasAnyFocus = hoveredId != null || pinnedId != null;
     final col = piece.highlightColor;
-    final dimFactor = (!hasAnyFocus || isFocus) ? 1.0 : 0.35;
+    final dimFactor = (!hasAnyFocus || isFocus) ? 1.0 : 0.24;
+    final path = piece.meshPathMm;
 
-    switch (piece.shape) {
-      case BlowoutPieceShape.polygon:
-        _drawPolygonPiece(
-          canvas,
-          piece,
-          col: col,
-          isFocus: isFocus,
-          dimFactor: dimFactor,
-          invZoom: invZoom,
-        );
-      case BlowoutPieceShape.seamRibbon:
-        _drawSeamRibbonPiece(
-          canvas,
-          piece,
-          col: col,
-          isFocus: isFocus,
-          dimFactor: dimFactor,
-          invZoom: invZoom,
-        );
-      case BlowoutPieceShape.meshPart:
-        _drawMeshPartPiece(
-          canvas,
-          piece,
-          col: col,
-          isFocus: isFocus,
-          dimFactor: dimFactor,
-          invZoom: invZoom,
-        );
-    }
-
-    // Compact color-coded badge (`P#` or `TL · P#`)
-    _drawPieceBadge(
-      canvas,
-      piece,
-      col: col,
-      isFocus: isFocus,
-      dimFactor: dimFactor,
-      invZoom: invZoom,
-      labelInvScale: labelInvScale,
-    );
-  }
-
-  void _drawPolygonPiece(
-    Canvas canvas,
-    BlowoutPiece piece, {
-    required Color col,
-    required bool isFocus,
-    required double dimFactor,
-    required double invZoom,
-  }) {
-    if (piece.polygonMm.length < 3) return;
-    final path = Path();
-    final first = _toPx(piece.polygonMm.first);
-    path.moveTo(first.dx, first.dy);
-    for (var i = 1; i < piece.polygonMm.length; i++) {
-      final pt = _toPx(piece.polygonMm[i]);
-      path.lineTo(pt.dx, pt.dy);
-    }
-    path.close();
-
-    // Soft glow behind focused piece
+    // Luminous halo glow behind focused real CAD piece
     if (isFocus) {
       canvas.drawPath(
         path,
         Paint()
-          ..color = col.withValues(alpha: 0.45)
+          ..color = col.withValues(alpha: 0.65)
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 7.0 * invZoom
-          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 5),
-      );
-    }
-
-    // Translucent tinted body so underlying Kumiko triangular grid stays visible
-    final fillAlpha = piece.layer == AssemblyLayer.inner
-        ? (isFocus ? 0.46 : 0.28 * dimFactor)
-        : (isFocus ? 0.62 : 0.38 * dimFactor);
-    canvas.drawPath(
-      path,
-      Paint()
-        ..color = col.withValues(alpha: fillAlpha)
-        ..style = PaintingStyle.fill
-        ..isAntiAlias = true,
-    );
-
-    // Subtle colored triangular grid accent inside inner subpanels
-    if (piece.layer == AssemblyLayer.inner) {
-      canvas.save();
-      canvas.clipPath(path);
-      final accentTri = Path();
-      final slotBounds = piece.assembledBoundsMm;
-      for (final cell in plan.grid.cells) {
-        if (!slotBounds.overlaps(cell.bounds)) continue;
-        final v0 = _toPx(cell.outlineVertices[0]);
-        final v1 = _toPx(cell.outlineVertices[1]);
-        final v2 = _toPx(cell.outlineVertices[2]);
-        accentTri
-          ..moveTo(v0.dx, v0.dy)
-          ..lineTo(v1.dx, v1.dy)
-          ..lineTo(v2.dx, v2.dy)
-          ..close();
-      }
-      canvas.drawPath(
-        accentTri,
-        Paint()
-          ..color = col.withValues(alpha: isFocus ? 0.55 : 0.28 * dimFactor)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 0.9 * invZoom,
-      );
-      canvas.restore();
-    }
-
-    // Crisp colored outline
-    canvas.drawPath(
-      path,
-      Paint()
-        ..color = isFocus
-            ? Colors.white.withValues(alpha: 0.96)
-            : col.withValues(alpha: 0.92 * dimFactor)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = (isFocus ? 2.6 : 1.7) * invZoom
-        ..strokeJoin = StrokeJoin.round
-        ..isAntiAlias = true,
-    );
-  }
-
-  void _drawSeamRibbonPiece(
-    Canvas canvas,
-    BlowoutPiece piece, {
-    required Color col,
-    required bool isFocus,
-    required double dimFactor,
-    required double invZoom,
-  }) {
-    if (piece.polylineMm.length < 2) return;
-    final path = Path();
-    final first = _toPx(piece.polylineMm.first);
-    path.moveTo(first.dx, first.dy);
-    for (var i = 1; i < piece.polylineMm.length; i++) {
-      final pt = _toPx(piece.polylineMm[i]);
-      path.lineTo(pt.dx, pt.dy);
-    }
-
-    final strokePx = math.max(4.5 * invZoom, piece.ribbonWidthMm * scale);
-
-    if (isFocus) {
-      canvas.drawPath(
-        path,
-        Paint()
-          ..color = col.withValues(alpha: 0.55)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = strokePx + 6.0 * invZoom
-          ..strokeCap = StrokeCap.round
+          ..strokeWidth = 5.5 * mmPerScreenPx
           ..strokeJoin = StrokeJoin.round
-          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 5),
+          ..maskFilter = MaskFilter.blur(BlurStyle.normal, 4.0 * mmPerScreenPx),
       );
     }
 
-    // Dark outline casing so seam pops cleanly over subpanels
+    // Crisp dark casing underneath so interlocking adjacent CAD teeth & seams
+    // separate cleanly instead of bleeding together!
     canvas.drawPath(
       path,
       Paint()
-        ..color = const Color(0xFF141211).withValues(alpha: 0.92 * dimFactor)
+        ..color = const Color(0xFF141211).withValues(
+          alpha: isFocus ? 0.95 : 0.78 * dimFactor,
+        )
         ..style = PaintingStyle.stroke
-        ..strokeWidth = strokePx + 2.6 * invZoom
-        ..strokeCap = StrokeCap.round
+        ..strokeWidth = (isFocus ? 2.4 : 1.6) * mmPerScreenPx
         ..strokeJoin = StrokeJoin.round
         ..isAntiAlias = true,
     );
 
-    // Vibrant colored seam strip
+    // Real 3D CAD solid fill highlighted in this piece's own distinct color!
     canvas.drawPath(
       path,
       Paint()
         ..color = col.withValues(alpha: isFocus ? 1.0 : 0.90 * dimFactor)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = strokePx
-        ..strokeCap = StrokeCap.round
-        ..strokeJoin = StrokeJoin.round
+        ..style = PaintingStyle.fill
         ..isAntiAlias = true,
     );
 
-    // Crisp bright center highlight when focused
-    if (isFocus) {
-      canvas.drawPath(
-        path,
-        Paint()
-          ..color = Colors.white.withValues(alpha: 0.85)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = math.max(1.2 * invZoom, strokePx * 0.25)
-          ..strokeCap = StrokeCap.round
-          ..strokeJoin = StrokeJoin.round,
-      );
-    }
-  }
-
-  void _drawMeshPartPiece(
-    Canvas canvas,
-    BlowoutPiece piece, {
-    required Color col,
-    required bool isFocus,
-    required double dimFactor,
-    required double invZoom,
-  }) {
-    final rectPx = _rectToPx(piece.assembledBoundsMm);
-    final rrect = RRect.fromRectAndRadius(rectPx, Radius.circular(5 * invZoom));
-
-    if (isFocus) {
-      canvas.drawRRect(
-        rrect,
-        Paint()
-          ..color = col.withValues(alpha: 0.4)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 6.0 * invZoom
-          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 5),
-      );
-    }
-
-    canvas.drawRRect(
-      rrect,
+    // Subtle crisp bevel edge (or bright white outline when hovered/pinned)
+    canvas.drawPath(
+      path,
       Paint()
-        ..color = col.withValues(alpha: isFocus ? 0.26 : 0.14 * dimFactor),
-    );
-
-    final mesh = plan.meshes[piece.meshKey];
-    if (mesh != null && !mesh.isEmpty) {
-      _drawMeshSilhouette(
-        canvas: canvas,
-        mesh: mesh,
-        componentIndex: piece.componentIndex,
-        targetRectPx: rectPx.deflate(math.min(4.0 * invZoom, rectPx.shortestSide * 0.14)),
-        fillColor: col.withValues(alpha: isFocus ? 0.96 : 0.82 * dimFactor),
-        strokeColor: Colors.white.withValues(alpha: isFocus ? 0.7 : 0.18 * dimFactor),
-        invZoom: invZoom,
-      );
-    }
-
-    canvas.drawRRect(
-      rrect,
-      Paint()
-        ..color = isFocus
-            ? Colors.white.withValues(alpha: 0.95)
-            : col.withValues(alpha: 0.85 * dimFactor)
+        ..color = Colors.white.withValues(
+          alpha: isFocus ? 0.85 : 0.16 * dimFactor,
+        )
         ..style = PaintingStyle.stroke
-        ..strokeWidth = (isFocus ? 2.2 : 1.3) * invZoom,
+        ..strokeWidth = (isFocus ? 1.1 : 0.55) * mmPerScreenPx
+        ..strokeJoin = StrokeJoin.round
+        ..isAntiAlias = true,
     );
   }
 
@@ -1329,23 +1164,19 @@ class _AssemblySchemaPainter extends CustomPainter {
     final widthZoomPx = rectPx.width * zoom;
     final heightZoomPx = rectPx.height * zoom;
     final effectiveSizePx = math.max(widthZoomPx, heightZoomPx);
-    if (!isFocus && effectiveSizePx < 24) return;
+    if (!isFocus && effectiveSizePx < 22) return;
 
     final isNarrowVertical = heightZoomPx > widthZoomPx * 1.45 && widthZoomPx < 74;
     final showFullLabel = isFocus ||
         (!isNarrowVertical &&
             ((piece.layer == AssemblyLayer.inner && widthZoomPx >= 64) ||
-                (piece.shape == BlowoutPieceShape.polygon &&
-                    widthZoomPx >= 86 &&
-                    heightZoomPx >= 18) ||
-                (piece.shape == BlowoutPieceShape.meshPart &&
-                    widthZoomPx >= 78)));
+                (widthZoomPx >= 110 && heightZoomPx >= 26)));
 
     final text = showFullLabel
         ? '${piece.shortLabel} · ${piece.plateBadge}'
         : piece.plateBadge;
 
-    final fontSize = (isFocus ? 10.0 : 8.8) * labelInvScale;
+    final fontSize = (isFocus ? 10.0 : 8.5) * labelInvScale;
     final tp = TextPainter(
       text: TextSpan(
         text: text,
@@ -1358,10 +1189,10 @@ class _AssemblySchemaPainter extends CustomPainter {
       textDirection: TextDirection.ltr,
     )..layout();
 
-    final padX = 5.5 * labelInvScale;
-    final padY = 2.2 * labelInvScale;
-    final dotR = 2.6 * labelInvScale;
-    final dotGap = isFocus ? 0.0 : (dotR * 2 + 3.5 * labelInvScale);
+    final padX = 5.0 * labelInvScale;
+    final padY = 2.0 * labelInvScale;
+    final dotR = 2.5 * labelInvScale;
+    final dotGap = isFocus ? 0.0 : (dotR * 2 + 3.2 * labelInvScale);
     final pillW = tp.width + padX * 2 + dotGap;
     final pillH = tp.height + padY * 2;
     final centerPx = _toPx(piece.labelAnchorMm);
@@ -1372,7 +1203,7 @@ class _AssemblySchemaPainter extends CustomPainter {
     );
     final rrect = RRect.fromRectAndRadius(
       pillRect,
-      Radius.circular(4.5 * labelInvScale),
+      Radius.circular(4.2 * labelInvScale),
     );
 
     canvas.drawRRect(
@@ -1380,13 +1211,13 @@ class _AssemblySchemaPainter extends CustomPainter {
       Paint()
         ..color = isFocus
             ? col
-            : const Color(0xFF141211).withValues(alpha: 0.88 * dimFactor),
+            : const Color(0xFF141211).withValues(alpha: 0.90 * dimFactor),
     );
     canvas.drawRRect(
       rrect,
       Paint()
         ..color = (isFocus ? Colors.white : col)
-            .withValues(alpha: isFocus ? 0.95 : 0.82 * dimFactor)
+            .withValues(alpha: isFocus ? 0.95 : 0.85 * dimFactor)
         ..style = PaintingStyle.stroke
         ..strokeWidth = 1.0 * invZoom,
     );
@@ -1405,110 +1236,6 @@ class _AssemblySchemaPainter extends CustomPainter {
         pillRect.left + padX + dotGap,
         pillRect.top + padY,
       ),
-    );
-  }
-
-  void _drawMeshSilhouette({
-    required Canvas canvas,
-    required Mesh3D mesh,
-    required int? componentIndex,
-    required Rect targetRectPx,
-    required Color fillColor,
-    required Color strokeColor,
-    required double invZoom,
-  }) {
-    if (targetRectPx.width <= 3 || targetRectPx.height <= 3) return;
-
-    var startTri = 0;
-    var endTri = mesh.triangles.length;
-    var minX = -mesh.widthMm * 0.5;
-    var maxX = mesh.widthMm * 0.5;
-    var minY = -mesh.depthMm * 0.5;
-    var maxY = mesh.depthMm * 0.5;
-
-    if (componentIndex != null && mesh.componentSlices.length > 1) {
-      final slice = mesh.componentSlices
-          .where((s) => s.componentIndex == componentIndex)
-          .firstOrNull;
-      if (slice != null) {
-        startTri = slice.triStart.clamp(0, mesh.triangles.length);
-        endTri = (slice.triStart + slice.triCount)
-            .clamp(startTri, mesh.triangles.length);
-        minX = slice.minX;
-        maxX = slice.maxX;
-        minY = slice.minY;
-        maxY = slice.maxY;
-      }
-    }
-
-    final srcW = math.max(1e-3, maxX - minX);
-    final srcH = math.max(1e-3, maxY - minY);
-    final srcCx = (minX + maxX) * 0.5;
-    final srcCy = (minY + maxY) * 0.5;
-
-    final sNoRot =
-        math.min(targetRectPx.width / srcW, targetRectPx.height / srcH);
-    final sRot90 =
-        math.min(targetRectPx.width / srcH, targetRectPx.height / srcW);
-    final rotate90 = sRot90 > sNoRot * 1.18;
-    final fitScale = rotate90 ? sRot90 : sNoRot;
-
-    final path = Path();
-    final verts = mesh.vertices;
-    final dstCx = targetRectPx.center.dx;
-    final dstCy = targetRectPx.center.dy;
-
-    Offset mapPt(Vec3 v) {
-      final lx = v.x - srcCx;
-      final ly = v.y - srcCy;
-      if (rotate90) {
-        return Offset(dstCx - ly * fitScale, dstCy - lx * fitScale);
-      }
-      return Offset(dstCx + lx * fitScale, dstCy - ly * fitScale);
-    }
-
-    for (var i = startTri; i < endTri; i++) {
-      final t = mesh.triangles[i];
-      final a = verts[t.v1];
-      final b = verts[t.v2];
-      final c = verts[t.v3];
-      final ux = b.x - a.x;
-      final uy = b.y - a.y;
-      final uz = b.z - a.z;
-      final vx = c.x - a.x;
-      final vy = c.y - a.y;
-      final vz = c.z - a.z;
-      final nx = uy * vz - uz * vy;
-      final ny = uz * vx - ux * vz;
-      final nz = ux * vy - uy * vx;
-      if (nz <= 1e-6) continue;
-      final nLenSq = nx * nx + ny * ny + nz * nz;
-      if (nz * nz < 0.15 * nLenSq) continue;
-
-      final pa = mapPt(a);
-      final pb = mapPt(b);
-      final pc = mapPt(c);
-      path
-        ..moveTo(pa.dx, pa.dy)
-        ..lineTo(pb.dx, pb.dy)
-        ..lineTo(pc.dx, pc.dy)
-        ..close();
-    }
-
-    canvas.drawPath(
-      path,
-      Paint()
-        ..color = fillColor
-        ..style = PaintingStyle.fill
-        ..isAntiAlias = true,
-    );
-    canvas.drawPath(
-      path,
-      Paint()
-        ..color = strokeColor
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 0.45 * invZoom
-        ..isAntiAlias = true,
     );
   }
 

@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui';
 import '../data/kumiko_palette.dart';
 import '../data/kumiko_patterns.dart';
@@ -495,6 +496,255 @@ class _Projected2DMesh {
     }
     return topLeftMm + bestPt;
   }
+
+  /// Extracts evenly spaced representative sample points along the solid
+  /// triangles of this mesh (used to snap seam covers onto exact inter-piece
+  /// structural joints with sub-millimeter precision).
+  List<Offset> sampleSolidPoints({double stepMm = 4.5, int maxPoints = 96}) {
+    final pts = <Offset>[];
+    final seen = <int>{};
+    void addPt(double x, double y) {
+      final qx = (x / stepMm).round();
+      final qy = (y / stepMm).round();
+      final key = (qx + 2000) * 4000 + (qy + 2000);
+      if (seen.add(key)) pts.add(Offset(x, y));
+    }
+
+    for (var i = 0; i + 2 < triPts.length; i += 3) {
+      final a = triPts[i];
+      final b = triPts[i + 1];
+      final c = triPts[i + 2];
+      addPt((a.dx + b.dx + c.dx) / 3.0, (a.dy + b.dy + c.dy) / 3.0);
+      for (final edge in [(a, b), (b, c), (c, a)]) {
+        final p0 = edge.$1;
+        final p1 = edge.$2;
+        final d = (p1 - p0).distance;
+        final steps = math.max(1, (d / stepMm).ceil());
+        for (var s = 0; s <= steps; s++) {
+          final t = s / steps;
+          addPt(p0.dx + (p1.dx - p0.dx) * t, p0.dy + (p1.dy - p0.dy) * t);
+        }
+      }
+    }
+
+    if (pts.length <= maxPoints) return pts;
+    final stride = pts.length / maxPoints;
+    return [
+      for (var i = 0; i < maxPoints; i++) pts[(i * stride).floor()],
+    ];
+  }
+}
+
+/// 2mm-resolution raster map of all placed 12mm structural lattice pieces
+/// (`Inner` subpanels + `Outer Frame` structural frames).
+///
+/// Any cell touched by >= 2 distinct structural 12mm pieces (within ±2mm) is a
+/// **true physical seam joint**. Placing each 6mm Seam Cover mesh by matching
+/// its real vertices against uncovered joint cells snaps every seam onto its
+/// exact Kumiko zigzag groove with exact rotation & mirror phase.
+class _SeamJointGrid {
+  final double originX;
+  final double originY;
+  final double cellMm;
+  final int width;
+  final int height;
+  final Int16List firstPieceId;
+  final Uint8List isJoint;
+  final Uint8List isStrut;
+  final Uint8List isSeamCovered;
+
+  _SeamJointGrid._({
+    required this.originX,
+    required this.originY,
+    required this.cellMm,
+    required this.width,
+    required this.height,
+    required this.firstPieceId,
+    required this.isJoint,
+    required this.isStrut,
+    required this.isSeamCovered,
+  });
+
+  factory _SeamJointGrid.fromBounds({
+    required double minX,
+    required double minY,
+    required double maxX,
+    required double maxY,
+    double cellMm = 2.0,
+  }) {
+    final ox = minX - 6.0;
+    final oy = minY - 6.0;
+    final w = ((maxX + 6.0 - ox) / cellMm).ceil() + 1;
+    final h = ((maxY + 6.0 - oy) / cellMm).ceil() + 1;
+    final len = w * h;
+    final first = Int16List(len)..fillRange(0, len, -1);
+    return _SeamJointGrid._(
+      originX: ox,
+      originY: oy,
+      cellMm: cellMm,
+      width: w,
+      height: h,
+      firstPieceId: first,
+      isJoint: Uint8List(len),
+      isStrut: Uint8List(len),
+      isSeamCovered: Uint8List(len),
+    );
+  }
+
+  void addStructuralPiece(
+    int pieceId,
+    _Projected2DMesh mesh,
+    Offset topLeftMm,
+  ) {
+    final ox = topLeftMm.dx;
+    final oy = topLeftMm.dy;
+    final triPts = mesh.triPts;
+
+    void stampPoint(double x, double y) {
+      final gx = ((x - originX) / cellMm).round();
+      final gy = ((y - originY) / cellMm).round();
+      if (gx < 0 || gy < 0 || gx >= width || gy >= height) return;
+      isStrut[gy * width + gx] = 1;
+      for (var dy = -1; dy <= 1; dy++) {
+        final ny = gy + dy;
+        if (ny < 0 || ny >= height) continue;
+        final rowOff = ny * width;
+        for (var dx = -1; dx <= 1; dx++) {
+          final nx = gx + dx;
+          if (nx < 0 || nx >= width) continue;
+          final idx = rowOff + nx;
+          final existing = firstPieceId[idx];
+          if (existing == -1) {
+            firstPieceId[idx] = pieceId;
+          } else if (existing != pieceId) {
+            isJoint[idx] = 1;
+          }
+        }
+      }
+    }
+
+    for (var i = 0; i + 2 < triPts.length; i += 3) {
+      final a = triPts[i];
+      final b = triPts[i + 1];
+      final c = triPts[i + 2];
+      stampPoint(
+        ox + (a.dx + b.dx + c.dx) / 3.0,
+        oy + (a.dy + b.dy + c.dy) / 3.0,
+      );
+      for (final edge in [(a, b), (b, c), (c, a)]) {
+        final p0 = edge.$1;
+        final p1 = edge.$2;
+        final d = (p1 - p0).distance;
+        final steps = math.max(1, (d / cellMm).ceil());
+        for (var s = 0; s <= steps; s++) {
+          final t = s / steps;
+          stampPoint(
+            ox + p0.dx + (p1.dx - p0.dx) * t,
+            oy + p0.dy + (p1.dy - p0.dy) * t,
+          );
+        }
+      }
+    }
+  }
+
+  /// Scores a candidate seam placement `(samples + topLeftMm)` against
+  /// uncovered physical inter-piece joints and Kumiko struts.
+  /// Returns both total score and fraction of samples landing on UNCOVERED
+  /// real inter-piece joints so genuine joints always beat single-piece struts.
+  ({double score, double uncoveredJointRatio, double anyJointRatio})
+      evaluatePlacement(List<Offset> samples, Offset topLeftMm) {
+    var score = 0.0;
+    var uncoveredJointHits = 0;
+    var anyJointHits = 0;
+    final ox = topLeftMm.dx;
+    final oy = topLeftMm.dy;
+    for (final s in samples) {
+      final gx = ((ox + s.dx - originX) / cellMm).round();
+      final gy = ((oy + s.dy - originY) / cellMm).round();
+      if (gx < 0 || gy < 0 || gx >= width || gy >= height) {
+        score -= 18.0;
+        continue;
+      }
+      final idx = gy * width + gx;
+      if (isJoint[idx] == 1) {
+        anyJointHits++;
+        if (isSeamCovered[idx] == 0) {
+          uncoveredJointHits++;
+          score += 16.0;
+        } else {
+          score += 0.5;
+        }
+      } else if (isStrut[idx] == 1) {
+        score += isSeamCovered[idx] == 0 ? -3.0 : -8.0;
+      } else {
+        // Also check 1-cell neighbor (~2mm tolerance for strut thickness)
+        var nearStrut = false;
+        var nearJoint = false;
+        var nearCovered = false;
+        for (var dy = -1; dy <= 1 && !nearJoint; dy++) {
+          final ny = gy + dy;
+          if (ny < 0 || ny >= height) continue;
+          final rowOff = ny * width;
+          for (var dx = -1; dx <= 1; dx++) {
+            final nx = gx + dx;
+            if (nx < 0 || nx >= width) continue;
+            final nIdx = rowOff + nx;
+            if (isJoint[nIdx] == 1) {
+              nearJoint = true;
+              if (isSeamCovered[nIdx] == 1) nearCovered = true;
+              break;
+            }
+            if (isStrut[nIdx] == 1) {
+              nearStrut = true;
+              if (isSeamCovered[nIdx] == 1) nearCovered = true;
+            }
+          }
+        }
+        if (nearJoint) {
+          anyJointHits++;
+          if (!nearCovered) {
+            uncoveredJointHits++;
+            score += 12.0;
+          } else {
+            score += 0.2;
+          }
+        } else if (nearStrut) {
+          score += nearCovered ? -7.0 : -3.5;
+        } else {
+          // Sample falls in empty hollow triangle air -> strong penalty!
+          score -= 16.0;
+        }
+      }
+    }
+    final n = math.max(1, samples.length);
+    return (
+      score: score,
+      uncoveredJointRatio: uncoveredJointHits / n,
+      anyJointRatio: anyJointHits / n,
+    );
+  }
+
+  double scorePlacement(List<Offset> samples, Offset topLeftMm) =>
+      evaluatePlacement(samples, topLeftMm).score;
+
+  void markSeamCovered(List<Offset> samples, Offset topLeftMm) {
+    final ox = topLeftMm.dx;
+    final oy = topLeftMm.dy;
+    for (final s in samples) {
+      final gx = ((ox + s.dx - originX) / cellMm).round();
+      final gy = ((oy + s.dy - originY) / cellMm).round();
+      for (var dy = -1; dy <= 1; dy++) {
+        final ny = gy + dy;
+        if (ny < 0 || ny >= height) continue;
+        final rowOff = ny * width;
+        for (var dx = -1; dx <= 1; dx++) {
+          final nx = gx + dx;
+          if (nx < 0 || nx >= width) continue;
+          isSeamCovered[rowOff + nx] = 1;
+        }
+      }
+    }
+  }
 }
 
 /// Builds a 100% real-shape, 1:1 millimeter, color-coded Assembly Schema
@@ -853,6 +1103,17 @@ class AssemblyBlowoutBuilder {
 
     var pieceSeq = 0;
 
+    // Track every placed 12mm structural piece (Inner subpanels + Outer Frame
+    // structural frames) so the Seam Joint Solver can snap every 6mm seam cover
+    // directly onto its exact physical inter-piece joint!
+    final seamJointGrid = _SeamJointGrid.fromBounds(
+      minX: frameLeft,
+      minY: frameTop,
+      maxX: frameRight,
+      maxY: frameBottom,
+    );
+    var structuralIdSeq = 0;
+
     BlowoutPiece makePiece({
       required String id,
       required String title,
@@ -883,6 +1144,16 @@ class AssemblyBlowoutBuilder {
         topLeftMm,
         preferredLocal: preferredLocalLabel,
       );
+      if (rp.layer == AssemblyLayer.inner ||
+          rp.role == BlowoutPartRole.cornerFrame ||
+          rp.role == BlowoutPartRole.horizFrame ||
+          rp.role == BlowoutPartRole.vertFrame) {
+        seamJointGrid.addStructuralPiece(
+          structuralIdSeq++,
+          mesh2d,
+          topLeftMm,
+        );
+      }
       return BlowoutPiece(
         id: id,
         title: title,
@@ -1436,323 +1707,264 @@ class AssemblyBlowoutBuilder {
     );
 
     // -------------------------------------------------------------------------
-    // 4. LAYER 3: SEAM COVERS (Real 1:1 mm zigzag CAD meshes on exact joints!)
+    // 4. LAYER 3: SEAM COVERS — Exact Lattice-Snapped Seam Joint Solver!
+    //    Matches every 6mm seam cover's real CAD triangles against the exact
+    //    uncovered physical joints where 12mm subpanels & outer frames meet,
+    //    solving exact (x, y, rotation, mirror) phase automatically!
     // -------------------------------------------------------------------------
-    final vertSeams = <_RawPhysicalPart>[];
-    final horizSeams = <_RawPhysicalPart>[];
-    final edgeSeams = <_RawPhysicalPart>[];
-    final cornerSeams = <BlowoutSide, List<_RawPhysicalPart>>{};
-
-    for (final rp in seamParts) {
-      if (rp.role == BlowoutPartRole.vertSeam) {
-        vertSeams.add(rp);
-      } else if (rp.role == BlowoutPartRole.edgeSeam) {
-        edgeSeams.add(rp);
-      } else if (rp.role == BlowoutPartRole.cornerSeam) {
-        final cSide = cornerSideForPlate(rp.sourcePlateId) ?? BlowoutSide.topLeft;
-        cornerSeams.putIfAbsent(cSide, () => []).add(rp);
-      } else {
-        horizSeams.add(rp);
-      }
-    }
-
-    final uniqueStartCols =
-        calc.subpanels.map((s) => s.startTriCol).toSet().toList()..sort();
-    final uniqueStartRows =
-        calc.subpanels.map((s) => s.startTriRow).toSet().toList()..sort();
-
-    final colJointXs = <double>[
-      for (var i = 1; i < uniqueStartCols.length; i++)
-        uniqueStartCols[i] * colW,
-    ];
-    final rowJointYs = <double>[
-      for (var i = 1; i < uniqueStartRows.length; i++)
-        uniqueStartRows[i] * pitch,
-    ];
-
-    final rowSpans = <({double y0, double y1, int rowIdx})>[
-      for (var r = 0; r < uniqueStartRows.length; r++)
-        (
-          y0: uniqueStartRows[r] * pitch,
-          y1: r + 1 < uniqueStartRows.length
-              ? uniqueStartRows[r + 1] * pitch
-              : panelH,
-          rowIdx: r,
-        ),
-    ];
-    final colSpans = <({double x0, double x1, int colIdx})>[
-      for (var c = 0; c < uniqueStartCols.length; c++)
-        (
-          x0: uniqueStartCols[c] * colW,
-          x1: c + 1 < uniqueStartCols.length
-              ? uniqueStartCols[c + 1] * colW
-              : panelW,
-          colIdx: c,
-        ),
-    ];
-
     var seamColorCursor = 4;
 
-    // 4a. Vertical Zigzag Seams — route corner/side-bundled vertical seams
-    //     to their true left/right edge joints and interior seams to colJointXs!
-    final leftVertSeams = <_RawPhysicalPart>[];
-    final rightVertSeams = <_RawPhysicalPart>[];
-    final centerVertSeams = <_RawPhysicalPart>[];
+    // Sort seams cleanly so:
+    //  1) Bottom-edge trimmed horizontal seams (~28.5mm) claim bottom border joints,
+    //  2) All remaining horizontal seams claim top & interior horizontal joints,
+    //  3) Vertical zigzag seams then slot cleanly into the exact vertical gaps
+    //     between horizontal seams (e.g. [25..200] = 175mm, [225..375] = 150mm)!
+    int seamPriority(_RawPhysicalPart p) {
+      final minS = math.min(p.widthMm, p.depthMm);
+      final isVert = p.role == BlowoutPartRole.vertSeam ||
+          (minS >= 42.0 && minS <= 50.0);
+      if (isVert) return 3;
+      if (minS <= 29.0) return 0; // Trimmed bottom border horizontal seam
+      if (p.sourcePlateId == 3 || p.sourcePlateId == 5) return 1; // Top border
+      return 2; // Interior horizontal seam
+    }
 
-    final p4VertSeams = <_RawPhysicalPart>[];
-    for (final rp in vertSeams) {
-      if (rp.sourcePlateId == 3 ||
-          rp.sourcePlateId == 9 ||
-          rp.sourcePlateId == 10) {
-        leftVertSeams.add(rp);
-      } else if (rp.sourcePlateId == 5 || rp.sourcePlateId == 8) {
-        rightVertSeams.add(rp);
-      } else if (rp.sourcePlateId == 4) {
-        p4VertSeams.add(rp);
-      } else {
-        centerVertSeams.add(rp);
+    final orderedSeams = List<_RawPhysicalPart>.from(seamParts)
+      ..sort((a, b) {
+        final pa = seamPriority(a);
+        final pb = seamPriority(b);
+        if (pa != pb) return pa.compareTo(pb);
+        final spanA = math.max(a.widthMm, a.depthMm);
+        final spanB = math.max(b.widthMm, b.depthMm);
+        final c0 = spanB.compareTo(spanA);
+        if (c0 != 0) return c0;
+        final c1 = a.sourcePlateId.compareTo(b.sourcePlateId);
+        if (c1 != 0) return c1;
+        return a.itemIndex.compareTo(b.itemIndex);
+      });
+
+    // Helper: preferred panel target zone by source plate (gentle tie-breaker)
+    Offset? preferredSeamTarget(_RawPhysicalPart rp) {
+      final minS = math.min(rp.widthMm, rp.depthMm);
+      if (minS <= 29.0 && rp.sourcePlateId == 10) {
+        return Offset(panelW * 0.25, panelH - 14.0);
       }
-    }
-    // Plate 4 bundles both a center vertical seam and (when needed) a right-side vertical seam
-    for (var i = 0; i < p4VertSeams.length; i++) {
-      if (i == 0 || rightVertSeams.length >= leftVertSeams.length + 1) {
-        centerVertSeams.add(p4VertSeams[i]);
-      } else {
-        rightVertSeams.add(p4VertSeams[i]);
+      if (minS <= 29.0 && rp.sourcePlateId == 8) {
+        return Offset(panelW * 0.75, panelH - 14.0);
       }
+      return switch (rp.sourcePlateId) {
+        3 => Offset(panelW * 0.25, 14.0),
+        5 => Offset(panelW * 0.75, 14.0),
+        10 => Offset(panelW * 0.25, panelH * 0.75),
+        8 => Offset(panelW * 0.75, panelH * 0.65),
+        9 => Offset(panelW * 0.35, panelH * 0.6),
+        4 => Offset(panelW * 0.65, panelH * 0.35),
+        14 => Offset(panelW * 0.5, panelH * 0.35),
+        15 => Offset(panelW * 0.5, panelH * 0.5),
+        _ => null,
+      };
     }
 
-    void emitSideVertSeams(List<_RawPhysicalPart> list, {required bool isLeft}) {
-      if (list.isEmpty) return;
-      final edgeX = isLeft ? (colW * 0.5) : (panelW - colW * 0.5);
-      final sideName = isLeft ? 'Left' : 'Right';
-      for (var k = 0; k < list.length; k++) {
-        final rp = list[k];
-        final base = projectedFor(rp.meshKey, rp.componentIndex);
-        final rotSteps = base.width > base.height + 4.0 ? 1 : 0;
-        final m = base.transformed(rotStepsCw: rotSteps, mirrorX: false);
-        final targetCy = panelH * ((k + 0.5) / list.length);
-        final left = (edgeX - m.width * 0.5)
-            .clamp(frameLeft, math.max(frameLeft, frameRight - m.width))
-            .toDouble();
-        final top = (targetCy - m.height * 0.5)
-            .clamp(frameTop, math.max(frameTop, frameBottom - m.height))
-            .toDouble();
+    final nW = cfg.widthTriangles;
+    final nH = cfg.heightTriangles;
+    var spareSeamCount = 0;
 
-        pieces.add(makePiece(
-          id: 'seam_v_${pieceSeq++}',
-          title:
-              '$sideName Vertical Zigzag Seam${list.length > 1 ? " (${k + 1}/${list.length})" : ""}',
-          shortLabel: isLeft ? 'L-Seam' : 'R-Seam',
-          orientationHint:
-              'Snap into the $sideName vertical zigzag frame-to-subpanel seam groove.',
-          rp: rp,
-          side: isLeft ? BlowoutSide.left : BlowoutSide.right,
-          color: _colorAt(seamColorCursor++),
-          mesh2d: m,
-          topLeftMm: Offset(left, top),
-          rotStepsCw: rotSteps,
-          mirrorX: false,
-          stripIndex: k,
-          stripCount: list.length,
-        ));
-      }
-    }
-
-    emitSideVertSeams(leftVertSeams, isLeft: true);
-    emitSideVertSeams(rightVertSeams, isLeft: false);
-
-    final vJointSlots = <({double x, double y0, double y1, int cIdx, int rIdx})>[
-      for (var c = 0; c < colJointXs.length; c++)
-        for (final rs in rowSpans)
-          (x: colJointXs[c], y0: rs.y0, y1: rs.y1, cIdx: c, rIdx: rs.rowIdx),
-    ];
-    final vGrouped = <int, List<_RawPhysicalPart>>{};
-    for (var i = 0; i < centerVertSeams.length; i++) {
-      final slotIdx = vJointSlots.isNotEmpty ? i % vJointSlots.length : 0;
-      vGrouped.putIfAbsent(slotIdx, () => []).add(centerVertSeams[i]);
-    }
-    for (final entry in vGrouped.entries) {
-      final slot = vJointSlots.isNotEmpty
-          ? vJointSlots[entry.key]
-          : (
-              x: panelW * 0.5,
-              y0: 0.0,
-              y1: panelH,
-              cIdx: 0,
-              rIdx: 0,
-            );
-      final list = entry.value;
-      for (var k = 0; k < list.length; k++) {
-        final rp = list[k];
-        final base = projectedFor(rp.meshKey, rp.componentIndex);
-        final rotSteps = base.width > base.height + 4.0 ? 1 : 0;
-        final m = base.transformed(rotStepsCw: rotSteps, mirrorX: false);
-
-        final slotCenterY = list.length == 1
-            ? (slot.y0 + slot.y1) * 0.5
-            : slot.y0 + (slot.y1 - slot.y0) * ((k + 0.5) / list.length);
-        final stackShiftX = list.length > 1
-            ? (k - (list.length - 1) * 0.5) * 6.0
-            : 0.0;
-        final left = slot.x - m.width * 0.5 + stackShiftX;
-        final top = (slotCenterY - m.height * 0.5)
-            .clamp(frameTop, math.max(frameTop, frameBottom - m.height))
-            .toDouble();
-
-        pieces.add(makePiece(
-          id: 'seam_v_${pieceSeq++}',
-          title:
-              'Vertical Zigzag Seam — Joint C${slot.cIdx + 1}↔C${slot.cIdx + 2}, Row ${slot.rIdx + 1}${list.length > 1 ? " (${k + 1}/${list.length})" : ""}',
-          shortLabel: 'V-Seam',
-          orientationHint:
-              'Snap into the front vertical zigzag joint between columns ${slot.cIdx + 1} & ${slot.cIdx + 2}. Mirror-flip if teeth do not drop in cleanly.',
-          rp: rp,
-          side: BlowoutSide.interior,
-          color: _colorAt(seamColorCursor++),
-          mesh2d: m,
-          topLeftMm: Offset(left, top),
-          rotStepsCw: rotSteps,
-          mirrorX: false,
-          gridCol: slot.cIdx,
-          gridRow: slot.rIdx,
-          stripIndex: k,
-          stripCount: list.length,
-        ));
-      }
-    }
-
-    // 4b. Horizontal Zigzag Seams (real horizontal zigzag CAD meshes!)
-    final hJointSlots = <({double x0, double x1, double y, int cIdx, int rIdx})>[
-      for (var r = 0; r < rowJointYs.length; r++)
-        for (final cs in colSpans)
-          (x0: cs.x0, x1: cs.x1, y: rowJointYs[r], cIdx: cs.colIdx, rIdx: r),
-    ];
-    final hGrouped = <int, List<_RawPhysicalPart>>{};
-    for (var i = 0; i < horizSeams.length; i++) {
-      final slotIdx = hJointSlots.isNotEmpty ? i % hJointSlots.length : 0;
-      hGrouped.putIfAbsent(slotIdx, () => []).add(horizSeams[i]);
-    }
-    for (final entry in hGrouped.entries) {
-      final slot = hJointSlots.isNotEmpty
-          ? hJointSlots[entry.key]
-          : (
-              x0: 0.0,
-              x1: panelW,
-              y: panelH * 0.5,
-              cIdx: 0,
-              rIdx: 0,
-            );
-      final list = entry.value;
-      for (var k = 0; k < list.length; k++) {
-        final rp = list[k];
-        final base = projectedFor(rp.meshKey, rp.componentIndex);
-        final rotSteps = base.height > base.width + 4.0 ? 1 : 0;
-        final m = base.transformed(rotStepsCw: rotSteps, mirrorX: false);
-        final cx = slot.x0 + (slot.x1 - slot.x0) * ((k + 0.5) / list.length);
-        final left = (cx - m.width * 0.5)
-            .clamp(frameLeft, math.max(frameLeft, frameRight - m.width))
-            .toDouble();
-        final top = slot.y - m.height * 0.5;
-
-        pieces.add(makePiece(
-          id: 'seam_h_${pieceSeq++}',
-          title:
-              'Horizontal Zigzag Seam — Joint R${slot.rIdx + 1}↔R${slot.rIdx + 2}, Col ${slot.cIdx + 1}${list.length > 1 ? " (${k + 1}/${list.length})" : ""}',
-          shortLabel: 'H-Seam',
-          orientationHint:
-              'Snap into the front horizontal zigzag joint between rows ${slot.rIdx + 1} & ${slot.rIdx + 2}.',
-          rp: rp,
-          side: BlowoutSide.interior,
-          color: _colorAt(seamColorCursor++),
-          mesh2d: m,
-          topLeftMm: Offset(left, top),
-          rotStepsCw: rotSteps,
-          mirrorX: false,
-          gridCol: slot.cIdx,
-          gridRow: slot.rIdx,
-          stripIndex: k,
-          stripCount: list.length,
-        ));
-      }
-    }
-
-    // 4c. Edge Seams (along left/right outer transitions)
-    for (var i = 0; i < edgeSeams.length; i++) {
-      final rp = edgeSeams[i];
-      final onLeft = i.isEven;
+    for (final rp in orderedSeams) {
       final base = projectedFor(rp.meshKey, rp.componentIndex);
-      final rotSteps = base.width > base.height + 4.0 ? 1 : 0;
-      final m = base.transformed(rotStepsCw: rotSteps, mirrorX: false);
-      final rIdx = rowJointYs.isNotEmpty ? (i ~/ 2) % rowJointYs.length : 0;
-      final cy = rowJointYs.isNotEmpty
-          ? rowJointYs[rIdx]
-          : panelH * ((i + 1) / (edgeSeams.length + 1));
-      final left = onLeft ? frameLeft : (frameRight - m.width);
-      final top = (cy - m.height * 0.5)
-          .clamp(frameTop, math.max(frameTop, frameBottom - m.height))
-          .toDouble();
+      final prefZone = preferredSeamTarget(rp);
+      final minSpan = math.min(rp.widthMm, rp.depthMm);
+      final isVertRole = rp.role == BlowoutPartRole.vertSeam ||
+          (minSpan >= 42.0 && minSpan <= 50.0);
+
+      // Build valid dihedral orientations matching vertical vs horizontal shape
+      final orientations = <({
+        _Projected2DMesh mesh,
+        int rot,
+        bool mirrorX,
+        List<Offset> samples,
+      })>[];
+      for (final mirror in const [false, true]) {
+        for (var rot = 0; rot < 4; rot++) {
+          final cand = base.transformed(rotStepsCw: rot, mirrorX: mirror);
+          if (cand.width > (frameRight - frameLeft) + 12.0 ||
+              cand.height > (frameBottom - frameTop) + 12.0) {
+            continue;
+          }
+          // Keep vertical zigzag seams vertical and horizontal seams horizontal
+          if (isVertRole && cand.width > cand.height + 1.0) continue;
+          if (!isVertRole && cand.height > cand.width + 1.0) continue;
+          orientations.add((
+            mesh: cand,
+            rot: rot,
+            mirrorX: mirror,
+            samples: cand.sampleSolidPoints(stepMm: 4.5, maxPoints: 88),
+          ));
+        }
+      }
+      if (orientations.isEmpty) {
+        orientations.add((
+          mesh: base,
+          rot: 0,
+          mirrorX: false,
+          samples: base.sampleSolidPoints(stepMm: 4.5, maxPoints: 88),
+        ));
+      }
+
+      var bestScore = double.negativeInfinity;
+      var bestUncoveredRatio = 0.0;
+      var bestOrient = orientations.first;
+      var bestTopLeft = Offset(frameLeft, frameTop);
+
+      for (final o in orientations) {
+        final m = o.mesh;
+        final candXs = <double>{
+          frameLeft,
+          frameRight - m.width,
+          for (var c = 0; c <= nW; c++) c * colW - gridT * 0.5,
+        }.where((x) =>
+            x >= frameLeft - 5.0 && x + m.width <= frameRight + 5.0).toList();
+
+        final candYs = <double>{
+          frameTop,
+          frameBottom - m.height,
+          for (var r = 0; r <= 2 * nH; r++) r * (pitch * 0.5) - gridT * 0.5,
+          for (var r = 0; r <= 2 * nH; r++) r * (pitch * 0.5) - gridT,
+        }.where((y) =>
+            y >= frameTop - 5.0 && y + m.height <= frameBottom + 5.0).toList();
+
+        for (final x in candXs) {
+          for (final y in candYs) {
+            final tl = Offset(x, y);
+            final ev = seamJointGrid.evaluatePlacement(o.samples, tl);
+            var s = ev.score;
+            if (prefZone != null) {
+              final center = Offset(x + m.width * 0.5, y + m.height * 0.5);
+              final normDist =
+                  (center - prefZone).distance / math.max(100.0, panelW + panelH);
+              s += (1.0 - normDist) * 28.0;
+            }
+            // Prefer flush left/right alignment for horizontal border seams
+            if (!isVertRole) {
+              if ((rp.sourcePlateId == 3 || rp.sourcePlateId == 10) &&
+                  (x - frameLeft).abs() <= 4.0) {
+                s += 90.0;
+              } else if ((rp.sourcePlateId == 5 || rp.sourcePlateId == 8) &&
+                  ((x + m.width) - frameRight).abs() <= 4.0) {
+                s += 90.0;
+              }
+            }
+            if (s > bestScore) {
+              bestScore = s;
+              bestUncoveredRatio = ev.uncoveredJointRatio;
+              bestOrient = o;
+              bestTopLeft = tl;
+            }
+          }
+        }
+      }
+
+      // Fine sub-millimeter local refinement (±2mm in 1mm steps) around winner
+      var refinedTl = bestTopLeft;
+      var refinedEval =
+          seamJointGrid.evaluatePlacement(bestOrient.samples, refinedTl);
+      for (var dx = -2.0; dx <= 2.0; dx += 1.0) {
+        for (var dy = -2.0; dy <= 2.0; dy += 1.0) {
+          if (dx == 0 && dy == 0) continue;
+          final candTl = bestTopLeft + Offset(dx, dy);
+          final ev = seamJointGrid.evaluatePlacement(bestOrient.samples, candTl);
+          if (ev.score > refinedEval.score + 0.05) {
+            refinedEval = ev;
+            refinedTl = candTl;
+          }
+        }
+      }
+
+      final isSpareSeam =
+          bestUncoveredRatio < 0.58 && refinedEval.uncoveredJointRatio < 0.58;
+
+      final m = bestOrient.mesh;
+      if (isSpareSeam) {
+        // Every real inter-piece joint is already covered — place this extra
+        // bundled seam cleanly in a neat spare tray just below the outer border
+        // instead of overlapping an existing seam or crossing a solid subpanel!
+        final spareTop = outerBottom + 10.0 + spareSeamCount * (m.height + 6.0);
+        final spareLeft = outerLeft + ((outerRight - outerLeft) - m.width) * 0.5;
+        spareSeamCount++;
+        pieces.add(makePiece(
+          id: 'seam_${pieceSeq++}',
+          title: 'Extra / Spare Seam Cover',
+          shortLabel: 'Spare Seam',
+          orientationHint:
+              'Extra horizontal seam strip bundled on this MakerWorld plate (all primary panel seams are already covered). Keep as a spare!',
+          rp: rp,
+          side: BlowoutSide.bottom,
+          color: _colorAt(seamColorCursor++),
+          mesh2d: m,
+          topLeftMm: Offset(spareLeft, spareTop),
+          rotStepsCw: bestOrient.rot,
+          mirrorX: bestOrient.mirrorX,
+        ));
+        continue;
+      }
+
+      seamJointGrid.markSeamCovered(bestOrient.samples, refinedTl);
+
+      final cx = refinedTl.dx + m.width * 0.5;
+      final cy = refinedTl.dy + m.height * 0.5;
+      final isVert = m.height > m.width * 1.25;
+      final String title;
+      final String shortLabel;
+      final BlowoutSide resolvedSide;
+
+      if (isVert) {
+        if (cx < colW * 1.4) {
+          title = 'Left Vertical Zigzag Seam';
+          shortLabel = 'L-Seam';
+          resolvedSide = BlowoutSide.left;
+        } else if (cx > panelW - colW * 1.4) {
+          title = 'Right Vertical Zigzag Seam';
+          shortLabel = 'R-Seam';
+          resolvedSide = BlowoutSide.right;
+        } else {
+          title = 'Vertical Zigzag Seam';
+          shortLabel = 'V-Seam';
+          resolvedSide = BlowoutSide.interior;
+        }
+      } else {
+        if (cy < pitch * 0.9) {
+          final sideLbl = cx < panelW * 0.5 ? 'TL' : 'TR';
+          title = '$sideLbl Top Border Seam Cover';
+          shortLabel = '$sideLbl Seam';
+          resolvedSide =
+              cx < panelW * 0.5 ? BlowoutSide.topLeft : BlowoutSide.topRight;
+        } else if (cy > panelH - pitch * 0.9) {
+          final sideLbl = cx < panelW * 0.5 ? 'BL' : 'BR';
+          title = '$sideLbl Bottom Border Seam Cover';
+          shortLabel = '$sideLbl Seam';
+          resolvedSide = cx < panelW * 0.5
+              ? BlowoutSide.bottomLeft
+              : BlowoutSide.bottomRight;
+        } else {
+          title = 'Horizontal Zigzag Seam';
+          shortLabel = 'H-Seam';
+          resolvedSide = BlowoutSide.interior;
+        }
+      }
 
       pieces.add(makePiece(
-        id: 'seam_e_${pieceSeq++}',
-        title: 'Edge Seam Cover — ${onLeft ? "Left" : "Right"} Side',
-        shortLabel: 'Edge Seam',
+        id: 'seam_${pieceSeq++}',
+        title: title,
+        shortLabel: shortLabel,
         orientationHint:
-            'Snap into the ${onLeft ? "left" : "right"} outer subpanel edge seam groove.',
+            'Press directly into the matching front zigzag joint groove. Flip 180° if the teeth do not seat cleanly.',
         rp: rp,
-        side: onLeft ? BlowoutSide.left : BlowoutSide.right,
+        side: resolvedSide,
         color: _colorAt(seamColorCursor++),
         mesh2d: m,
-        topLeftMm: Offset(left, top),
-        rotStepsCw: rotSteps,
-        mirrorX: false,
-        gridRow: rIdx,
+        topLeftMm: refinedTl,
+        rotStepsCw: bestOrient.rot,
+        mirrorX: bestOrient.mirrorX,
       ));
-    }
-
-    // 4d. Corner-bundled Border Seams (along top/bottom border-to-subpanel zigzag seams)
-    for (final entry in cornerSeams.entries) {
-      final side = entry.key;
-      final list = entry.value;
-      final isLeft =
-          side == BlowoutSide.topLeft || side == BlowoutSide.bottomLeft;
-      final isTop =
-          side == BlowoutSide.topLeft || side == BlowoutSide.topRight;
-      final code = _sideCode(side);
-
-      for (var i = 0; i < list.length; i++) {
-        final rp = list[i];
-        final base = projectedFor(rp.meshKey, rp.componentIndex);
-        final rotSteps = base.height > base.width + 4.0 ? 1 : 0;
-        final m = base.transformed(rotStepsCw: rotSteps, mirrorX: false);
-        final left = isLeft ? frameLeft : (frameRight - m.width);
-        // Place along the top/bottom border-subpanel zigzag transition (offset slightly if 2 stacked)
-        final baseTop = isTop
-            ? (frameTop + pitch * 0.5 - m.height * 0.5)
-            : (frameBottom - pitch * 0.5 - m.height * 0.5);
-        final stackDy = i * (isTop ? pitch * 0.55 : -pitch * 0.55);
-        final top = (baseTop + stackDy)
-            .clamp(frameTop, math.max(frameTop, frameBottom - m.height))
-            .toDouble();
-
-        pieces.add(makePiece(
-          id: 'seam_c_${pieceSeq++}',
-          title:
-              '$code Border Seam Cover${list.length > 1 ? " (${i + 1}/${list.length})" : ""}',
-          shortLabel: '$code Seam',
-          orientationHint:
-              'Snaps cleanly into the $code border-to-subpanel front seam groove.',
-          rp: rp,
-          side: side,
-          color: _colorAt(seamColorCursor++),
-          mesh2d: m,
-          topLeftMm: Offset(left, top),
-          rotStepsCw: rotSteps,
-          mirrorX: false,
-          stripIndex: i,
-          stripCount: list.length,
-        ));
-      }
     }
 
     // -------------------------------------------------------------------------

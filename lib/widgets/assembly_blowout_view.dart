@@ -83,12 +83,12 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView>
     _allOrderedPieces = _paintOrder(widget.plan.pieces);
     _layerAnimCtrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 320),
+      duration: const Duration(milliseconds: 260),
       value: 1.0,
     );
     _layerAnim = CurvedAnimation(
       parent: _layerAnimCtrl,
-      curve: Curves.easeOutCubic,
+      curve: Curves.easeInOutCubic,
     );
     _focusAnimCtrl = AnimationController(
       vsync: this,
@@ -1184,16 +1184,15 @@ class _AssemblySchemaPainter extends CustomPainter {
       );
     }
 
-    // 3. Animated stack layers:
-    //    - Context pieces crossfade smoothly between gray and vivid color
-    //    - Entering active pieces drop cleanly into place (-9mm -> 0mm)
-    //    - Exiting pieces lift and fade out cleanly without harsh pops
+    // 3. Pure smooth crossfade between stack layers (zero sliding/displacement):
+    //    - Lower-layer pieces crossfade cleanly between vivid color and muted gray
+    //    - Entering/exiting pieces crossfade in place via opacity
     final mmPerScreenPx = 1.0 / math.max(0.15, scale * math.max(0.7, zoom));
     final t = transitionT.clamp(0.0, 1.0);
 
-    final contextDrawQueue = <({BlowoutPiece piece, double opacity, double activeWeight, double liftMm})>[];
-    final activeDrawQueue = <({BlowoutPiece piece, double opacity, double activeWeight, double liftMm, double badgeAlpha, double focusWeight})>[];
-    final focusedDrawQueue = <({BlowoutPiece piece, double opacity, double activeWeight, double liftMm, double badgeAlpha, double focusWeight})>[];
+    final contextDrawQueue = <({BlowoutPiece piece, double opacity, double activeWeight})>[];
+    final activeDrawQueue = <({BlowoutPiece piece, double opacity, double activeWeight, double badgeAlpha, double focusWeight})>[];
+    final focusedDrawQueue = <({BlowoutPiece piece, double opacity, double activeWeight, double badgeAlpha, double focusWeight})>[];
 
     for (final piece in allOrderedPieces) {
       final fromRole = _roleFor(piece, prevLayerFilter);
@@ -1204,49 +1203,41 @@ class _AssemblySchemaPainter extends CustomPainter {
 
       double opacity;
       double activeWeight;
-      double liftMm;
       double badgeAlpha;
 
       if (fromRole == toRole) {
         opacity = 1.0;
         activeWeight = toRole == _PieceStackRole.active ? 1.0 : 0.0;
-        liftMm = 0.0;
         badgeAlpha = toRole == _PieceStackRole.active ? 1.0 : 0.0;
       } else if (fromRole == _PieceStackRole.hidden &&
           toRole == _PieceStackRole.active) {
         opacity = t;
         activeWeight = 1.0;
-        liftMm = -9.0 * (1.0 - t);
-        badgeAlpha = ((t - 0.30) / 0.70).clamp(0.0, 1.0);
+        badgeAlpha = t;
       } else if (fromRole == _PieceStackRole.active &&
           toRole == _PieceStackRole.hidden) {
         opacity = 1.0 - t;
         activeWeight = 1.0;
-        liftMm = -7.0 * t;
-        badgeAlpha = (1.0 - t * 2.2).clamp(0.0, 1.0);
+        badgeAlpha = 1.0 - t;
       } else if (fromRole == _PieceStackRole.active &&
           toRole == _PieceStackRole.context) {
         opacity = 1.0;
         activeWeight = 1.0 - t;
-        liftMm = 0.0;
-        badgeAlpha = (1.0 - t * 1.8).clamp(0.0, 1.0);
+        badgeAlpha = 1.0 - t;
       } else if (fromRole == _PieceStackRole.context &&
           toRole == _PieceStackRole.active) {
         opacity = 1.0;
         activeWeight = t;
-        liftMm = 0.0;
-        badgeAlpha = ((t - 0.25) / 0.75).clamp(0.0, 1.0);
+        badgeAlpha = t;
       } else if (fromRole == _PieceStackRole.hidden &&
           toRole == _PieceStackRole.context) {
         opacity = t;
         activeWeight = 0.0;
-        liftMm = 0.0;
         badgeAlpha = 0.0;
       } else {
         // context -> hidden
         opacity = 1.0 - t;
         activeWeight = 0.0;
-        liftMm = 0.0;
         badgeAlpha = 0.0;
       }
 
@@ -1262,14 +1253,12 @@ class _AssemblySchemaPainter extends CustomPainter {
           piece: piece,
           opacity: opacity,
           activeWeight: activeWeight,
-          liftMm: liftMm,
         ));
       } else if (focusWeight > 0.01) {
         focusedDrawQueue.add((
           piece: piece,
           opacity: opacity,
           activeWeight: activeWeight,
-          liftMm: liftMm,
           badgeAlpha: badgeAlpha,
           focusWeight: focusWeight,
         ));
@@ -1278,7 +1267,6 @@ class _AssemblySchemaPainter extends CustomPainter {
           piece: piece,
           opacity: opacity,
           activeWeight: activeWeight,
-          liftMm: liftMm,
           badgeAlpha: badgeAlpha,
           focusWeight: 0.0,
         ));
@@ -1299,7 +1287,6 @@ class _AssemblySchemaPainter extends CustomPainter {
         focusWeight: 0.0,
         opacity: item.opacity,
         activeWeight: item.activeWeight,
-        liftMm: item.liftMm,
         mmPerScreenPx: mmPerScreenPx,
       );
     }
@@ -1311,7 +1298,6 @@ class _AssemblySchemaPainter extends CustomPainter {
         focusWeight: 0.0,
         opacity: item.opacity,
         activeWeight: item.activeWeight,
-        liftMm: item.liftMm,
         mmPerScreenPx: mmPerScreenPx,
       );
     }
@@ -1323,7 +1309,6 @@ class _AssemblySchemaPainter extends CustomPainter {
         focusWeight: item.focusWeight,
         opacity: item.opacity,
         activeWeight: item.activeWeight,
-        liftMm: item.liftMm,
         mmPerScreenPx: mmPerScreenPx,
       );
     }
@@ -1362,7 +1347,7 @@ class _AssemblySchemaPainter extends CustomPainter {
       }
     }
 
-    // 4. Draw crisp scale-compensated `P#` badges (smoothly fading with layers & focus)
+    // 4. Draw crisp scale-compensated `P#` badges (smoothly crossfading with layers & focus)
     final siblingBadgeDim = 1.0 - 0.35 * anyFocusWeight;
     for (final item in activeDrawQueue) {
       if (item.badgeAlpha <= 0.02) continue;
@@ -1372,7 +1357,6 @@ class _AssemblySchemaPainter extends CustomPainter {
         col: item.piece.highlightColor,
         focusWeight: 0.0,
         dimFactor: siblingBadgeDim * item.badgeAlpha,
-        liftMm: item.liftMm,
         invZoom: invZoom,
         labelInvScale: labelInvScale,
       );
@@ -1388,7 +1372,6 @@ class _AssemblySchemaPainter extends CustomPainter {
         col: item.piece.highlightColor,
         focusWeight: item.focusWeight,
         dimFactor: badgeDim,
-        liftMm: item.liftMm,
         invZoom: invZoom,
         labelInvScale: labelInvScale,
       );
@@ -1398,15 +1381,14 @@ class _AssemblySchemaPainter extends CustomPainter {
   /// Renders a CAD piece smoothly interpolated between muted grayed-out lower
   /// stack context (`activeWeight = 0.0`) and vivid active color
   /// (`activeWeight = 1.0`), with animated hover/selection highlight border
-  /// (`focusWeight`), fade (`opacity`), and stack lift (`liftMm`) while
-  /// guaranteeing ZERO internal triangle wireframe lines!
+  /// (`focusWeight`) and pure in-place crossfade (`opacity`) while guaranteeing
+  /// ZERO internal triangle wireframe lines!
   void _drawAnimatedCadPieceMm(
     Canvas canvas,
     BlowoutPiece piece, {
     required double focusWeight,
     required double opacity,
     required double activeWeight,
-    required double liftMm,
     required double mmPerScreenPx,
   }) {
     final col = piece.highlightColor;
@@ -1416,21 +1398,14 @@ class _AssemblySchemaPainter extends CustomPainter {
     final aw = activeWeight.clamp(0.0, 1.0);
 
     final needsLayer = opacity < 0.995;
-    final needsTranslate = liftMm.abs() > 0.01;
 
     if (needsLayer) {
       final pad = (4.0 + 8.0 * fw) * mmPerScreenPx;
-      final layerBounds = piece.assembledBoundsMm
-          .shift(Offset(0, liftMm))
-          .inflate(pad);
+      final layerBounds = piece.assembledBoundsMm.inflate(pad);
       canvas.saveLayer(
         layerBounds,
         Paint()..color = Colors.white.withValues(alpha: opacity.clamp(0.0, 1.0)),
       );
-    }
-    if (needsTranslate) {
-      canvas.save();
-      canvas.translate(0, liftMm);
     }
 
     // 1. Animated luminous halo glow behind focused active CAD silhouette
@@ -1493,9 +1468,6 @@ class _AssemblySchemaPainter extends CustomPainter {
         ..isAntiAlias = true,
     );
 
-    if (needsTranslate) {
-      canvas.restore();
-    }
     if (needsLayer) {
       canvas.restore();
     }
@@ -1507,7 +1479,6 @@ class _AssemblySchemaPainter extends CustomPainter {
     required Color col,
     required double focusWeight,
     required double dimFactor,
-    double liftMm = 0.0,
     required double invZoom,
     required double labelInvScale,
   }) {
@@ -1549,7 +1520,7 @@ class _AssemblySchemaPainter extends CustomPainter {
     final dotGap = (1.0 - fw) * (dotR * 2 + 3.2 * labelInvScale);
     final pillW = tp.width + padX * 2 + dotGap;
     final pillH = tp.height + padY * 2;
-    final centerPx = _toPx(piece.labelAnchorMm + Offset(0, liftMm));
+    final centerPx = _toPx(piece.labelAnchorMm);
     final pillRect = Rect.fromCenter(
       center: centerPx,
       width: pillW,

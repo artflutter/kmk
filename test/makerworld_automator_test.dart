@@ -726,4 +726,121 @@ void main() {
       }
     });
   });
+
+  group('Plate arrangement: merged "Nx" plates, Bambu 36-plate limit, LED rails', () {
+    KumikoProject smallProject(String id) {
+      const cfg = PanelConfig(
+        widthTriangles: 14,
+        heightTriangles: 13,
+        bedPreset: PrinterBedPreset.small180,
+      );
+      final grid = KumikoGrid.fromConfig(cfg);
+      return KumikoProject(
+        id: id,
+        name: 'Merge 14x13',
+        createdAt: DateTime(2026),
+        updatedAt: DateTime(2026),
+        config: cfg,
+        cells: {
+          for (var i = 0; i < grid.cells.length; i++)
+            if (!grid.cells[i].isHalf)
+              grid.cells[i].key: TriangleCellDesign(
+                patternId: i.isEven ? 'asanoha' : 'mw_35',
+                color: i % 3 == 0 ? const Color(0xFF3E6B48) : const Color(0xFFF3EFE6),
+              ),
+        },
+      );
+    }
+
+    int platesInFile(Uint8List bytes) {
+      final ms = ZipDecoder()
+          .decodeBytes(bytes)
+          .files
+          .firstWhere((f) => f.name == 'Metadata/model_settings.config');
+      return XmlDocument.parse(utf8.decode(ms.content as List<int>))
+          .findAllElements('plate')
+          .length;
+    }
+
+    test('identical plates are merged, named "Nx ..." and the .3mf opens in Bambu Studio', () {
+      final res = MakerWorldAutomator.compile(
+        project: smallProject('merge-14x13'),
+        frameTemplateBytes: bytes180,
+        insertsTemplateBytes: bytesInserts,
+      );
+      final filePlates = res.filePlates;
+
+      // Bambu Studio <= 2.9 segfaults on more than 36 plates per project.
+      for (final f in res.files) {
+        expect(platesInFile(f.bytes), lessThanOrEqualTo(kBambuMaxPlatesPerFile));
+        expect(platesInFile(f.bytes), f.plateCount);
+      }
+      expect(res.files.map((f) => f.plateCount).fold(0, (a, b) => a + b), filePlates.length);
+
+      // Repeated plates are merged and announced in the plate name.
+      expect(filePlates.any((p) => p.copies > 1), isTrue);
+      for (final p in filePlates) {
+        if (p.copies > 1) {
+          expect(p.name, startsWith('${p.copies}x '));
+        } else {
+          expect(p.name, isNot(matches(RegExp(r'^\d+x '))));
+        }
+      }
+      expect(filePlates.map((p) => p.name).toSet().length, filePlates.length);
+
+      // Every printed copy is still listed so per-part consumers see all parts.
+      expect(filePlates.fold(0, (a, p) => a + p.copies), res.plates.length);
+      expect(res.plates.fold(0, (a, p) => a + p.items.length), res.totalObjectInstances);
+      for (final p in res.plates) {
+        expect(p.copyIndex, inInclusiveRange(1, p.copies));
+      }
+
+      verifyBambuStudio3mf(
+        bytes: res.files.first.bytes,
+        expectedBedMm: 180.0,
+        expectedMinPlates: 5,
+        forbiddenDiscIds: MakerWorldProfileSpec.small180.discPlaceholderIds,
+        caseName: 'Merged_180_14x13',
+      );
+    });
+
+    test('unchecking LED rails drops every 3 mm border-background rail', () {
+      bool isRail(PlacedPlateItem it, ThreeMfExportResult r) {
+        final spid = it.sourcePlateId;
+        if (spid == null || spid >= 19) return false;
+        if (spid == 17 || spid == 18) return true;
+        final mesh = r.meshes[it.meshKey];
+        return mesh != null && (mesh.heightMm - 3.0).abs() <= 0.4;
+      }
+
+      ThreeMfExportResult build(bool leds) => MakerWorldAutomator.compile(
+            project: smallProject('led-14x13'),
+            frameTemplateBytes: bytes180,
+            insertsTemplateBytes: bytesInserts,
+            options: ThreeMfExportOptions(
+              includeLedRails: leds,
+              includeBackgroundTriangles: false,
+              includePatternInserts: false,
+            ),
+          );
+
+      final withLeds = build(true);
+      final withoutLeds = build(false);
+      final railsWith = [
+        for (final p in withLeds.plates)
+          for (final it in p.items)
+            if (isRail(it, withLeds)) it,
+      ];
+      expect(railsWith, isNotEmpty);
+      for (final p in withoutLeds.plates) {
+        for (final it in p.items) {
+          expect(isRail(it, withoutLeds), isFalse, reason: '${p.name}: ${it.displayName}');
+        }
+      }
+      expect(
+        withoutLeds.totalObjectInstances,
+        withLeds.totalObjectInstances - railsWith.length,
+      );
+    });
+  });
 }

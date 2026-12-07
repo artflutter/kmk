@@ -125,6 +125,13 @@ class BuildPlatePlan {
   final ThreeMfPrintSettings settings;
   final List<PlacedPlateItem> items;
 
+  /// How many times this exact plate must be printed. Identical plates are
+  /// merged into one `.3mf` plate named `"Nx ..."`; [ThreeMfExportResult.plates]
+  /// still lists one entry per printed copy (same [plateId]) so per-part
+  /// consumers see every physical part.
+  final int copies;
+  final int copyIndex; // 1-based
+
   const BuildPlatePlan({
     required this.plateId,
     required this.name,
@@ -133,12 +140,27 @@ class BuildPlatePlan {
     required this.filamentName,
     required this.settings,
     required this.items,
+    this.copies = 1,
+    this.copyIndex = 1,
   });
+
+  BuildPlatePlan copyWith({int? plateId, int? copyIndex}) => BuildPlatePlan(
+        plateId: plateId ?? this.plateId,
+        name: name,
+        category: category,
+        filamentColor: filamentColor,
+        filamentName: filamentName,
+        settings: settings,
+        items: items,
+        copies: copies,
+        copyIndex: copyIndex ?? this.copyIndex,
+      );
 }
 
 class ThreeMfExportOptions {
   final bool includeFrameSubpanels;
   final bool includeBordersAndSeams;
+  final bool includeLedRails; // 3 mm border-background (LED cavity) rails
   final bool includeWallHangers;
   final bool includeBackgroundTriangles;
   final bool includePatternInserts;
@@ -148,6 +170,7 @@ class ThreeMfExportOptions {
   const ThreeMfExportOptions({
     this.includeFrameSubpanels = true,
     this.includeBordersAndSeams = true,
+    this.includeLedRails = true,
     this.includeWallHangers = true,
     this.includeBackgroundTriangles = true,
     this.includePatternInserts = true,
@@ -156,7 +179,34 @@ class ThreeMfExportOptions {
   });
 }
 
+/// Bambu Studio refuses to create more than 36 plates per project
+/// (`PartPlateList::create_plate` returns -1 past index 35) and then crashes
+/// with a segfault inside `PartPlateList::load_from_3mf_structure` when a
+/// `.3mf` holds more. Larger exports must be split into several files.
+const int kBambuMaxPlatesPerFile = 36;
+
+/// One importable `.3mf` file of a (possibly split) export.
+class ThreeMfFilePart {
+  final int partIndex; // 1-based
+  final int partCount;
+  final Uint8List bytes;
+  final int firstPlateId; // global 1-based plate id of this file's plate 1
+  final int lastPlateId;
+
+  const ThreeMfFilePart({
+    required this.partIndex,
+    required this.partCount,
+    required this.bytes,
+    required this.firstPlateId,
+    required this.lastPlateId,
+  });
+
+  int get plateCount => lastPlateId - firstPlateId + 1;
+}
+
 class ThreeMfExportResult {
+  /// The packaged `.3mf`. For split exports this is the first part only;
+  /// use [files] to get every importable file.
   final Uint8List bytes;
   final List<BuildPlatePlan> plates;
   final Map<String, Mesh3D> meshes;
@@ -164,6 +214,10 @@ class ThreeMfExportResult {
   final int totalObjectInstances;
   final int uniqueMeshCount;
   final double bedSizeMm;
+
+  /// Set when the plates did not fit into one Bambu Studio project
+  /// ([kBambuMaxPlatesPerFile]); empty for single-file exports.
+  final List<ThreeMfFilePart> parts;
 
   const ThreeMfExportResult({
     required this.bytes,
@@ -173,7 +227,29 @@ class ThreeMfExportResult {
     required this.totalObjectInstances,
     required this.uniqueMeshCount,
     this.bedSizeMm = 256.0,
+    this.parts = const [],
   });
+
+  bool get isSplit => parts.length > 1;
+
+  /// One entry per plate in the `.3mf` file(s) (copies collapsed).
+  List<BuildPlatePlan> get filePlates =>
+      [for (final p in plates) if (p.copyIndex == 1) p];
+
+  /// Every importable `.3mf` file of this export (one unless split).
+  List<ThreeMfFilePart> get files => parts.isNotEmpty
+      ? parts
+      : [
+          ThreeMfFilePart(
+            partIndex: 1,
+            partCount: 1,
+            bytes: bytes,
+            firstPlateId: 1,
+            lastPlateId: filePlates.length,
+          ),
+        ];
+
+  int get totalBytes => files.fold(0, (sum, f) => sum + f.bytes.length);
 }
 
 class MakerWorldProfileInspection {

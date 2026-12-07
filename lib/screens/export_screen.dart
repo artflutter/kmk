@@ -19,6 +19,7 @@ class ExportScreen extends StatefulWidget {
 class _ExportScreenState extends State<ExportScreen> {
   bool _includeSubpanels = true;
   bool _includeBorders = true;
+  bool _includeLedRails = true;
   bool _includeHangers = true;
   bool _includeBgTriangles = true;
   bool _includePatternInserts = true;
@@ -69,7 +70,7 @@ class _ExportScreenState extends State<ExportScreen> {
   }
 
   bool get _wantsFrame =>
-      _includeSubpanels || _includeBorders || _includeHangers;
+      _includeSubpanels || _includeBorders || _includeLedRails || _includeHangers;
 
   bool get _blockedByMinSize =>
       _wantsFrame && !widget.controller.calc.makerWorldPlan.isSupportedByProfile;
@@ -77,6 +78,7 @@ class _ExportScreenState extends State<ExportScreen> {
   bool get _hasAnyPlateGroup =>
       _includeSubpanels ||
       _includeBorders ||
+      _includeLedRails ||
       _includeHangers ||
       _includeBgTriangles ||
       _includePatternInserts;
@@ -84,6 +86,7 @@ class _ExportScreenState extends State<ExportScreen> {
   ThreeMfExportOptions get _options => ThreeMfExportOptions(
         includeFrameSubpanels: _includeSubpanels,
         includeBordersAndSeams: _includeBorders,
+        includeLedRails: _includeLedRails,
         includeWallHangers: _includeHangers,
         includeBackgroundTriangles: _includeBgTriangles,
         includePatternInserts: _includePatternInserts,
@@ -159,7 +162,7 @@ class _ExportScreenState extends State<ExportScreen> {
       setState(() {
         _previewResult = result;
         _compileProgress = 1.0;
-        _compileStatus = 'Ready (${result.plates.length} plates)';
+        _compileStatus = 'Ready (${result.filePlates.length} plates)';
         _isCompiling = false;
         _compileError = null;
       });
@@ -220,13 +223,21 @@ class _ExportScreenState extends State<ExportScreen> {
         _exportProgress = 0.95;
         _exportStatus = 'Uploading .3mf archive to Supabase Storage...';
       });
-      final modelOut =
-          await widget.controller.uploadThreeMfToSupabase(zipRes.bytes);
+      final modelPaths = <String>[];
+      for (final f in zipRes.files) {
+        final out = await widget.controller.uploadThreeMfToSupabase(
+          f.bytes,
+          fileSuffix:
+              f.partCount > 1 ? '_part${f.partIndex}of${f.partCount}' : '',
+          recordInProject: f.partIndex == 1,
+        );
+        modelPaths.add(out.path);
+      }
       if (!mounted) return;
       setState(() {
         _exportProgress = 1.0;
-        _statusMessage =
-            'Saved to Supabase Storage!\n• Panel PNG: ${pngOut.path}\n• 3MF Archive: ${modelOut.path}';
+        _statusMessage = 'Saved to Supabase Storage!\n• Panel PNG: ${pngOut.path}'
+            '${modelPaths.map((p) => '\n• 3MF Archive: $p').join()}';
       });
     } on PackCancelledException {
       if (!mounted) return;
@@ -272,7 +283,8 @@ class _ExportScreenState extends State<ExportScreen> {
         },
       );
       if (!mounted) return;
-      final kb = (out.result.bytes.length / 1024.0).toStringAsFixed(1);
+      final kb = (out.result.totalBytes / 1024.0).toStringAsFixed(1);
+      final files = out.result.files.length;
       setState(() {
         _packagedKey = key;
         _packagedResult = out.result;
@@ -280,7 +292,8 @@ class _ExportScreenState extends State<ExportScreen> {
         _exportProgress = 1.0;
         _statusMessage = out.savedLocation != null
             ? 'Saved official MakerWorld Bambu Studio .3mf '
-                '(${out.result.plates.length} plates, '
+                '(${out.result.filePlates.length} plates'
+                '${files > 1 ? ' in $files files — Bambu Studio opens max $kBambuMaxPlatesPerFile plates per file' : ''}, '
                 '${out.result.totalObjectInstances} parts, $kb KB) → ${out.savedLocation}'
             : 'Export cancelled.';
       });
@@ -444,6 +457,7 @@ class _ExportScreenState extends State<ExportScreen> {
                         onPressed: () => _updateOption(() {
                           _includeSubpanels = false;
                           _includeBorders = false;
+                          _includeLedRails = false;
                           _includeHangers = false;
                         }),
                         child: const Text(
@@ -460,7 +474,7 @@ class _ExportScreenState extends State<ExportScreen> {
           const SizedBox(height: 14),
           Builder(
             builder: (context) {
-              final plateCount = _previewResult?.plates.length;
+              final plateCount = _previewResult?.filePlates.length;
               final pct = ((_isExporting ? _exportProgress : _compileProgress) *
                       100)
                   .round()
@@ -581,13 +595,24 @@ class _ExportScreenState extends State<ExportScreen> {
           CheckboxListTile(
             dense: true,
             contentPadding: EdgeInsets.zero,
-            title: const Text('Borders, Seams & Border BG (Plates 3, 5, 8, 10–18)'),
+            title: const Text('Borders & Seams (Plates 3, 5, 8, 10–16)'),
             subtitle: const Text(
-              'Exact corner borders, full-length bars, zigzag seams & LED rails',
+              'Exact corner borders, full-length bars & zigzag seams',
               style: TextStyle(fontSize: 11),
             ),
             value: _includeBorders,
             onChanged: (v) => _updateOption(() => _includeBorders = v ?? true),
+          ),
+          CheckboxListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            title: const Text('LED Rails / Border BG (Plates 17–18 + bundled)'),
+            subtitle: const Text(
+              '3 mm border-background rails that form the LED strip cavity',
+              style: TextStyle(fontSize: 11),
+            ),
+            value: _includeLedRails,
+            onChanged: (v) => _updateOption(() => _includeLedRails = v ?? true),
           ),
           CheckboxListTile(
             dense: true,
@@ -865,7 +890,7 @@ class _ExportScreenState extends State<ExportScreen> {
                               crossAxisAlignment: WrapCrossAlignment.center,
                               children: [
                                 Text(
-                                  'Build Plate Preview (${_previewResult!.plates.length} Plates)',
+                                  'Build Plate Preview (${_previewResult!.filePlates.length} Plates)',
                                   style: const TextStyle(
                                     fontWeight: FontWeight.w700,
                                     fontSize: 15,
@@ -919,9 +944,9 @@ class _ExportScreenState extends State<ExportScreen> {
                                   crossAxisSpacing: 16,
                                   childAspectRatio: 0.80,
                                 ),
-                                itemCount: _previewResult!.plates.length,
+                                itemCount: _previewResult!.filePlates.length,
                                 itemBuilder: (context, idx) {
-                                  final plate = _previewResult!.plates[idx];
+                                  final plate = _previewResult!.filePlates[idx];
                                   return _BuildPlateCard(
                                     plate: plate,
                                     meshes: _previewResult!.meshes,

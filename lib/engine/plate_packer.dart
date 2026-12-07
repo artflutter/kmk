@@ -119,6 +119,11 @@ class PackCancelledException implements Exception {
 ///   bed into remaining beds (with fine 1mm scan + 30°/60° angles) and removes
 ///   emptied beds.
 class HighDensityPlatePacker {
+  /// How dense a repeated plate must be relative to an unconstrained greedy
+  /// fill of the remaining parts before it is printed several times over.
+  /// Lower = more identical ("Nx") plates, possibly a few more prints.
+  static double repeatDensityRatio = 0.85;
+
   /// Cache of pre-rasterized orientation masks keyed by `'$key|$bedMm|$extended'`.
   static final Map<String, List<_OrientationMask>> _orientCache = {};
 
@@ -151,6 +156,7 @@ class HighDensityPlatePacker {
     double edgeMarginMm = 2.0,
     void Function(double progress, String message)? onProgress,
     bool Function()? isCancelled,
+    bool preferRepeatedPlates = true,
   }) async {
     if (demands.isEmpty) return const [];
 
@@ -214,14 +220,38 @@ class HighDensityPlatePacker {
       return a.proto.key.compareTo(b.proto.key);
     });
 
+    // Phase 0.5: plan plates that can be printed several times (merged into
+    // "N×" plates later), then best-fit only what is left over.
+    final repeatedBeds = <_BitsetBed<T>>[];
+    var work = instances;
+    if (preferRepeatedPlates) {
+      onProgress?.call(0.25, 'Planning repeatable plates...');
+      final leftover = <({PackPrototype proto, T payload})>[];
+      for (final _ in _planRepeatedBeds<T>(
+        sortedInstances: instances,
+        masks: stdMasks,
+        gridN: gridN,
+        wordsPerRow: bedWordsPerRow,
+        marginCells: marginCells,
+        dilateR: dilateR,
+        clearanceMm: clearanceMm,
+        repeatedBeds: repeatedBeds,
+        leftover: leftover,
+      )) {
+        await maybeYield();
+      }
+      work = leftover;
+    }
+
     final beds = <_BitsetBed<T>>[];
 
     // Phase 1 (0.25 .. 0.78): Best-fit global placement across open beds
-    for (var i = 0; i < instances.length; i++) {
-      final inst = instances[i];
+    for (var i = 0; i < work.length; i++) {
+      final inst = work[i];
       onProgress?.call(
-        0.25 + (i / math.max(1, instances.length)) * 0.53,
-        'Nesting frame part ${i + 1}/${instances.length} (${beds.length} plates)...',
+        0.25 + (i / math.max(1, work.length)) * 0.53,
+        'Nesting frame part ${i + 1}/${work.length} '
+        '(${repeatedBeds.length + beds.length} plates)...',
       );
       await maybeYield();
 
@@ -379,8 +409,11 @@ class HighDensityPlatePacker {
       }
     }
 
-    onProgress?.call(1.0, 'Packed into ${beds.length} build plates');
-    return _finalizeBeds(beds, gridN, bedSizeMm);
+    onProgress?.call(
+      1.0,
+      'Packed into ${repeatedBeds.length + beds.length} build plates',
+    );
+    return _finalizeBeds([...repeatedBeds, ...beds], gridN, bedSizeMm);
   }
 
   /// Synchronous version of [packAllAsync] (used in synchronous unit tests).
@@ -389,6 +422,7 @@ class HighDensityPlatePacker {
     required double bedSizeMm,
     double clearanceMm = 4.0,
     double edgeMarginMm = 3.0,
+    bool preferRepeatedPlates = true,
   }) {
     if (demands.isEmpty) return const [];
 
@@ -442,10 +476,28 @@ class HighDensityPlatePacker {
       return a.proto.key.compareTo(b.proto.key);
     });
 
+    final repeatedBeds = <_BitsetBed<T>>[];
+    var work = instances;
+    if (preferRepeatedPlates) {
+      final leftover = <({PackPrototype proto, T payload})>[];
+      for (final _ in _planRepeatedBeds<T>(
+        sortedInstances: instances,
+        masks: stdMasks,
+        gridN: gridN,
+        wordsPerRow: bedWordsPerRow,
+        marginCells: marginCells,
+        dilateR: dilateR,
+        clearanceMm: clearanceMm,
+        repeatedBeds: repeatedBeds,
+        leftover: leftover,
+      )) {}
+      work = leftover;
+    }
+
     final beds = <_BitsetBed<T>>[];
 
     // Phase 1: Best-fit global placement across all open beds
-    for (final inst in instances) {
+    for (final inst in work) {
       final masks = stdMasks[inst.proto.key]!;
       var placed = false;
 
@@ -605,7 +657,132 @@ class HighDensityPlatePacker {
       }
     }
 
-    return _finalizeBeds(beds, gridN, bedSizeMm);
+    return _finalizeBeds([...repeatedBeds, ...beds], gridN, bedSizeMm);
+  }
+
+  /// Plans build plates that can be printed several times over.
+  ///
+  /// Repeatedly fills one bed with per-part caps `remaining ~/ m` for the
+  /// largest `m` whose bed is still nearly as dense ([repeatDensityRatio]) as
+  /// an uncapped fill of the part types that have at least `m` pieces left,
+  /// and emits that same bed `k >= 2` times. Parts
+  /// that never form such a repeatable plate are returned in [leftover] (in
+  /// their original sort order) for the regular best-fit packer.
+  ///
+  /// A `sync*` generator so the async packer can yield between bed fills.
+  static Iterable<void> _planRepeatedBeds<T>({
+    required List<({PackPrototype proto, T payload})> sortedInstances,
+    required Map<String, List<_OrientationMask>> masks,
+    required int gridN,
+    required int wordsPerRow,
+    required int marginCells,
+    required int dilateR,
+    required double clearanceMm,
+    required List<_BitsetBed<T>> repeatedBeds,
+    required List<({PackPrototype proto, T payload})> leftover,
+    double? minRelativeDensity,
+  }) sync* {
+    final densityRatio = minRelativeDensity ?? repeatDensityRatio;
+    // Part types in placement priority order (largest / hardest first).
+    final types = <String, ({PackPrototype proto, T payload})>{};
+    final remaining = <String, int>{};
+    for (final inst in sortedInstances) {
+      types.putIfAbsent(inst.proto.key, () => inst);
+      remaining[inst.proto.key] = (remaining[inst.proto.key] ?? 0) + 1;
+    }
+
+    _BitsetBed<T> fill(Map<String, int> caps) {
+      final bed = _BitsetBed<T>(gridN: gridN, wordsPerRow: wordsPerRow);
+      for (final t in types.values) {
+        final cap = caps[t.proto.key] ?? 0;
+        final m = masks[t.proto.key]!;
+        for (var n = 0; n < cap; n++) {
+          final cand = _findBestPlacement(
+            bed: bed,
+            masks: m,
+            gridN: gridN,
+            marginCells: marginCells,
+            scanStep: m.first.areaCells > 2200 ? 3 : 2,
+            clearanceMm: clearanceMm,
+          );
+          if (cand == null) break;
+          bed.place(
+            proto: t.proto,
+            payload: t.payload,
+            mask: cand.mask,
+            gx: cand.gx,
+            gy: cand.gy,
+            dilateR: dilateR,
+          );
+        }
+      }
+      return bed;
+    }
+
+    while (remaining.values.any((c) => c > 0)) {
+      final maxRem = remaining.values.reduce(math.max);
+      // Uncapped fills of the part types that can repeat m times, keyed by
+      // that type set (it only changes at distinct remaining counts).
+      final eligibleFree = <String, _BitsetBed<T>>{};
+      _BitsetBed<T>? chosen;
+      var chosenUsed = const <String, int>{};
+      var chosenK = 0;
+      String? prevSig;
+      for (var m = maxRem; m >= 2; m--) {
+        final caps = {
+          for (final e in remaining.entries) e.key: e.value ~/ m,
+        };
+        final sig = caps.values.join(',');
+        if (sig == prevSig) continue;
+        prevSig = sig;
+        final eligible = {
+          for (final e in remaining.entries)
+            if (e.value >= m) e.key: e.value,
+        };
+        if (eligible.isEmpty) continue;
+        final eSig = eligible.keys.join(',');
+        var free = eligibleFree[eSig];
+        if (free == null) {
+          free = eligibleFree[eSig] = fill(eligible);
+          yield null;
+        }
+        if (free.items.isEmpty) continue;
+        // A repeated plate must be nearly as dense as the best single plate
+        // those same parts could make.
+        final target = free.occupiedCells * densityRatio;
+        var bound = 0;
+        caps.forEach((k, c) => bound += c * masks[k]!.first.areaCells);
+        if (bound < target) continue;
+
+        final bed = fill(caps);
+        yield null;
+        if (bed.items.isEmpty || bed.occupiedCells < target) continue;
+        final used = <String, int>{};
+        for (final it in bed.items) {
+          used[it.proto.key] = (used[it.proto.key] ?? 0) + 1;
+        }
+        var k = 1 << 30;
+        used.forEach((key, c) => k = math.min(k, remaining[key]! ~/ c));
+        if (k < 2) continue;
+        chosen = bed;
+        chosenUsed = used;
+        chosenK = k;
+        break;
+      }
+      if (chosen == null) break;
+      for (var i = 0; i < chosenK; i++) {
+        repeatedBeds.add(chosen);
+      }
+      chosenUsed.forEach((key, c) => remaining[key] = remaining[key]! - c * chosenK);
+    }
+
+    final left = Map<String, int>.from(remaining);
+    for (final inst in sortedInstances) {
+      final c = left[inst.proto.key] ?? 0;
+      if (c <= 0) continue;
+      left[inst.proto.key] = c - 1;
+      leftover.add(inst);
+    }
   }
 
   static List<PackedBed<T>> _finalizeBeds<T>(

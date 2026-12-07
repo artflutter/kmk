@@ -202,14 +202,18 @@ class SupabaseProjectStorage implements ProjectStorage {
 
   /// Uploads a compiled Bambu Studio `.3mf` archive to the user's Supabase
   /// Storage bucket (`kmk-renders`) and links it on the project row.
+  /// Uploads one `.3mf`. Extra files of a split export pass a [fileSuffix]
+  /// and `recordInProject: false` so the project row keeps pointing at part 1.
   Future<({String path, String publicUrl})> uploadThreeMfArchive({
     required KumikoProject project,
     required Uint8List bytes,
+    String fileSuffix = '',
+    bool recordInProject = true,
   }) async {
-    await saveProject(project);
+    if (recordInProject) await saveProject(project);
 
     final rev = DateTime.now().toUtc().millisecondsSinceEpoch;
-    final objectPath = '${project.id}/panel_$rev.3mf';
+    final objectPath = '${project.id}/panel_$rev$fileSuffix.3mf';
     final bucket = client.storage.from(bucketName);
     final prevPath = _assetCache[project.id]?.threemfPath;
 
@@ -223,6 +227,7 @@ class SupabaseProjectStorage implements ProjectStorage {
       ),
     );
     final publicUrl = bucket.getPublicUrl(upload.path);
+    if (!recordInProject) return (path: upload.path, publicUrl: publicUrl);
 
     await client
         .table(KumikoProjects.table)

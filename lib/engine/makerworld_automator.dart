@@ -192,6 +192,9 @@ class _FinalPlate {
   final List<_PlacedTemplateInstance> frameInstances;
   final List<PlacedPlateItem> insertInstances;
 
+  /// Identical plates are merged into one plate printed [copies] times.
+  final int copies;
+
   _FinalPlate({
     required this.name,
     required this.category,
@@ -201,7 +204,20 @@ class _FinalPlate {
     required this.isFramePlate,
     this.frameInstances = const [],
     this.insertInstances = const [],
+    this.copies = 1,
   });
+
+  _FinalPlate copyWith({String? name, int? copies}) => _FinalPlate(
+        name: name ?? this.name,
+        category: category,
+        filamentColor: filamentColor,
+        filamentName: filamentName,
+        settings: settings,
+        isFramePlate: isFramePlate,
+        frameInstances: frameInstances,
+        insertInstances: insertInstances,
+        copies: copies ?? this.copies,
+      );
 }
 
 class _FrameTemplateIndex {
@@ -702,6 +718,7 @@ class MakerWorldAutomator {
 
     final wantsAnyFrame = options.includeFrameSubpanels ||
         options.includeBordersAndSeams ||
+        options.includeLedRails ||
         options.includeWallHangers;
 
     if (wantsAnyFrame && !plan.isSupportedByProfile) {
@@ -732,11 +749,13 @@ class MakerWorldAutomator {
 
         final isSubpanelPlate = const {1, 2, 4, 6, 7, 9}.contains(pid);
         final isBorderSeamPlate =
-            const {3, 5, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18}.contains(pid);
+            const {3, 5, 8, 10, 11, 12, 13, 14, 15, 16}.contains(pid);
+        final isLedRailPlate = pid == 17 || pid == 18;
         final isHangerPlate = const {19, 20, 21}.contains(pid);
 
         if (isSubpanelPlate && !options.includeFrameSubpanels) continue;
         if (isBorderSeamPlate && !options.includeBordersAndSeams) continue;
+        if (isLedRailPlate && !options.includeLedRails) continue;
         if (isHangerPlate && !options.includeWallHangers) continue;
 
         final tag = _plateShortTag(pid);
@@ -785,6 +804,10 @@ class MakerWorldAutomator {
           throw StateError(
             'Template ${spec.id} is missing verified object ${entry.key} (${entry.value.tag}).',
           );
+        }
+        if (!options.includeLedRails &&
+            _isLedRail(obj, entry.value.sourcePlateId)) {
+          continue;
         }
         packDemands.add(PackDemand(
           prototype: _buildPrototype(spec.id, obj, entry.value.tag),
@@ -902,18 +925,29 @@ class MakerWorldAutomator {
     );
     await maybeYield(force: true);
 
-    final result = await _serializePlatesAsync(
-      frameIdx: frameIdx,
-      finalPlates: finalPlates,
-      insertMeshes: insertMeshes,
-      filamentColors: filamentColors,
-      stride: stride,
-      encodeZip: encodeZip,
-      maybeYield: maybeYield,
-      onProgress: onProgress,
-    );
+    final merged = _mergeAndNamePlates(finalPlates);
+    final chunks = encodeZip ? _splitForBambu(merged) : [merged];
+    final results = <ThreeMfExportResult>[];
+    for (var i = 0; i < chunks.length; i++) {
+      results.add(await _serializePlatesAsync(
+        frameIdx: frameIdx,
+        finalPlates: chunks[i],
+        insertMeshes: insertMeshes,
+        filamentColors: filamentColors,
+        stride: stride,
+        encodeZip: encodeZip,
+        maybeYield: maybeYield,
+        onProgress: onProgress == null
+            ? null
+            : (p, msg) => onProgress(
+                  0.89 + (i + ((p - 0.89) / 0.11).clamp(0.0, 1.0)) / chunks.length * 0.11,
+                  chunks.length > 1 ? 'File ${i + 1}/${chunks.length}: $msg' : msg,
+                ),
+      ));
+    }
+    final result = results.length == 1 ? results.single : _combineParts(results);
 
-    onProgress?.call(1.0, 'Ready (${result.plates.length} plates)');
+    onProgress?.call(1.0, 'Ready (${result.filePlates.length} plates)');
     return result;
   }
 
@@ -932,6 +966,7 @@ class MakerWorldAutomator {
 
     final wantsAnyFrame = options.includeFrameSubpanels ||
         options.includeBordersAndSeams ||
+        options.includeLedRails ||
         options.includeWallHangers;
 
     if (wantsAnyFrame && !plan.isSupportedByProfile) {
@@ -957,11 +992,13 @@ class MakerWorldAutomator {
 
         final isSubpanelPlate = const {1, 2, 4, 6, 7, 9}.contains(pid);
         final isBorderSeamPlate =
-            const {3, 5, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18}.contains(pid);
+            const {3, 5, 8, 10, 11, 12, 13, 14, 15, 16}.contains(pid);
+        final isLedRailPlate = pid == 17 || pid == 18;
         final isHangerPlate = const {19, 20, 21}.contains(pid);
 
         if (isSubpanelPlate && !options.includeFrameSubpanels) continue;
         if (isBorderSeamPlate && !options.includeBordersAndSeams) continue;
+        if (isLedRailPlate && !options.includeLedRails) continue;
         if (isHangerPlate && !options.includeWallHangers) continue;
 
         final tag = _plateShortTag(pid);
@@ -1000,6 +1037,10 @@ class MakerWorldAutomator {
           throw StateError(
             'Template ${spec.id} is missing verified object ${entry.key} (${entry.value.tag}).',
           );
+        }
+        if (!options.includeLedRails &&
+            _isLedRail(obj, entry.value.sourcePlateId)) {
+          continue;
         }
         packDemands.add(PackDemand(
           prototype: _buildPrototype(spec.id, obj, entry.value.tag),
@@ -1089,13 +1130,136 @@ class MakerWorldAutomator {
       throw StateError('No plates selected for export.');
     }
 
-    return _serializePlates(
-      frameIdx: frameIdx,
-      finalPlates: finalPlates,
-      insertMeshes: insertMeshes,
-      filamentColors: filamentColors,
-      stride: stride,
-      encodeZip: encodeZip,
+    final merged = _mergeAndNamePlates(finalPlates);
+    final chunks = encodeZip ? _splitForBambu(merged) : [merged];
+    final results = [
+      for (final chunk in chunks)
+        _serializePlates(
+          frameIdx: frameIdx,
+          finalPlates: chunk,
+          insertMeshes: insertMeshes,
+          filamentColors: filamentColors,
+          stride: stride,
+          encodeZip: encodeZip,
+        ),
+    ];
+    return results.length == 1 ? results.single : _combineParts(results);
+  }
+
+  /// 3 mm border-background standoff rails (the LED cavity rails): every
+  /// object of plates 17/18 plus identical rails bundled on plates 5/6/8/10.
+  static bool _isLedRail(_TemplateRootObject obj, int sourcePlateId) {
+    if (sourcePlateId == 17 || sourcePlateId == 18) return true;
+    if (sourcePlateId >= 19) return false; // hanger cleats / drill templates
+    return (obj.height - 3.0).abs() <= 0.4;
+  }
+
+  static String _plateSignature(_FinalPlate p) {
+    final parts = p.isFramePlate
+        ? [for (final i in p.frameInstances) '${i.source.id}']
+        : [for (final i in p.insertInstances) i.meshKey];
+    parts.sort();
+    return '${p.category}|${colorToHex(p.filamentColor)}|'
+        '${p.settings.layerHeight}|${parts.join(',')}';
+  }
+
+  /// Merges plates holding exactly the same parts into one plate printed
+  /// several times, then assigns final names: `"4x Frame 3 - ..."`,
+  /// `"19x BG Triangles - Ivory White (16 pcs)"`.
+  static List<_FinalPlate> _mergeAndNamePlates(List<_FinalPlate> plates) {
+    final firstBySig = <String, _FinalPlate>{};
+    final countBySig = <String, int>{};
+    for (final p in plates) {
+      final sig = _plateSignature(p);
+      firstBySig.putIfAbsent(sig, () => p);
+      countBySig[sig] = (countBySig[sig] ?? 0) + 1;
+    }
+    var frameNo = 0;
+    final seen = <String, int>{};
+    final out = <_FinalPlate>[];
+    for (final e in firstBySig.entries) {
+      final p = e.value;
+      final copies = countBySig[e.key]!;
+      final body = p.isFramePlate
+          ? 'Frame ${++frameNo} - ${p.name}'
+          : '${p.name} (${p.insertInstances.length} pcs)';
+      var name = copies > 1 ? '${copies}x $body' : body;
+      final dup = (seen[name] ?? 0) + 1;
+      seen[name] = dup;
+      if (dup > 1) name = '$name #$dup';
+      out.add(p.copyWith(name: name, copies: copies));
+    }
+    return out;
+  }
+
+  /// Splits plates into files Bambu Studio can open ([kBambuMaxPlatesPerFile]),
+  /// breaking between plate categories when that does not add files.
+  static List<List<_FinalPlate>> _splitForBambu(List<_FinalPlate> plates) {
+    const maxN = kBambuMaxPlatesPerFile;
+    if (plates.length <= maxN) return [plates];
+    final minFiles = (plates.length / maxN).ceil();
+    final runs = <List<_FinalPlate>>[];
+    for (final p in plates) {
+      if (runs.isEmpty || runs.last.first.category != p.category) {
+        runs.add([p]);
+      } else {
+        runs.last.add(p);
+      }
+    }
+    final parts = <List<_FinalPlate>>[];
+    for (final run in runs) {
+      for (var i = 0; i < run.length; i += maxN) {
+        final piece = run.sublist(i, math.min(i + maxN, run.length));
+        if (parts.isNotEmpty && parts.last.length + piece.length <= maxN) {
+          parts.last.addAll(piece);
+        } else {
+          parts.add([...piece]);
+        }
+      }
+    }
+    if (parts.length <= minFiles) return parts;
+    final size = (plates.length / minFiles).ceil();
+    return [
+      for (var i = 0; i < plates.length; i += size)
+        plates.sublist(i, math.min(i + size, plates.length)),
+    ];
+  }
+
+  /// Joins separately serialized files into one result with global plate ids.
+  static ThreeMfExportResult _combineParts(List<ThreeMfExportResult> results) {
+    final plates = <BuildPlatePlan>[];
+    final meshes = <String, Mesh3D>{};
+    final parts = <ThreeMfFilePart>[];
+    var offset = 0;
+    var instances = 0;
+    var uniqueMeshes = 0;
+    for (var i = 0; i < results.length; i++) {
+      final r = results[i];
+      for (final p in r.plates) {
+        plates.add(p.copyWith(plateId: p.plateId + offset));
+      }
+      meshes.addAll(r.meshes);
+      final n = r.filePlates.length;
+      parts.add(ThreeMfFilePart(
+        partIndex: i + 1,
+        partCount: results.length,
+        bytes: r.bytes,
+        firstPlateId: offset + 1,
+        lastPlateId: offset + n,
+      ));
+      offset += n;
+      instances += r.totalObjectInstances;
+      uniqueMeshes = math.max(uniqueMeshes, r.uniqueMeshCount);
+    }
+    return ThreeMfExportResult(
+      bytes: results.first.bytes,
+      plates: plates,
+      meshes: meshes,
+      filamentHexes: results.first.filamentHexes,
+      totalObjectInstances: instances,
+      uniqueMeshCount: uniqueMeshes,
+      bedSizeMm: results.first.bedSizeMm,
+      parts: parts,
     );
   }
 
@@ -1203,7 +1367,7 @@ class MakerWorldAutomator {
     final utilPct = (bed.utilizationRatio * 100).round();
 
     return _FinalPlate(
-      name: 'Frame ${bIdx + 1} - $summary$more ($utilPct% bed)',
+      name: '$summary$more ($utilPct% bed)',
       category: 'Frame Components',
       filamentColor: frameColor,
       filamentName: frameName,
@@ -1294,9 +1458,7 @@ class MakerWorldAutomator {
       );
       for (var p = 0; p < packedBeds.length; p++) {
         finalPlates.add(_FinalPlate(
-          name: packedBeds.length == 1
-              ? 'BG Triangles - $colorName (${toPack.length} pcs)'
-              : 'BG Triangles - $colorName (${p + 1} of ${packedBeds.length})',
+          name: 'BG Triangles - $colorName',
           category: 'Background Inserts',
           filamentColor: data.color,
           filamentName: colorName,
@@ -1513,9 +1675,7 @@ class MakerWorldAutomator {
       );
       for (var p = 0; p < packedBeds.length; p++) {
         finalPlates.add(_FinalPlate(
-          name: packedBeds.length == 1
-              ? 'Pattern Inserts - $colorName (${toPack.length} pcs)'
-              : 'Pattern Inserts - $colorName (${p + 1} of ${packedBeds.length})',
+          name: 'Pattern Inserts - $colorName',
           category: 'Pattern Inserts',
           filamentColor: color,
           filamentName: colorName,
@@ -1771,15 +1931,20 @@ class MakerWorldAutomator {
 $plateInstancesXml  </plate>''');
       }
 
-      uiPlates.add(BuildPlatePlan(
-        plateId: plateId,
-        name: fp.name,
-        category: fp.category,
-        filamentColor: fp.filamentColor,
-        filamentName: fp.filamentName,
-        settings: fp.settings,
-        items: uiItems,
-      ));
+      for (var copy = 1; copy <= fp.copies; copy++) {
+        uiPlates.add(BuildPlatePlan(
+          plateId: plateId,
+          name: fp.name,
+          category: fp.category,
+          filamentColor: fp.filamentColor,
+          filamentName: fp.filamentName,
+          settings: fp.settings,
+          items: uiItems,
+          copies: fp.copies,
+          copyIndex: copy,
+        ));
+      }
+      totalInstances += uiItems.length * (fp.copies - 1);
     }
 
     if (!encodeZip) {
@@ -1969,9 +2134,7 @@ $configAssembleBuf  </assemble>
       );
       for (var p = 0; p < packedBeds.length; p++) {
         finalPlates.add(_FinalPlate(
-          name: packedBeds.length == 1
-              ? 'Pattern Inserts - $colorName (${toPack.length} pcs)'
-              : 'Pattern Inserts - $colorName (${p + 1} of ${packedBeds.length})',
+          name: 'Pattern Inserts - $colorName',
           category: 'Pattern Inserts',
           filamentColor: color,
           filamentName: colorName,
@@ -2230,15 +2393,20 @@ $configAssembleBuf  </assemble>
 $plateInstancesXml  </plate>''');
       }
 
-      uiPlates.add(BuildPlatePlan(
-        plateId: plateId,
-        name: fp.name,
-        category: fp.category,
-        filamentColor: fp.filamentColor,
-        filamentName: fp.filamentName,
-        settings: fp.settings,
-        items: uiItems,
-      ));
+      for (var copy = 1; copy <= fp.copies; copy++) {
+        uiPlates.add(BuildPlatePlan(
+          plateId: plateId,
+          name: fp.name,
+          category: fp.category,
+          filamentColor: fp.filamentColor,
+          filamentName: fp.filamentName,
+          settings: fp.settings,
+          items: uiItems,
+          copies: fp.copies,
+          copyIndex: copy,
+        ));
+      }
+      totalInstances += uiItems.length * (fp.copies - 1);
 
       onProgress?.call(
         0.89 + ((pIdx0 + 1) / math.max(1, totalPlates)) * (encodeZip ? 0.03 : 0.10),
@@ -2866,6 +3034,36 @@ $configAssembleBuf  </assemble>
     required double spacingMm,
     required int extruderIndex,
     required ThreeMfPrintSettings settings,
+    bool preferRepeatedPlates = true,
+  }) {
+    if (items.isEmpty) return const [];
+    List<List<PlacedPlateItem>> pack(
+      List<({String key, String name, Mesh3D mesh})> list,
+    ) =>
+        _packTrianglesSequential(
+          items: list,
+          bedSizeMm: bedSizeMm,
+          edgeMarginMm: edgeMarginMm,
+          spacingMm: spacingMm,
+          extruderIndex: extruderIndex,
+          settings: settings,
+        );
+    if (!preferRepeatedPlates) return pack(items);
+    final plan = _planRepeatedInsertPlates(items, pack);
+    return [
+      for (final group in plan.plates) ...pack(group),
+      ...pack(plan.tail),
+    ];
+  }
+
+  /// Row-by-row interleaved triangle packer (fills plates in item order).
+  static List<List<PlacedPlateItem>> _packTrianglesSequential({
+    required List<({String key, String name, Mesh3D mesh})> items,
+    required double bedSizeMm,
+    required double edgeMarginMm,
+    required double spacingMm,
+    required int extruderIndex,
+    required ThreeMfPrintSettings settings,
   }) {
     if (items.isEmpty) return const [];
     final usable = math.max(60.0, bedSizeMm - 2.0 * edgeMarginMm);
@@ -3070,6 +3268,102 @@ $configAssembleBuf  </assemble>
       plates.add(_centerInsertPlate(current, meshByKey, bedSizeMm));
     }
     return plates;
+  }
+
+  /// Plans insert plates that can be printed several times: for the largest
+  /// `m` where a per-mesh mix of `remaining ~/ m` fits one plate without
+  /// adding plates overall, that same mix becomes `m` plates (later merged
+  /// into one `"Nx"` plate). Each planned plate is verified to fit on a
+  /// single plate. Half triangles and anything that never repeats go to
+  /// [tail].
+  static ({
+    List<List<({String key, String name, Mesh3D mesh})>> plates,
+    List<({String key, String name, Mesh3D mesh})> tail,
+  }) _planRepeatedInsertPlates(
+    List<({String key, String name, Mesh3D mesh})> items,
+    List<List<PlacedPlateItem>> Function(
+      List<({String key, String name, Mesh3D mesh})>,
+    ) pack,
+  ) {
+    final queues = <String, List<({String key, String name, Mesh3D mesh})>>{};
+    final rest = <({String key, String name, Mesh3D mesh})>[];
+    for (final it in items) {
+      // Half triangles are packed in mirrored pairs: leave them to the tail.
+      if (!it.key.contains('half')) {
+        queues.putIfAbsent(it.key, () => []).add(it);
+      } else {
+        rest.add(it);
+      }
+    }
+    // Plan each footprint (and packing style) separately: mixing them on one
+    // plate breaks the 90°/270° row interleave and wastes space.
+    String bucketOf(Mesh3D m) =>
+        '${_canSafelyInterleaveTriangle(m) ? 'I' : 'O'}_'
+        '${(m.depthMm * 2).round()}_${(m.widthMm * 2).round()}';
+    final buckets = <String, List<String>>{};
+    for (final k in queues.keys) {
+      buckets.putIfAbsent(bucketOf(queues[k]!.first.mesh), () => []).add(k);
+    }
+    final keys = [for (final b in buckets.values) ...b];
+    final rem = {for (final k in keys) k: queues[k]!.length};
+    final plates = <List<({String key, String name, Mesh3D mesh})>>[];
+
+    for (final bKeys in buckets.values) {
+      List<({String key, String name, Mesh3D mesh})> seq(Map<String, int> c) => [
+            for (final k in bKeys)
+              for (var i = 0; i < (c[k] ?? 0); i++) queues[k]!.first,
+          ];
+      bool fitsOnePlate(Map<String, int> c) => pack(seq(c)).length == 1;
+      List<({String key, String name, Mesh3D mesh})> take(Map<String, int> c) {
+        final out = <({String key, String name, Mesh3D mesh})>[];
+        for (final k in bKeys) {
+          final n = c[k] ?? 0;
+          if (n == 0) continue;
+          final q = queues[k]!;
+          out.addAll(q.take(n));
+          q.removeRange(0, n);
+          rem[k] = rem[k]! - n;
+        }
+        return out;
+      }
+
+      while (true) {
+        final bRem = {for (final k in bKeys) k: rem[k]!};
+        final total = bRem.values.fold(0, (a, b) => a + b);
+        if (total == 0) break;
+        final freePlate = pack(seq(bRem));
+        if (freePlate.length == 1) break; // fits on one last plate
+        final freeCap = freePlate.first.length;
+        final basePlates = (total / freeCap).ceil();
+        // Repeating a mix must never cost an extra plate overall.
+        int platesWith(int m, int sum) =>
+            m + ((total - m * sum) / freeCap).ceil();
+        var found = false;
+        for (var m = basePlates; m >= 2; m--) {
+          final c = {for (final k in bKeys) k: bRem[k]! ~/ m};
+          var sum = c.values.fold(0, (a, b) => a + b);
+          if (sum == 0 || platesWith(m, sum) > basePlates) continue;
+          while (sum > 0 && !fitsOnePlate(c)) {
+            final maxKey =
+                c.entries.reduce((a, b) => b.value > a.value ? b : a).key;
+            c[maxKey] = c[maxKey]! - 1;
+            sum--;
+          }
+          if (sum == 0 || platesWith(m, sum) > basePlates) continue;
+          for (var i = 0; i < m; i++) {
+            plates.add(take(c));
+          }
+          found = true;
+          break;
+        }
+        if (!found) break;
+      }
+    }
+    final tail = <({String key, String name, Mesh3D mesh})>[
+      for (final k in keys) ...queues[k]!,
+      ...rest,
+    ];
+    return (plates: plates, tail: tail);
   }
 
   static List<PlacedPlateItem> _centerInsertPlate(

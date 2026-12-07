@@ -603,8 +603,10 @@ class KumikoController extends ChangeNotifier {
   /// Uploads a compiled Bambu Studio `.3mf` archive to the user's Supabase
   /// Storage bucket (`kmk-renders`).
   Future<({String path, String publicUrl})> uploadThreeMfToSupabase(
-    Uint8List bytes,
-  ) async {
+    Uint8List bytes, {
+    String fileSuffix = '',
+    bool recordInProject = true,
+  }) async {
     final cloud = _supabaseStorage;
     if (cloud == null) {
       throw StateError('Connect a Supabase project first.');
@@ -618,6 +620,8 @@ class KumikoController extends ChangeNotifier {
       final uploaded = await cloud.uploadThreeMfArchive(
         project: _project,
         bytes: bytes,
+        fileSuffix: fileSuffix,
+        recordInProject: recordInProject,
       );
       _lastUploadStatus = 'Uploaded .3mf → ${uploaded.path}';
       _lastSavedAt = DateTime.now();
@@ -1224,6 +1228,7 @@ class KumikoController extends ChangeNotifier {
     }
     return '$_compilationRevision|'
         '${options.includeFrameSubpanels}|${options.includeBordersAndSeams}|'
+        '${options.includeLedRails}|'
         '${options.includeWallHangers}|${options.includeBackgroundTriangles}|'
         '${options.includePatternInserts}|${options.edgeMarginMm}|'
         '${options.partSpacingMm}';
@@ -1251,7 +1256,7 @@ class KumikoController extends ChangeNotifier {
     final project = _project;
     final templateBytes = _makerWorldBytes;
     if (!encodeZip && _cachedPlanKey == fp && _cachedPlanResult != null) {
-      onProgress?.call(1.0, 'Ready (${_cachedPlanResult!.plates.length} plates)');
+      onProgress?.call(1.0, 'Ready (${_cachedPlanResult!.filePlates.length} plates)');
       return _cachedPlanResult!;
     }
     onProgress?.call(0.01, 'Loading official MakerWorld templates...');
@@ -1302,14 +1307,26 @@ class KumikoController extends ChangeNotifier {
     final safeName = _project.name
         .replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_')
         .replaceAll(RegExp(r'_+'), '_');
-    final fileName =
-        '${safeName}_${config.widthTriangles}x${config.heightTriangles}_BambuStudio.3mf';
-    final saved = await storage.saveBinaryFile(
-      bytes: res.bytes,
-      suggestedFileName: fileName,
-      extension: '3mf',
-    );
-    return (result: res, savedLocation: saved);
+    // Bambu Studio opens at most 36 plates per project, so large exports
+    // arrive as several numbered files.
+    final saved = <String>[];
+    for (final f in res.files) {
+      final suffix =
+          f.partCount > 1 ? '_part${f.partIndex}of${f.partCount}' : '';
+      final loc = await storage.saveBinaryFile(
+        bytes: f.bytes,
+        suggestedFileName:
+            '${safeName}_${config.widthTriangles}x${config.heightTriangles}_BambuStudio$suffix.3mf',
+        extension: '3mf',
+      );
+      if (loc == null) break;
+      saved.add(loc);
+      if (f.partIndex < f.partCount) {
+        // Give the browser a beat between consecutive downloads.
+        await Future<void>.delayed(const Duration(milliseconds: 400));
+      }
+    }
+    return (result: res, savedLocation: saved.isEmpty ? null : saved.join('\n'));
   }
 
   @override

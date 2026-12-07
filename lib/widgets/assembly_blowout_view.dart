@@ -18,24 +18,28 @@ class AssemblyBlowoutView extends StatefulWidget {
   final AssemblyBlowoutPlan plan;
   final PanelCalculationResult calc;
   final AssemblyLayerFilter initialLayer;
+  final int? stepKey;
   final bool showGluePoints;
   final bool focusRearParts;
   final Set<String> completedPlates;
   final void Function(String plateKey)? onTogglePlateCompleted;
   final BlowoutPiece? selectedPiece;
   final ValueChanged<BlowoutPiece?>? onPieceSelected;
+  final TransformationController? transformationController;
 
   const AssemblyBlowoutView({
     super.key,
     required this.plan,
     required this.calc,
     this.initialLayer = AssemblyLayerFilter.all,
+    this.stepKey,
     this.showGluePoints = false,
     this.focusRearParts = false,
     this.completedPlates = const {},
     this.onTogglePlateCompleted,
     this.selectedPiece,
     this.onPieceSelected,
+    this.transformationController,
   });
 
   @override
@@ -51,7 +55,10 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
   BlowoutPiece? _selectedPiece;
   double _currentZoom = 1.0;
 
-  final TransformationController _zoomCtrl = TransformationController();
+  TransformationController? _ownedZoomCtrl;
+  TransformationController get _zoomCtrl =>
+      widget.transformationController ??
+      (_ownedZoomCtrl ??= TransformationController());
 
   @override
   void initState() {
@@ -61,6 +68,8 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
       widget.focusRearParts,
     );
     _selectedPiece = widget.selectedPiece;
+    _currentZoom =
+        _zoomCtrl.value.getMaxScaleOnAxis().clamp(_minZoom, _maxZoom);
     _zoomCtrl.addListener(_onZoomChanged);
   }
 
@@ -73,7 +82,8 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
   }
 
   void _onZoomChanged() {
-    final nextZoom = _zoomCtrl.value.getMaxScaleOnAxis().clamp(_minZoom, _maxZoom);
+    final nextZoom =
+        _zoomCtrl.value.getMaxScaleOnAxis().clamp(_minZoom, _maxZoom);
     if ((nextZoom - _currentZoom).abs() >= 0.01 && mounted) {
       setState(() => _currentZoom = nextZoom);
     }
@@ -82,20 +92,36 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
   @override
   void didUpdateWidget(covariant AssemblyBlowoutView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.transformationController != widget.transformationController) {
+      final oldCtrl = oldWidget.transformationController ?? _ownedZoomCtrl;
+      oldCtrl?.removeListener(_onZoomChanged);
+      if (widget.transformationController != null) {
+        _ownedZoomCtrl?.dispose();
+        _ownedZoomCtrl = null;
+      }
+      _currentZoom =
+          _zoomCtrl.value.getMaxScaleOnAxis().clamp(_minZoom, _maxZoom);
+      _zoomCtrl.addListener(_onZoomChanged);
+    }
     if (oldWidget.initialLayer != widget.initialLayer ||
-        oldWidget.focusRearParts != widget.focusRearParts) {
+        oldWidget.focusRearParts != widget.focusRearParts ||
+        oldWidget.stepKey != widget.stepKey) {
       _layerFilter = _resolveInitialFilter(
         widget.initialLayer,
         widget.focusRearParts,
       );
       _hoveredPiece = null;
       _selectedPiece = null;
-      _zoomCtrl.value = Matrix4.identity();
+      // Preserve camera zoom/pan across step & layer changes for zero jump!
     }
     if (oldWidget.plan != widget.plan) {
       _hoveredPiece = null;
       _selectedPiece = null;
-      _zoomCtrl.value = Matrix4.identity();
+      if (oldWidget.plan.panelWidthMm != widget.plan.panelWidthMm ||
+          oldWidget.plan.panelHeightMm != widget.plan.panelHeightMm ||
+          oldWidget.plan.bedSizeMm != widget.plan.bedSizeMm) {
+        _zoomCtrl.value = Matrix4.identity();
+      }
     }
     if (widget.selectedPiece != oldWidget.selectedPiece) {
       _selectedPiece = widget.selectedPiece;
@@ -105,12 +131,15 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
   @override
   void dispose() {
     _zoomCtrl.removeListener(_onZoomChanged);
-    _zoomCtrl.dispose();
+    _ownedZoomCtrl?.dispose();
     super.dispose();
   }
 
   List<BlowoutPiece> get _visiblePieces =>
       widget.plan.piecesForLayer(_layerFilter);
+
+  List<BlowoutPiece> get _contextPieces =>
+      widget.plan.contextPiecesForLayer(_layerFilter);
 
   void _selectPiece(BlowoutPiece? piece) {
     setState(() => _selectedPiece = piece);
@@ -120,6 +149,9 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
   ({double scale, double ox, double oy, Rect bounds}) _computeViewport(
     Size size,
   ) {
+    // Use unified stableFrontSceneBounds across all 4 front stack layers so
+    // Inner ↔ Outer Frame ↔ Seam Covers ↔ All Front NEVER jumps, and fills the
+    // canvas cleanly without reserving empty top space for rear wall cleats!
     final bounds = widget.plan.sceneBoundsFor(_layerFilter);
     const topPad = 18.0;
     const bottomPad = 56.0;
@@ -225,6 +257,7 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
         widget.plan.countForFilter(AssemblyLayerFilter.seamCovers);
     final rearCount =
         widget.plan.countForFilter(AssemblyLayerFilter.rearMount);
+    final contextPieces = _paintOrder(_contextPieces);
     final visible = _paintOrder(_visiblePieces);
 
     return Container(
@@ -349,6 +382,7 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
                                   painter: _AssemblySchemaPainter(
                                     plan: widget.plan,
                                     calc: widget.calc,
+                                    contextPieces: contextPieces,
                                     visiblePieces: visible,
                                     layerFilter: _layerFilter,
                                     scale: vp.scale,
@@ -493,13 +527,19 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
     final selected = _layerFilter == filter;
     return InkWell(
       onTap: () {
+        if (_layerFilter == filter) return;
+        final keepSelection =
+            _selectedPiece != null && filter.includesPiece(_selectedPiece!);
         setState(() {
           _layerFilter = filter;
           _hoveredPiece = null;
-          _selectedPiece = null;
-          _zoomCtrl.value = Matrix4.identity();
+          if (!keepSelection) {
+            _selectedPiece = null;
+          }
         });
-        widget.onPieceSelected?.call(null);
+        if (!keepSelection) {
+          widget.onPieceSelected?.call(null);
+        }
       },
       borderRadius: BorderRadius.circular(8),
       child: Container(
@@ -509,7 +549,7 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
           borderRadius: BorderRadius.circular(8),
           border: Border.all(
             color: selected ? const Color(0xFFD99B5E) : Colors.white12,
-            width: selected ? 1.5 : 1.0,
+            width: 1.5,
           ),
         ),
         child: Row(
@@ -528,7 +568,7 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
               label,
               style: TextStyle(
                 fontSize: 11,
-                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                fontWeight: FontWeight.w600,
                 color: selected ? Colors.white : Colors.white70,
               ),
             ),
@@ -833,6 +873,7 @@ class BlowoutPieceInspectorCard extends StatelessWidget {
 class _AssemblySchemaPainter extends CustomPainter {
   final AssemblyBlowoutPlan plan;
   final PanelCalculationResult calc;
+  final List<BlowoutPiece> contextPieces;
   final List<BlowoutPiece> visiblePieces;
   final AssemblyLayerFilter layerFilter;
   final double scale;
@@ -846,6 +887,7 @@ class _AssemblySchemaPainter extends CustomPainter {
   _AssemblySchemaPainter({
     required this.plan,
     required this.calc,
+    required this.contextPieces,
     required this.visiblePieces,
     required this.layerFilter,
     required this.scale,
@@ -907,9 +949,7 @@ class _AssemblySchemaPainter extends CustomPainter {
     canvas.drawPath(
       triPath,
       Paint()
-        ..color = Colors.white.withValues(
-          alpha: layerFilter == AssemblyLayerFilter.seamCovers ? 0.12 : 0.08,
-        )
+        ..color = Colors.white.withValues(alpha: 0.08)
         ..style = PaintingStyle.stroke
         ..strokeWidth = 0.9 * invZoom,
     );
@@ -963,13 +1003,22 @@ class _AssemblySchemaPainter extends CustomPainter {
       );
     }
 
-    // 3. Draw every REAL 1:1 mm CAD piece shape directly in panel mm space!
+    // 3. Draw grayed-out LOWER stack layers first (non-interactive context),
+    //    then draw ACTIVE colored REAL 1:1 mm CAD pieces directly on top!
     final focusedPieces = <BlowoutPiece>[];
     final mmPerScreenPx = 1.0 / math.max(0.15, scale * math.max(0.7, zoom));
 
     canvas.save();
     canvas.translate(ox, oy);
     canvas.scale(scale, scale);
+
+    for (final ctxPiece in contextPieces) {
+      _drawContextCadPieceMm(
+        canvas,
+        ctxPiece,
+        mmPerScreenPx: mmPerScreenPx,
+      );
+    }
 
     for (final piece in visiblePieces) {
       if (piece.id == hoveredId || piece.id == pinnedId) {
@@ -1027,7 +1076,7 @@ class _AssemblySchemaPainter extends CustomPainter {
         piece,
         col: piece.highlightColor,
         isFocus: false,
-        dimFactor: hasAnyFocus ? 0.32 : 1.0,
+        dimFactor: hasAnyFocus ? 0.65 : 1.0,
         invZoom: invZoom,
         labelInvScale: labelInvScale,
       );
@@ -1045,6 +1094,33 @@ class _AssemblySchemaPainter extends CustomPainter {
     }
   }
 
+  /// Renders a lower-stack layer piece in muted neutral architectural gray so
+  /// the active colored layer sits visibly around/over the already-built stack
+  /// without visual clutter, labels, or competing colors.
+  void _drawContextCadPieceMm(
+    Canvas canvas,
+    BlowoutPiece piece, {
+    required double mmPerScreenPx,
+  }) {
+    final path = piece.meshPathMm;
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = const Color(0xFF9CA3AF).withValues(alpha: 0.16)
+        ..style = PaintingStyle.fill
+        ..isAntiAlias = true,
+    );
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = const Color(0xFFCBD5E1).withValues(alpha: 0.28)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 0.65 * mmPerScreenPx
+        ..strokeJoin = StrokeJoin.round
+        ..isAntiAlias = true,
+    );
+  }
+
   void _drawRealCadPieceMm(
     Canvas canvas,
     BlowoutPiece piece, {
@@ -1053,7 +1129,7 @@ class _AssemblySchemaPainter extends CustomPainter {
   }) {
     final hasAnyFocus = hoveredId != null || pinnedId != null;
     final col = piece.highlightColor;
-    final dimFactor = (!hasAnyFocus || isFocus) ? 1.0 : 0.24;
+    final dimFactor = (!hasAnyFocus || isFocus) ? 1.0 : 0.72;
     final path = piece.meshPathMm;
 
     // Luminous halo glow behind focused real CAD piece
@@ -1075,7 +1151,7 @@ class _AssemblySchemaPainter extends CustomPainter {
       path,
       Paint()
         ..color = const Color(0xFF141211).withValues(
-          alpha: isFocus ? 0.95 : 0.78 * dimFactor,
+          alpha: isFocus ? 0.95 : 0.85 * dimFactor,
         )
         ..style = PaintingStyle.stroke
         ..strokeWidth = (isFocus ? 2.4 : 1.6) * mmPerScreenPx
@@ -1097,10 +1173,10 @@ class _AssemblySchemaPainter extends CustomPainter {
       path,
       Paint()
         ..color = Colors.white.withValues(
-          alpha: isFocus ? 0.85 : 0.16 * dimFactor,
+          alpha: isFocus ? 0.90 : 0.20 * dimFactor,
         )
         ..style = PaintingStyle.stroke
-        ..strokeWidth = (isFocus ? 1.1 : 0.55) * mmPerScreenPx
+        ..strokeWidth = (isFocus ? 1.2 : 0.65) * mmPerScreenPx
         ..strokeJoin = StrokeJoin.round
         ..isAntiAlias = true,
     );
@@ -1197,6 +1273,7 @@ class _AssemblySchemaPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _AssemblySchemaPainter old) =>
       old.plan != plan ||
+      old.contextPieces != contextPieces ||
       old.visiblePieces != visiblePieces ||
       old.layerFilter != layerFilter ||
       old.scale != scale ||

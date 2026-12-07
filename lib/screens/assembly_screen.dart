@@ -35,6 +35,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
   BlowoutPiece? _selectedPiece;
   int? _lastAssemblyStep;
   Object? _compileError;
+  final TransformationController _schemaZoomCtrl = TransformationController();
 
   static const _stepTitles = [
     '1. Print Checklist & Sorting',
@@ -69,6 +70,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
   void dispose() {
     _compileGen++;
     widget.controller.removeListener(_onControllerChanged);
+    _schemaZoomCtrl.dispose();
     super.dispose();
   }
 
@@ -485,6 +487,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
         plan: _blowoutPlan!,
         calc: calc,
         initialLayer: initialLayer,
+        stepKey: ctrl.project.assemblyStepIndex,
         showGluePoints: showGluePoints,
         focusRearParts: focusRearParts,
         completedPlates: ctrl.project.completedPlates,
@@ -495,6 +498,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
             setState(() => _selectedPiece = piece);
           }
         },
+        transformationController: _schemaZoomCtrl,
       );
     }
     if (_isCompiling) {

@@ -102,6 +102,49 @@ void main() {
       reason: '$label front schema width should stay compact around panel',
     );
 
+    // Verify unified stable front scene bounds across ALL 4 front stack layers (0.0mm jump!)
+    for (final filter in const [
+      AssemblyLayerFilter.all,
+      AssemblyLayerFilter.inner,
+      AssemblyLayerFilter.outerFrame,
+      AssemblyLayerFilter.seamCovers,
+    ]) {
+      expect(
+        plan.sceneBoundsFor(filter),
+        equals(plan.stableFrontSceneBounds),
+        reason: '$label $filter must share identical stable front scene bounds',
+      );
+    }
+    expect(
+      plan.sceneBoundsFor(AssemblyLayerFilter.rearMount),
+      equals(plan.stableSceneBounds),
+    );
+    for (final filter in AssemblyLayerFilter.values) {
+      final activeIds = plan.piecesForLayer(filter).map((p) => p.id).toSet();
+      final contextIds =
+          plan.contextPiecesForLayer(filter).map((p) => p.id).toSet();
+      expect(
+        activeIds.intersection(contextIds),
+        isEmpty,
+        reason: '$label $filter active and grayed-out context pieces must not overlap',
+      );
+    }
+    expect(plan.contextPiecesForLayer(AssemblyLayerFilter.inner), isEmpty);
+    expect(
+      plan.contextPiecesForLayer(AssemblyLayerFilter.outerFrame).length,
+      equals(plan.piecesForLayer(AssemblyLayerFilter.inner).length),
+      reason: '$label Outer Frame must keep Inner layer grayed out underneath',
+    );
+    expect(
+      plan.contextPiecesForLayer(AssemblyLayerFilter.seamCovers).length,
+      equals(
+        plan.piecesForLayer(AssemblyLayerFilter.inner).length +
+            plan.piecesForLayer(AssemblyLayerFilter.outerFrame).length,
+      ),
+      reason: '$label Seam Covers must keep Inner + Outer Frame grayed out underneath',
+    );
+    expect(plan.contextPiecesForLayer(AssemblyLayerFilter.all), isEmpty);
+
     // Verify every single piece carries a real projected CAD mesh Path!
     for (final p in plan.pieces) {
       expect(p.meshTriCount, greaterThan(0), reason: '$label ${p.id} empty mesh');

@@ -78,11 +78,29 @@ enum AssemblyLayerFilter {
 
   bool includesPiece(BlowoutPiece piece) => switch (this) {
         AssemblyLayerFilter.all => !piece.isRearPart,
-        AssemblyLayerFilter.inner => piece.layer == AssemblyLayer.inner,
+        AssemblyLayerFilter.inner =>
+          !piece.isRearPart && piece.layer == AssemblyLayer.inner,
         AssemblyLayerFilter.outerFrame =>
-          piece.layer == AssemblyLayer.outerFrame && !piece.isRearPart,
-        AssemblyLayerFilter.seamCovers => piece.layer == AssemblyLayer.seamCovers,
+          !piece.isRearPart && piece.layer == AssemblyLayer.outerFrame,
+        AssemblyLayerFilter.seamCovers =>
+          !piece.isRearPart && piece.layer == AssemblyLayer.seamCovers,
         AssemblyLayerFilter.rearMount => piece.isRearPart,
+      };
+
+  /// Lower layers in the physical assembly stack that remain visible (grayed
+  /// out, non-interactive) underneath the currently active layer so the user
+  /// sees each new layer fitting directly around/over the already-built stack.
+  bool includesLowerContextPiece(BlowoutPiece piece) => switch (this) {
+        AssemblyLayerFilter.inner => false,
+        AssemblyLayerFilter.outerFrame =>
+          !piece.isRearPart && piece.layer == AssemblyLayer.inner,
+        AssemblyLayerFilter.seamCovers =>
+          !piece.isRearPart &&
+              (piece.layer == AssemblyLayer.inner ||
+                  piece.layer == AssemblyLayer.outerFrame),
+        AssemblyLayerFilter.all => false,
+        AssemblyLayerFilter.rearMount =>
+          !piece.isRearPart && piece.layer != AssemblyLayer.seamCovers,
       };
 }
 
@@ -284,6 +302,12 @@ class AssemblyBlowoutPlan {
           if (filter.includesPiece(p)) p,
       ];
 
+  /// Lower stack layers that render grayed-out underneath [filter] for context.
+  List<BlowoutPiece> contextPiecesForLayer(AssemblyLayerFilter filter) => [
+        for (final p in pieces)
+          if (filter.includesLowerContextPiece(p)) p,
+      ];
+
   int countForLayer(AssemblyLayer layer) {
     var n = 0;
     for (final p in pieces) {
@@ -300,15 +324,19 @@ class AssemblyBlowoutPlan {
     return n;
   }
 
-  /// Tight 1:1 mm bounding box covering all visible real CAD meshes + panel.
-  Rect sceneBoundsFor(AssemblyLayerFilter filter, [double spread = 0.0]) {
+  /// Unified 1:1 mm bounding box covering every FRONT CAD mesh (`Inner` +
+  /// `Outer Frame` + `Seam Covers`). Shared identically by all 4 front stack
+  /// layers so switching Inner ↔ Outer Frame ↔ Seam Covers ↔ All Front causes
+  /// ZERO jump while filling the viewport cleanly (without reserving empty
+  /// top space for rear wall cleats/templates).
+  Rect get stableFrontSceneBounds {
     var minX = -12.0;
     var minY = -12.0;
     var maxX = panelWidthMm + 12.0;
     var maxY = panelHeightMm + 12.0;
 
     for (final p in pieces) {
-      if (!filter.includesPiece(p)) continue;
+      if (p.isRearPart) continue;
       final r = p.assembledBoundsMm.inflate(8.0);
       if (r.left < minX) minX = r.left;
       if (r.top < minY) minY = r.top;
@@ -317,6 +345,31 @@ class AssemblyBlowoutPlan {
     }
     return Rect.fromLTRB(minX, minY, maxX, maxY);
   }
+
+  /// Unified 1:1 mm bounding box covering every front & rear CAD mesh + panel
+  /// (used for Rear & Hangers view where cleats/templates sit above the panel).
+  Rect get stableSceneBounds {
+    var minX = -12.0;
+    var minY = -12.0;
+    var maxX = panelWidthMm + 12.0;
+    var maxY = panelHeightMm + 12.0;
+
+    for (final p in pieces) {
+      final r = p.assembledBoundsMm.inflate(8.0);
+      if (r.left < minX) minX = r.left;
+      if (r.top < minY) minY = r.top;
+      if (r.right > maxX) maxX = r.right;
+      if (r.bottom > maxY) maxY = r.bottom;
+    }
+    return Rect.fromLTRB(minX, minY, maxX, maxY);
+  }
+
+  /// Stable scene bounds: identical across all 4 front stack tabs
+  /// (`Inner`, `Outer Frame`, `Seam Covers`, `All Front`) for zero jump!
+  Rect sceneBoundsFor(AssemblyLayerFilter filter, [double spread = 0.0]) =>
+      filter == AssemblyLayerFilter.rearMount
+          ? stableSceneBounds
+          : stableFrontSceneBounds;
 }
 
 class _RawPhysicalPart {

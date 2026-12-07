@@ -11,8 +11,9 @@ import 'plate_minimap_painter.dart';
 /// - Layer tabs: All Front · Inner · Outer Frame · Seam Covers · Rear & Hangers
 /// - Smooth pinch-to-zoom (touch & trackpad), pan, cursor-centered wheel zoom,
 ///   and viewport-centered zoom controls
-/// - Hovering or tapping any colored part shows a floating popover with its
-///   exact packed plate number (P#) and a live mini build-plate preview.
+/// - Hovering highlights only the hovered part on the schema (no floating popup)
+/// - Clicking/tapping a part selects it and notifies [onPieceSelected] so the
+///   right panel shows its exact packed plate number (P#) and live mini preview.
 class AssemblyBlowoutView extends StatefulWidget {
   final AssemblyBlowoutPlan plan;
   final PanelCalculationResult calc;
@@ -21,6 +22,8 @@ class AssemblyBlowoutView extends StatefulWidget {
   final bool focusRearParts;
   final Set<String> completedPlates;
   final void Function(String plateKey)? onTogglePlateCompleted;
+  final BlowoutPiece? selectedPiece;
+  final ValueChanged<BlowoutPiece?>? onPieceSelected;
 
   const AssemblyBlowoutView({
     super.key,
@@ -31,6 +34,8 @@ class AssemblyBlowoutView extends StatefulWidget {
     this.focusRearParts = false,
     this.completedPlates = const {},
     this.onTogglePlateCompleted,
+    this.selectedPiece,
+    this.onPieceSelected,
   });
 
   @override
@@ -43,10 +48,7 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
 
   late AssemblyLayerFilter _layerFilter;
   BlowoutPiece? _hoveredPiece;
-  BlowoutPiece? _pinnedPiece;
-  Offset? _hoverLocalPos;
-  Offset? _pinnedLocalPos;
-  bool _pointerOverPopover = false;
+  BlowoutPiece? _selectedPiece;
   double _currentZoom = 1.0;
 
   final TransformationController _zoomCtrl = TransformationController();
@@ -58,6 +60,7 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
       widget.initialLayer,
       widget.focusRearParts,
     );
+    _selectedPiece = widget.selectedPiece;
     _zoomCtrl.addListener(_onZoomChanged);
   }
 
@@ -86,13 +89,16 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
         widget.focusRearParts,
       );
       _hoveredPiece = null;
-      _pinnedPiece = null;
+      _selectedPiece = null;
       _zoomCtrl.value = Matrix4.identity();
     }
     if (oldWidget.plan != widget.plan) {
       _hoveredPiece = null;
-      _pinnedPiece = null;
+      _selectedPiece = null;
       _zoomCtrl.value = Matrix4.identity();
+    }
+    if (widget.selectedPiece != oldWidget.selectedPiece) {
+      _selectedPiece = widget.selectedPiece;
     }
   }
 
@@ -106,7 +112,10 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
   List<BlowoutPiece> get _visiblePieces =>
       widget.plan.piecesForLayer(_layerFilter);
 
-  BlowoutPiece? get _activePiece => _pinnedPiece ?? _hoveredPiece;
+  void _selectPiece(BlowoutPiece? piece) {
+    setState(() => _selectedPiece = piece);
+    widget.onPieceSelected?.call(piece);
+  }
 
   ({double scale, double ox, double oy, Rect bounds}) _computeViewport(
     Size size,
@@ -134,9 +143,6 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
         ? MatrixUtils.transformPoint(inv, viewportPos)
         : viewportPos;
   }
-
-  Offset _childToViewport(Offset childPos) =>
-      MatrixUtils.transformPoint(_zoomCtrl.value, childPos);
 
   Offset _childToSceneMm(Offset childPos, Size canvasSize) {
     final vp = _computeViewport(canvasSize);
@@ -209,102 +215,6 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
     _zoomCtrl.value = Matrix4.identity();
   }
 
-  void _openFullPlateInspector(BlowoutPiece piece) {
-    final plate = widget.plan.plateById[piece.plateId];
-    if (plate == null) return;
-    showDialog<void>(
-      context: context,
-      builder: (ctx) => Dialog(
-        backgroundColor: const Color(0xFF1F1C1A),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 600, maxHeight: 680),
-          child: Padding(
-            padding: const EdgeInsets.all(20),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 3,
-                      ),
-                      decoration: BoxDecoration(
-                        color: piece.highlightColor.withValues(alpha: 0.2),
-                        borderRadius: BorderRadius.circular(5),
-                        border: Border.all(color: piece.highlightColor),
-                      ),
-                      child: Text(
-                        'Plate P${plate.plateId}',
-                        style: TextStyle(
-                          fontWeight: FontWeight.w800,
-                          color: piece.highlightColor,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            piece.title,
-                            style: const TextStyle(
-                              fontSize: 15,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                          Text(
-                            plate.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 11,
-                              color: Colors.white60,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.close),
-                      onPressed: () => Navigator.of(ctx).pop(),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                Expanded(
-                  child: Center(
-                    child: AspectRatio(
-                      aspectRatio: 1,
-                      child: CustomPaint(
-                        painter: PlateMiniMapPainter(
-                          plate: plate,
-                          meshes: widget.plan.meshes,
-                          bedSizeMm: widget.plan.bedSizeMm,
-                          highlightItemIndex: piece.itemIndex,
-                          highlightComponentIndex: piece.componentIndex,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                Text(
-                  piece.orientationHint,
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(fontSize: 12, color: Colors.white70),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     final allFrontCount = widget.plan.countForFilter(AssemblyLayerFilter.all);
@@ -316,7 +226,6 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
     final rearCount =
         widget.plan.countForFilter(AssemblyLayerFilter.rearMount);
     final visible = _paintOrder(_visiblePieces);
-    final active = _activePiece;
 
     return Container(
       decoration: BoxDecoration(
@@ -376,9 +285,6 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
                 final canvasSize =
                     Size(constraints.maxWidth, constraints.maxHeight);
                 final vp = _computeViewport(canvasSize);
-                final popoverAnchor = _pinnedPiece != null
-                    ? _pinnedLocalPos
-                    : _hoverLocalPos;
 
                 return ClipRect(
                   child: Stack(
@@ -404,20 +310,14 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
                                 ? SystemMouseCursors.click
                                 : SystemMouseCursors.grab,
                             onHover: (e) {
-                              if (_pointerOverPopover) return;
                               final childPos = _viewportToChild(e.localPosition);
                               final hit = _hitTestChildPos(childPos, canvasSize);
-                              if (hit != _hoveredPiece ||
-                                  (hit != null && _pinnedPiece == null)) {
-                                setState(() {
-                                  _hoveredPiece = hit;
-                                  _hoverLocalPos = e.localPosition;
-                                });
+                              if (hit?.id != _hoveredPiece?.id) {
+                                setState(() => _hoveredPiece = hit);
                               }
                             },
                             onExit: (_) {
-                              if (_hoveredPiece != null &&
-                                  !_pointerOverPopover) {
+                              if (_hoveredPiece != null) {
                                 setState(() => _hoveredPiece = null);
                               }
                             },
@@ -436,20 +336,12 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
                                     d.localPosition,
                                     canvasSize,
                                   );
-                                  final vpPos =
-                                      _childToViewport(d.localPosition);
-                                  setState(() {
-                                    if (hit == null) {
-                                      _pinnedPiece = null;
-                                      _pinnedLocalPos = null;
-                                    } else if (_pinnedPiece?.id == hit.id) {
-                                      _pinnedPiece = null;
-                                      _pinnedLocalPos = null;
-                                    } else {
-                                      _pinnedPiece = hit;
-                                      _pinnedLocalPos = vpPos;
-                                    }
-                                  });
+                                  if (hit == null ||
+                                      _selectedPiece?.id == hit.id) {
+                                    _selectPiece(null);
+                                  } else {
+                                    _selectPiece(hit);
+                                  }
                                 },
                                 onDoubleTap: _resetZoom,
                                 child: CustomPaint(
@@ -464,7 +356,7 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
                                     oy: vp.oy,
                                     zoom: _currentZoom,
                                     hoveredId: _hoveredPiece?.id,
-                                    pinnedId: _pinnedPiece?.id,
+                                    pinnedId: _selectedPiece?.id,
                                     showGluePoints: widget.showGluePoints,
                                   ),
                                 ),
@@ -503,7 +395,7 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
                                   const SizedBox(width: 6),
                                   Flexible(
                                     child: Text(
-                                      'Pinch or scroll to zoom • Hover/tap part for plate preview',
+                                      'Pinch or scroll to zoom • Click part to inspect in right panel',
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
@@ -582,14 +474,6 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
                           ),
                         ),
                       ),
-                      // Floating Hover / Pinned Plate Preview Popover
-                      if (active != null && popoverAnchor != null)
-                        _buildPositionedPopover(
-                          piece: active,
-                          anchor: popoverAnchor,
-                          viewport: canvasSize,
-                          isPinned: _pinnedPiece?.id == active.id,
-                        ),
                     ],
                   ),
                 );
@@ -608,12 +492,15 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
   }) {
     final selected = _layerFilter == filter;
     return InkWell(
-      onTap: () => setState(() {
-        _layerFilter = filter;
-        _hoveredPiece = null;
-        _pinnedPiece = null;
-        _zoomCtrl.value = Matrix4.identity();
-      }),
+      onTap: () {
+        setState(() {
+          _layerFilter = filter;
+          _hoveredPiece = null;
+          _selectedPiece = null;
+          _zoomCtrl.value = Matrix4.identity();
+        });
+        widget.onPieceSelected?.call(null);
+      },
       borderRadius: BorderRadius.circular(8),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
@@ -650,227 +537,295 @@ class _AssemblyBlowoutViewState extends State<AssemblyBlowoutView> {
       ),
     );
   }
+}
 
-  Widget _buildPositionedPopover({
-    required BlowoutPiece piece,
-    required Offset anchor,
-    required Size viewport,
-    required bool isPinned,
-  }) {
-    const popW = 264.0;
-    const popH = 356.0;
-    const gap = 18.0;
+/// Right-panel inspector card displaying a clicked [BlowoutPiece]'s plate
+/// preview, highlighted element to take, orientation hint, and plate actions.
+class BlowoutPieceInspectorCard extends StatelessWidget {
+  final AssemblyBlowoutPlan plan;
+  final BlowoutPiece piece;
+  final Set<String> completedPlates;
+  final void Function(String plateKey)? onTogglePlateCompleted;
+  final VoidCallback? onClose;
 
-    var left = anchor.dx + gap;
-    if (left + popW > viewport.width - 10) {
-      left = anchor.dx - popW - gap;
-    }
-    left = left.clamp(10.0, math.max(10.0, viewport.width - popW - 10));
+  const BlowoutPieceInspectorCard({
+    super.key,
+    required this.plan,
+    required this.piece,
+    this.completedPlates = const {},
+    this.onTogglePlateCompleted,
+    this.onClose,
+  });
 
-    var top = anchor.dy - popH * 0.35;
-    top = top.clamp(10.0, math.max(10.0, viewport.height - popH - 10));
-
-    final plate = widget.plan.plateById[piece.plateId];
-    final plateKey = 'packed_plate_${piece.plateId}';
-    final isPrinted = widget.completedPlates.contains(plateKey);
-
-    final card = Material(
-      color: Colors.transparent,
-      child: MouseRegion(
-        onEnter: (_) => _pointerOverPopover = true,
-        onExit: (_) {
-          _pointerOverPopover = false;
-          if (_pinnedPiece == null && mounted) {
-            setState(() => _hoveredPiece = null);
-          }
-        },
-        child: Container(
-          width: popW,
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: const Color(0xFF211E1C),
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(
-              color: isPinned
-                  ? const Color(0xFFFFD166)
-                  : piece.highlightColor.withValues(alpha: 0.9),
-              width: 1.6,
-            ),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: 0.65),
-                blurRadius: 18,
-                offset: const Offset(0, 8),
-              ),
-            ],
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  Container(
-                    width: 10,
-                    height: 10,
-                    decoration: BoxDecoration(
-                      color: piece.highlightColor,
-                      shape: BoxShape.circle,
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 7,
-                      vertical: 2,
-                    ),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF3A2D23),
-                      borderRadius: BorderRadius.circular(5),
-                      border: Border.all(color: const Color(0xFFD99B5E)),
-                    ),
-                    child: Text(
-                      'Take from Plate P${piece.plateId}',
-                      style: const TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w800,
-                        color: Color(0xFFFFD166),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 2,
-                    ),
-                    decoration: BoxDecoration(
-                      color: piece.highlightColor.withValues(alpha: 0.16),
-                      borderRadius: BorderRadius.circular(5),
-                    ),
-                    child: Text(
-                      piece.isRearPart ? 'Rear' : piece.layer.label,
-                      style: TextStyle(
-                        fontSize: 10,
-                        fontWeight: FontWeight.w700,
-                        color: piece.highlightColor,
-                      ),
-                    ),
-                  ),
-                  const Spacer(),
-                  if (isPinned)
-                    InkWell(
-                      onTap: () => setState(() {
-                        _pinnedPiece = null;
-                        _pinnedLocalPos = null;
-                      }),
-                      child: const Icon(Icons.close, size: 16),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 6),
-              Text(
-                piece.title,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              const SizedBox(height: 3),
-              Text(
-                piece.orientationHint,
-                maxLines: 3,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 11,
-                  height: 1.3,
-                  color: Colors.white.withValues(alpha: 0.72),
-                ),
-              ),
-              const SizedBox(height: 8),
-              if (plate != null) ...[
-                Center(
-                  child: SizedBox(
-                    width: 190,
-                    height: 190,
-                    child: CustomPaint(
-                      painter: PlateMiniMapPainter(
-                        plate: plate,
-                        meshes: widget.plan.meshes,
-                        bedSizeMm: widget.plan.bedSizeMm,
-                        highlightItemIndex: piece.itemIndex,
-                        highlightComponentIndex: piece.componentIndex,
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  plate.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 10,
-                    color: Colors.white.withValues(alpha: 0.58),
-                  ),
-                ),
-                const SizedBox(height: 6),
+  void _openFullPlateInspector(BuildContext context) {
+    final plate = plan.plateById[piece.plateId];
+    if (plate == null) return;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: const Color(0xFF1F1C1A),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 600, maxHeight: 680),
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
                 Row(
                   children: [
-                    if (widget.onTogglePlateCompleted != null)
-                      Expanded(
-                        child: OutlinedButton.icon(
-                          onPressed: () =>
-                              widget.onTogglePlateCompleted!(plateKey),
-                          style: OutlinedButton.styleFrom(
-                            visualDensity: VisualDensity.compact,
-                            padding: const EdgeInsets.symmetric(horizontal: 6),
-                          ),
-                          icon: Icon(
-                            isPrinted
-                                ? Icons.check_circle
-                                : Icons.radio_button_unchecked,
-                            size: 14,
-                            color: isPrinted
-                                ? const Color(0xFF4CAF50)
-                                : Colors.white60,
-                          ),
-                          label: Text(
-                            isPrinted
-                                ? 'P${piece.plateId} Printed'
-                                : 'Mark P${piece.plateId}',
-                            style: const TextStyle(fontSize: 10),
-                          ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: piece.highlightColor.withValues(alpha: 0.2),
+                        borderRadius: BorderRadius.circular(5),
+                        border: Border.all(color: piece.highlightColor),
+                      ),
+                      child: Text(
+                        'Plate P${plate.plateId}',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w800,
+                          color: piece.highlightColor,
                         ),
                       ),
-                    if (widget.onTogglePlateCompleted != null)
-                      const SizedBox(width: 6),
-                    FilledButton.tonal(
-                      onPressed: () => _openFullPlateInspector(piece),
-                      style: FilledButton.styleFrom(
-                        visualDensity: VisualDensity.compact,
-                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            piece.title,
+                            style: const TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          Text(
+                            plate.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 11,
+                              color: Colors.white60,
+                            ),
+                          ),
+                        ],
                       ),
-                      child: const Text(
-                        'Inspect Plate',
-                        style: TextStyle(fontSize: 10),
-                      ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.close),
+                      onPressed: () => Navigator.of(ctx).pop(),
                     ),
                   ],
                 ),
+                const SizedBox(height: 12),
+                Expanded(
+                  child: Center(
+                    child: AspectRatio(
+                      aspectRatio: 1,
+                      child: CustomPaint(
+                        painter: PlateMiniMapPainter(
+                          plate: plate,
+                          meshes: plan.meshes,
+                          bedSizeMm: plan.bedSizeMm,
+                          highlightItemIndex: piece.itemIndex,
+                          highlightComponentIndex: piece.componentIndex,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  piece.orientationHint,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(fontSize: 12, color: Colors.white70),
+                ),
               ],
-            ],
+            ),
           ),
         ),
       ),
     );
+  }
 
-    return Positioned(
-      left: left,
-      top: top,
-      child: isPinned ? card : IgnorePointer(child: card),
+  @override
+  Widget build(BuildContext context) {
+    final plate = plan.plateById[piece.plateId];
+    final plateKey = 'packed_plate_${piece.plateId}';
+    final isPrinted = completedPlates.contains(plateKey);
+
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: const Color(0xFF211E1C),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: piece.highlightColor.withValues(alpha: 0.85),
+          width: 1.5,
+        ),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 10,
+                height: 10,
+                decoration: BoxDecoration(
+                  color: piece.highlightColor,
+                  shape: BoxShape.circle,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 8,
+                  vertical: 3,
+                ),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF3A2D23),
+                  borderRadius: BorderRadius.circular(5),
+                  border: Border.all(color: const Color(0xFFD99B5E)),
+                ),
+                child: Text(
+                  'Take from Plate P${piece.plateId}',
+                  style: const TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w800,
+                    color: Color(0xFFFFD166),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 7,
+                  vertical: 3,
+                ),
+                decoration: BoxDecoration(
+                  color: piece.highlightColor.withValues(alpha: 0.16),
+                  borderRadius: BorderRadius.circular(5),
+                ),
+                child: Text(
+                  piece.isRearPart ? 'Rear' : piece.layer.label,
+                  style: TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
+                    color: piece.highlightColor,
+                  ),
+                ),
+              ),
+              const Spacer(),
+              if (onClose != null)
+                IconButton(
+                  tooltip: 'Clear selection',
+                  icon: const Icon(Icons.close, size: 17),
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                  onPressed: onClose,
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            piece.title,
+            style: const TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            piece.orientationHint,
+            style: TextStyle(
+              fontSize: 12,
+              height: 1.35,
+              color: Colors.white.withValues(alpha: 0.78),
+            ),
+          ),
+          if (plate != null) ...[
+            const SizedBox(height: 12),
+            Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 240, maxHeight: 240),
+                child: AspectRatio(
+                  aspectRatio: 1,
+                  child: CustomPaint(
+                    painter: PlateMiniMapPainter(
+                      plate: plate,
+                      meshes: plan.meshes,
+                      bedSizeMm: plan.bedSizeMm,
+                      highlightItemIndex: piece.itemIndex,
+                      highlightComponentIndex: piece.componentIndex,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              plate.name,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 11,
+                color: Colors.white.withValues(alpha: 0.62),
+              ),
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                if (onTogglePlateCompleted != null)
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: () => onTogglePlateCompleted!(plateKey),
+                      style: OutlinedButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      icon: Icon(
+                        isPrinted
+                            ? Icons.check_circle
+                            : Icons.radio_button_unchecked,
+                        size: 15,
+                        color: isPrinted
+                            ? const Color(0xFF4CAF50)
+                            : Colors.white60,
+                      ),
+                      label: Text(
+                        isPrinted
+                            ? 'P${piece.plateId} Printed'
+                            : 'Mark P${piece.plateId}',
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                    ),
+                  ),
+                if (onTogglePlateCompleted != null) const SizedBox(width: 8),
+                FilledButton.tonal(
+                  onPressed: () => _openFullPlateInspector(context),
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                  ),
+                  child: const Text(
+                    'Inspect Plate',
+                    style: TextStyle(fontSize: 11),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
     );
   }
 }

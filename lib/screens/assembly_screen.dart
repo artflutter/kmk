@@ -32,6 +32,8 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
   int _compileGen = 0;
   ThreeMfExportResult? _exportResult;
   AssemblyBlowoutPlan? _blowoutPlan;
+  BlowoutPiece? _selectedPiece;
+  int? _lastAssemblyStep;
   Object? _compileError;
 
   static const _stepTitles = [
@@ -48,6 +50,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
   @override
   void initState() {
     super.initState();
+    _lastAssemblyStep = widget.controller.project.assemblyStepIndex;
     widget.controller.addListener(_onControllerChanged);
     _syncPlan(notify: false);
   }
@@ -71,6 +74,13 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
 
   void _onControllerChanged() {
     if (!mounted) return;
+    final curStep = widget.controller.project.assemblyStepIndex;
+    if (_lastAssemblyStep != curStep) {
+      _lastAssemblyStep = curStep;
+      if (_selectedPiece != null) {
+        setState(() => _selectedPiece = null);
+      }
+    }
     _syncPlan(notify: true);
   }
 
@@ -83,6 +93,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
         _isCompiling = false;
         _exportResult = null;
         _blowoutPlan = null;
+        _selectedPiece = null;
         _planFingerprint = null;
         _compileError = null;
       }
@@ -113,6 +124,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
         _planFingerprint = fp;
         _exportResult = cached;
         _blowoutPlan = built;
+        _selectedPiece = null;
         _isCompiling = false;
         _compileProgress = 1.0;
         _compileError = null;
@@ -173,6 +185,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
       setState(() {
         _exportResult = res;
         _blowoutPlan = built;
+        _selectedPiece = null;
         _isCompiling = false;
         _compileProgress = 1.0;
         _compileError = null;
@@ -476,6 +489,12 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
         focusRearParts: focusRearParts,
         completedPlates: ctrl.project.completedPlates,
         onTogglePlateCompleted: ctrl.togglePlateCompleted,
+        selectedPiece: _selectedPiece,
+        onPieceSelected: (piece) {
+          if (_selectedPiece?.id != piece?.id) {
+            setState(() => _selectedPiece = piece);
+          }
+        },
       );
     }
     if (_isCompiling) {
@@ -558,6 +577,22 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
     );
   }
 
+  Widget _selectedPiecePanel(KumikoController ctrl) {
+    final plan = _blowoutPlan;
+    final piece = _selectedPiece;
+    if (plan == null || piece == null) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: BlowoutPieceInspectorCard(
+        plan: plan,
+        piece: piece,
+        completedPlates: ctrl.project.completedPlates,
+        onTogglePlateCompleted: ctrl.togglePlateCompleted,
+        onClose: () => setState(() => _selectedPiece = null),
+      ),
+    );
+  }
+
   Widget _buildStepBody(
     int step,
     KumikoController ctrl,
@@ -587,10 +622,11 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                _selectedPiecePanel(ctrl),
                 _instructionCard(
                   'Inner Layer — Arrange ${calc.subpanels.length} Subpanels (${calc.nCols} cols × ${calc.nRows} rows)',
                   [
-                    'Hover or tap any colored subpanel on the assembly schema (pinch to zoom) to see its exact packed Plate (P#) preview with that piece highlighted in gold.',
+                    'Click any colored subpanel on the assembly schema (pinch to zoom) to view its exact packed Plate (P#) preview here in the right panel.',
                     'CRITICAL ORIENTATION: Large dovetails on TL & TR subpanels MUST point UP ↑. Large dovetails on BL & BR subpanels MUST point DOWN ↓.',
                     'Snap each horizontal row together first (left to right) before joining rows vertically.',
                     'Your bottom-right (BR) subpanel is ${calc.lastColWidth} wide × ${calc.lastRowHeight} tall.',
@@ -639,10 +675,11 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                _selectedPiecePanel(ctrl),
                 _instructionCard(
                   'Outer Frame Layer — Borders, Corner Frames & Glue Joints',
                   [
-                    'Each corner frame, L-border, and straight rail is highlighted in its own color around the panel perimeter. Pinch to zoom and hover/tap any piece to see its exact packed plate (P#).',
+                    'Each corner frame, L-border, and straight rail is highlighted in its own color around the panel perimeter. Pinch to zoom and click any piece to inspect its packed plate (P#) in the right panel.',
                     'Fit the 4 Corner Frames (TL, TR, BL, BR) and straight horizontal/vertical Frame Rails first, then slide the outer Border trim bars over them.',
                     'Apply a small drop of super glue at each RED dot shown between vertical subpanel rows (place scrap cardboard underneath first).',
                     if (calc.hasUnsupportedBrCorner)
@@ -677,10 +714,11 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                _selectedPiecePanel(ctrl),
                 _instructionCard(
                   'Seam Covers Layer — Snap In Front Joint Seams',
                   [
-                    'Each vertical zigzag seam, horizontal seam, and edge seam is color-coded directly on its joint line. Pinch to zoom and hover/tap any seam to see its exact printed plate (P#).',
+                    'Each vertical zigzag seam, horizontal seam, and edge seam is color-coded directly on its joint line. Pinch to zoom and click any seam to inspect its printed plate (P#) in the right panel.',
                     'Press each 6mm seam cover strip into the front joint grooves between subpanels to hide every seam seamlessly.',
                     'Top-row and bottom-row seams are mirror images — if a seam does not drop in cleanly, flip it to the opposite edge.',
                     'Optional: add a tiny dab of super glue under each seam once satisfied with the fit.',
@@ -745,11 +783,12 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                _selectedPiecePanel(ctrl),
                 _instructionCard(
                   'Flip Panel, Rear Wall Hangers, Border Standoffs & LEDs',
                   [
                     'Carefully flip the completed panel face-down onto a soft surface (support the center with cardboard/wood for wide panels).',
-                    'Hover or tap any colored rear wall hanger or 3mm border standoff rail on the rear assembly schema to locate it on its exact packed plate (P#).',
+                    'Click any colored rear wall hanger or 3mm border standoff rail on the rear assembly schema to inspect its exact packed plate (P#) in the right panel.',
                     'Attach the TL Wall Hanger at the top-left rear corner and the ${calc.wallHangerVariant} TR Wall Hanger at the top-right rear corner (auto-selected for width W=${ctrl.config.widthTriangles}).',
                     'Snap in the remaining 3mm Border Background standoff rails around the back perimeter.',
                     'Optional LED Backlighting: route an LED strip inside the Border Background channel starting from the bottom center. Total perimeter: ${ctrl.config.perimeterMeters.toStringAsFixed(2)} m${calc.needsLongLedStrip ? " (>5m: daisy-chain two strips!)" : " (fits a single 5m LED strip!)"}.',
@@ -781,18 +820,26 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
               interactive: false,
             ),
           ),
-          instructions: _instructionCard(
-            'Mount Wall Cleats & Hang Your Kumiko Art',
-            [
-              'Exact Outer Frame Dimensions:\n'
-                  '  • Width: ${wMm.toStringAsFixed(1)} mm (${(wMm / 10).toStringAsFixed(1)} cm / ${(wMm / 25.4).toStringAsFixed(2)}")\n'
-                  '  • Height: ${hMm.toStringAsFixed(1)} mm (${(hMm / 10).toStringAsFixed(1)} cm / ${(hMm / 25.4).toStringAsFixed(2)}")\n'
-                  '  • Total Depth: ${ctrl.config.totalDepthMm.toStringAsFixed(0)} mm',
-              'Hover or tap the color-coded TL & TR Wall Cleats and 0.4mm Drill Templates at the top of the assembly schema to locate them on your printed plates.',
-              'Use a spirit level to mark the top-left and top-right corners on your wall, then hold the marking templates against those marks to mark screw centers.',
-              'Drill, insert drywall anchors, and screw both wall cleats firmly into the wall.',
-              'Lift the panel evenly and engage ALL rungs of both French cleats (never hang only by the top rung!).',
-            ],
+          instructions: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _selectedPiecePanel(ctrl),
+                _instructionCard(
+                  'Mount Wall Cleats & Hang Your Kumiko Art',
+                  [
+                    'Exact Outer Frame Dimensions:\n'
+                        '  • Width: ${wMm.toStringAsFixed(1)} mm (${(wMm / 10).toStringAsFixed(1)} cm / ${(wMm / 25.4).toStringAsFixed(2)}")\n'
+                        '  • Height: ${hMm.toStringAsFixed(1)} mm (${(hMm / 10).toStringAsFixed(1)} cm / ${(hMm / 25.4).toStringAsFixed(2)}")\n'
+                        '  • Total Depth: ${ctrl.config.totalDepthMm.toStringAsFixed(0)} mm',
+                    'Click the color-coded TL & TR Wall Cleats and 0.4mm Drill Templates at the top of the assembly schema to inspect them in the right panel.',
+                    'Use a spirit level to mark the top-left and top-right corners on your wall, then hold the marking templates against those marks to mark screw centers.',
+                    'Drill, insert drywall anchors, and screw both wall cleats firmly into the wall.',
+                    'Lift the panel evenly and engage ALL rungs of both French cleats (never hang only by the top rung!).',
+                  ],
+                ),
+              ],
+            ),
           ),
         );
     }
@@ -907,17 +954,9 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
             children: [
               for (final p in layerPieces)
                 InkWell(
-                  onTap: () {
-                    final plate = plan.plateById[p.plateId];
-                    if (plate == null) return;
-                    _showPlatePreviewDialog(
-                      plate: plate,
-                      title: p.title,
-                      subtitle: plate.name,
-                      highlightItemIndex: p.itemIndex,
-                      highlightComponentIndex: p.componentIndex,
-                    );
-                  },
+                  onTap: () => setState(() {
+                    _selectedPiece = _selectedPiece?.id == p.id ? null : p;
+                  }),
                   borderRadius: BorderRadius.circular(6),
                   child: Container(
                     padding: const EdgeInsets.symmetric(
@@ -925,10 +964,15 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
                       vertical: 3,
                     ),
                     decoration: BoxDecoration(
-                      color: p.highlightColor.withValues(alpha: 0.14),
+                      color: _selectedPiece?.id == p.id
+                          ? p.highlightColor.withValues(alpha: 0.34)
+                          : p.highlightColor.withValues(alpha: 0.14),
                       borderRadius: BorderRadius.circular(6),
                       border: Border.all(
-                        color: p.highlightColor.withValues(alpha: 0.55),
+                        color: _selectedPiece?.id == p.id
+                            ? const Color(0xFFFFD166)
+                            : p.highlightColor.withValues(alpha: 0.55),
+                        width: _selectedPiece?.id == p.id ? 1.5 : 1.0,
                       ),
                     ),
                     child: Row(

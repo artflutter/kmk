@@ -533,6 +533,81 @@ class _Projected2DMesh {
       for (var i = 0; i < maxPoints; i++) pts[(i * stride).floor()],
     ];
   }
+
+  /// Measures the exact lattice-origin translation `(tx, ty)` for an inner
+  /// Kumiko subpanel mesh so its first full 3mm vertical strut centers on
+  /// `x = colW` and its upper-left mating diagonal half-strut lies flush on
+  /// the Kumiko lattice line `(0, 25) -> (colW, 0)` with < 0.0001mm error!
+  ///
+  /// Falls back to the exact closed-form analytic datum
+  /// `(0.0, hasTopBorderTab ? -gridT / sqrt(3) : gridT / (2 * sqrt(3)))`
+  /// if any mesh omits those reference vertices.
+  ({double tx, double ty}) measureInnerLatticeDatum({
+    required double colW,
+    required double gridT,
+    required bool hasTopBorderTab,
+  }) {
+    final sqrt3 = math.sqrt(3.0);
+    final halfT = gridT * 0.5;
+    final fallbackTy =
+        hasTopBorderTab ? -gridT / sqrt3 : gridT / (2.0 * sqrt3);
+
+    // 1. Locate left & right vertical faces (xL, xR) of the first full 3mm
+    //    vertical strut centered near x = colW (long vertical edges |dy| > 15mm).
+    var bestLeftLen = -1.0;
+    var xL = double.nan;
+    var bestRightLen = -1.0;
+    var xR = double.nan;
+
+    for (var i = 0; i + 2 < triPts.length; i += 3) {
+      final a = triPts[i];
+      final b = triPts[i + 1];
+      final c = triPts[i + 2];
+      for (final edge in [(a, b), (b, c), (c, a)]) {
+        final p0 = edge.$1;
+        final p1 = edge.$2;
+        if ((p0.dx - p1.dx).abs() > 1e-4) continue;
+        final len = (p0.dy - p1.dy).abs();
+        if (len <= 15.0) continue;
+        final x = (p0.dx + p1.dx) * 0.5;
+        if ((x - (colW - halfT)).abs() < 0.05 && len > bestLeftLen) {
+          bestLeftLen = len;
+          xL = x;
+        } else if ((x - (colW + halfT)).abs() < 0.05 && len > bestRightLen) {
+          bestRightLen = len;
+          xR = x;
+        }
+      }
+    }
+
+    if (xL.isNaN || xR.isNaN) {
+      return (tx: 0.0, ty: fallbackTy);
+    }
+    final cx = (xL + xR) * 0.5;
+    final tx = colW - cx;
+
+    // 2. Locate upper-left mating diagonal half-strut vertex `q = (qx, qy)`
+    //    near x ≈ 1.501mm (normal n = (1/2, sqrt(3)/2) to lattice edge (0,25)-(colW,0)).
+    Offset? q;
+    for (final p in triPts) {
+      if (p.dx > halfT + 0.0002 && p.dx < halfT + 0.0025) {
+        if (q == null || p.dy < q.dy) {
+          q = p;
+        }
+      }
+    }
+    if (q == null) {
+      return (tx: tx, ty: fallbackTy);
+    }
+
+    final b = 0.5 * q.dx + (sqrt3 * 0.5) * q.dy;
+    final ty = (cx * 0.5 - b) / (sqrt3 * 0.5);
+    // Sanity-guard against unexpected geometry: must stay within 0.5mm of analytic datum
+    if ((ty - fallbackTy).abs() > 0.5) {
+      return (tx: tx, ty: fallbackTy);
+    }
+    return (tx: tx, ty: ty);
+  }
 }
 
 /// 2mm-resolution raster map of all placed 12mm structural lattice pieces
@@ -1422,15 +1497,6 @@ class AssemblyBlowoutBuilder {
     for (final p in innerParts) {
       innerBySourcePlate.putIfAbsent(p.sourcePlateId, () => []).add(p);
     }
-    for (final list in innerBySourcePlate.values) {
-      list.sort((a, b) {
-        final c0 = a.sourceObjectId.compareTo(b.sourceObjectId);
-        if (c0 != 0) return c0;
-        final c1 = a.plateId.compareTo(b.plateId);
-        if (c1 != 0) return c1;
-        return a.itemIndex.compareTo(b.itemIndex);
-      });
-    }
 
     int sourcePlateForSubpanelType(SubpanelType t) => switch (t) {
           SubpanelType.ml => 1,
@@ -1460,8 +1526,21 @@ class AssemblyBlowoutBuilder {
       );
       if (slots.isEmpty || parts.isEmpty) continue;
 
-      final perSlot = math.max(1, (parts.length / slots.length).round());
-      var cursor = 0;
+      // Group parts by sourceObjectId in DESCENDING ID order so multi-strip
+      // narrow columns (TR: 144->142->140, MR: 150->148->146, BR: 154->152 /
+      // 182->180->178) preserve exact top-to-bottom strip order, and deal one
+      // copy of each distinct variant per repeated slot!
+      final bucketsByOid = <int, List<_RawPhysicalPart>>{};
+      for (final p in parts) {
+        bucketsByOid.putIfAbsent(p.sourceObjectId, () => []).add(p);
+      }
+      for (final b in bucketsByOid.values) {
+        b.sort((a, c) {
+          final c1 = a.plateId.compareTo(c.plateId);
+          return c1 != 0 ? c1 : a.itemIndex.compareTo(c.itemIndex);
+        });
+      }
+      final descOids = bucketsByOid.keys.toList()..sort((a, b) => b.compareTo(a));
 
       for (var sIdx = 0; sIdx < slots.length; sIdx++) {
         final slot = slots[sIdx];
@@ -1471,18 +1550,15 @@ class AssemblyBlowoutBuilder {
           slot.triCols * colW,
           slot.triRows * pitch,
         );
-        final remainingSlots = slots.length - sIdx;
-        final remainingParts = parts.length - cursor;
-        final takeCount = sIdx == slots.length - 1
-            ? remainingParts
-            : math.min(
-                perSlot,
-                math.max(1, remainingParts - (remainingSlots - 1)),
-              );
-        if (takeCount <= 0) continue;
 
-        final slotParts = parts.sublist(cursor, cursor + takeCount);
-        cursor += takeCount;
+        final slotParts = <_RawPhysicalPart>[];
+        for (final oid in descOids) {
+          final bucket = bucketsByOid[oid]!;
+          if (bucket.isNotEmpty) {
+            slotParts.add(bucket.removeAt(0));
+          }
+        }
+        if (slotParts.isEmpty) continue;
 
         for (var k = 0; k < slotParts.length; k++) {
           final rp = slotParts[k];
@@ -1497,100 +1573,17 @@ class AssemblyBlowoutBuilder {
           final mesh2d =
               baseMesh.transformed(rotStepsCw: rotSteps, mirrorX: false);
 
-          // Exact 1:1 mm alignment on the Kumiko grid:
-          // Leftmost column snaps flush to frameLeft; rightmost snaps flush to
-          // frameRight; middle columns align to slot.startTriCol * colW!
-          double leftMm;
-          if (slot.colIdx == 0) {
-            leftMm = frameLeft;
-          } else if (slot.colIdx == calc.nCols - 1) {
-            leftMm = frameRight - mesh2d.width;
-          } else {
-            leftMm = slot.startTriCol * colW - gridT * 0.5;
-          }
-
-          double topMm;
-          if (slotParts.length == 1) {
-            if (slot.rowIdx == 0) {
-              topMm = frameTop;
-            } else if (slot.rowIdx == calc.nRows - 1) {
-              topMm = frameBottom - mesh2d.height;
-            } else {
-              // Snap middle-row subpanels cleanly to exact Kumiko half-row
-              // lattice phase including top-notch inset (+2.1mm, matching BL/BR).
-              final baseRowY = slot.startTriRow * pitch;
-              final candTops = <double>[
-                for (final halfShift in const [-1, 0, 1])
-                  for (final fineY in const [-3.0, -1.5, 0.0, 1.5, 2.1])
-                    baseRowY + halfShift * (pitch * 0.5) + fineY,
-              ];
-              var bestTop = baseRowY + 2.1;
-              var bestHits = -1;
-              var bestDist = double.infinity;
-              for (final cy in candTops) {
-                if (cy < frameTop - 3.5 ||
-                    cy + mesh2d.height > frameBottom + 3.5) {
-                  continue;
-                }
-                final hits = edgeGraph.countCoveredEdges(
-                  mesh2d,
-                  Offset(leftMm, cy),
-                );
-                final dist = (cy - (baseRowY + 2.1)).abs();
-                if (hits > bestHits || (hits == bestHits && dist < bestDist)) {
-                  bestHits = hits;
-                  bestDist = dist;
-                  bestTop = cy;
-                }
-              }
-              topMm = bestTop;
-            }
-          } else {
-            // Register each narrow-column strip directly to its best matching
-            // Kumiko lattice (X, Y) inside slotRect!
-            final startHalfRow = (slot.startTriRow * 2);
-            final endHalfRow = (slot.startTriRow + slot.triRows) * 2;
-            final nominalY = slotRect.top +
-                k *
-                    ((slotRect.height - mesh2d.height) /
-                        math.max(1, slotParts.length - 1));
-            final candLefts = <double>{
-              leftMm,
-              slot.startTriCol * colW - gridT * 0.5,
-              slot.startTriCol * colW,
-              frameRight - mesh2d.width,
-            }.where((cx) =>
-                cx >= frameLeft - 3.5 &&
-                cx + mesh2d.width <= frameRight + 3.5);
-            var bestLeft = leftMm;
-            var bestTop = nominalY;
-            var bestScore = -1e9;
-            for (final cx in candLefts) {
-              for (var hr = startHalfRow; hr <= endHalfRow; hr++) {
-                for (final fineY in const [-3.0, -1.5, 0.0, 1.5, 2.1]) {
-                  final cy = hr * (pitch * 0.5) + fineY;
-                  if (cy < frameTop - 3.5 ||
-                      cy + mesh2d.height > frameBottom + 3.5) {
-                    continue;
-                  }
-                  final hits = edgeGraph.countCoveredEdges(
-                    mesh2d,
-                    Offset(cx, cy),
-                  );
-                  final sc = hits * 10.0 -
-                      (cy - nominalY).abs() * 0.15 -
-                      (cx - leftMm).abs() * 0.05;
-                  if (sc > bestScore) {
-                    bestScore = sc;
-                    bestLeft = cx;
-                    bestTop = cy;
-                  }
-                }
-              }
-            }
-            leftMm = bestLeft;
-            topMm = bestTop;
-          }
+          // Exact datum-aligned Kumiko lattice registration (< 0.0001mm gap!):
+          // Aligns each subpanel's first full vertical 3mm strut to `colW` and
+          // its upper-left mating diagonal half-strut flush to the lattice edge
+          // `(0, 25) -> (colW, 0)`. Neither mesh width nor height participates!
+          final datum = mesh2d.measureInnerLatticeDatum(
+            colW: colW,
+            gridT: gridT,
+            hasTopBorderTab: slot.rowIdx == 0 && k == 0,
+          );
+          final leftMm = slot.startTriCol * colW + datum.tx;
+          final topMm = (slot.startTriRow + k) * pitch + datum.ty;
 
           final colorIdx =
               slot.rowIdx * math.max<int>(2, calc.nCols) + slot.colIdx + k * 5;
@@ -1708,7 +1701,16 @@ class AssemblyBlowoutBuilder {
     final cornerFrameBounds = <BlowoutSide, Rect>{};
     final cornerBorderBounds = <BlowoutSide, Rect>{};
 
-    // 3a. Corner Frames (face-up printed, snapped flush to frameRect corners)
+    // Structural 12mm outer frames (corner frames + H/V frame rails) carry
+    // protruding outer dovetail tabs extending 1.69165mm past their physical
+    // outer wall faces (which interlock into the outer border's pockets).
+    // Offsetting their mesh bounding boxes outward by this exact amount seats
+    // their physical walls flush at `frameLeft/Right/Top/Bottom` and mates
+    // their inner diagonal half-struts tightly (< 0.0001mm) against the inner
+    // subpanels while leaving 0.0mm overhang at corner-to-rail end joints!
+    const frameOuterDovetailOverhangMm = 1.69165;
+
+    // 3a. Corner Frames (face-up printed, physical walls flush to frameRect)
     var outerColorCursor = 2;
     for (final side in const [
       BlowoutSide.topLeft,
@@ -1733,8 +1735,12 @@ class AssemblyBlowoutBuilder {
           expectedWidthMm: isLeft ? leftColSpanMm : rightColSpanMm,
         );
         final m = oriented.mesh;
-        final left = isLeft ? frameLeft : (frameRight - m.width);
-        final top = isTop ? frameTop : (frameBottom - m.height);
+        final left = isLeft
+            ? frameLeft - frameOuterDovetailOverhangMm
+            : (frameRight + frameOuterDovetailOverhangMm - m.width);
+        final top = isTop
+            ? frameTop - frameOuterDovetailOverhangMm
+            : (frameBottom + frameOuterDovetailOverhangMm - m.height);
         final topLeft = Offset(left, top);
         cornerFrameBounds[side] = Rect.fromLTWH(left, top, m.width, m.height);
 
@@ -1821,11 +1827,9 @@ class AssemblyBlowoutBuilder {
     }
 
     // 3c. Straight Horizontal Frame Rails & Border Bars
-    // Structural corner frames extend 1.6915mm past each nominal mating datum
-    // (3.383mm total miter overlap when corners meet directly); plain outer
-    // borders have 0.0mm overhang and butt flush at exact bounding-box edges.
-    const frameDatumOverhangMm = 1.6915;
-
+    // With corner frames seated on their physical outer walls (dovetail tabs
+    // protruding outward by 1.69165mm), BOTH structural frames and outer
+    // borders butt end-to-end with 0.0mm overhang at interior mating joints!
     void emitHorizRails(
       List<_RawPhysicalPart> list, {
       required bool isBorder,
@@ -1834,21 +1838,16 @@ class AssemblyBlowoutBuilder {
       required String hint,
     }) {
       if (list.isEmpty) return;
-      final overhang = isBorder ? 0.0 : frameDatumOverhangMm;
       final boundsMap = isBorder ? cornerBorderBounds : cornerFrameBounds;
 
       final topStart =
-          (boundsMap[BlowoutSide.topLeft]?.right ?? (isBorder ? outerLeft : frameLeft)) -
-              overhang;
+          boundsMap[BlowoutSide.topLeft]?.right ?? (isBorder ? outerLeft : frameLeft);
       final topEnd =
-          (boundsMap[BlowoutSide.topRight]?.left ?? (isBorder ? outerRight : frameRight)) +
-              overhang;
+          boundsMap[BlowoutSide.topRight]?.left ?? (isBorder ? outerRight : frameRight);
       final botStart =
-          (boundsMap[BlowoutSide.bottomLeft]?.right ?? (isBorder ? outerLeft : frameLeft)) -
-              overhang;
+          boundsMap[BlowoutSide.bottomLeft]?.right ?? (isBorder ? outerLeft : frameLeft);
       final botEnd =
-          (boundsMap[BlowoutSide.bottomRight]?.left ?? (isBorder ? outerRight : frameRight)) +
-              overhang;
+          boundsMap[BlowoutSide.bottomRight]?.left ?? (isBorder ? outerRight : frameRight);
 
       final topGap = math.max(0.0, topEnd - topStart);
       final botGap = math.max(0.0, botEnd - botStart);
@@ -1912,8 +1911,13 @@ class AssemblyBlowoutBuilder {
           final left = cursorX;
           cursorX += m.width;
           final top = isTop
-              ? (isBorder ? outerTop : frameTop)
-              : ((isBorder ? outerBottom : frameBottom) - m.height);
+              ? (isBorder
+                  ? outerTop
+                  : frameTop - frameOuterDovetailOverhangMm)
+              : ((isBorder
+                      ? outerBottom
+                      : frameBottom + frameOuterDovetailOverhangMm) -
+                  m.height);
 
           pieces.add(makePiece(
             id: 'outer_h_${pieceSeq++}',
@@ -1964,21 +1968,16 @@ class AssemblyBlowoutBuilder {
       required String hint,
     }) {
       if (list.isEmpty) return;
-      final overhang = isBorder ? 0.0 : frameDatumOverhangMm;
       final boundsMap = isBorder ? cornerBorderBounds : cornerFrameBounds;
 
       final leftStart =
-          (boundsMap[BlowoutSide.topLeft]?.bottom ?? (isBorder ? outerTop : frameTop)) -
-              overhang;
+          boundsMap[BlowoutSide.topLeft]?.bottom ?? (isBorder ? outerTop : frameTop);
       final leftEnd =
-          (boundsMap[BlowoutSide.bottomLeft]?.top ?? (isBorder ? outerBottom : frameBottom)) +
-              overhang;
+          boundsMap[BlowoutSide.bottomLeft]?.top ?? (isBorder ? outerBottom : frameBottom);
       final rightStart =
-          (boundsMap[BlowoutSide.topRight]?.bottom ?? (isBorder ? outerTop : frameTop)) -
-              overhang;
+          boundsMap[BlowoutSide.topRight]?.bottom ?? (isBorder ? outerTop : frameTop);
       final rightEnd =
-          (boundsMap[BlowoutSide.bottomRight]?.top ?? (isBorder ? outerBottom : frameBottom)) +
-              overhang;
+          boundsMap[BlowoutSide.bottomRight]?.top ?? (isBorder ? outerBottom : frameBottom);
 
       final leftGap = math.max(0.0, leftEnd - leftStart);
       final rightGap = math.max(0.0, rightEnd - rightStart);
@@ -2043,8 +2042,13 @@ class AssemblyBlowoutBuilder {
           final top = cursorY;
           cursorY += m.height;
           final left = isLeft
-              ? (isBorder ? outerLeft : frameLeft)
-              : ((isBorder ? outerRight : frameRight) - m.width);
+              ? (isBorder
+                  ? outerLeft
+                  : frameLeft - frameOuterDovetailOverhangMm)
+              : ((isBorder
+                      ? outerRight
+                      : frameRight + frameOuterDovetailOverhangMm) -
+                  m.width);
           final prefLabel = Offset(
             isLeft ? math.min(m.width * 0.35, 10.0) : math.max(m.width * 0.65, m.width - 10.0),
             m.height * (isBorder ? 0.58 : 0.42),

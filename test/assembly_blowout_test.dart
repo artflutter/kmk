@@ -327,8 +327,9 @@ void main() {
       checkBorderEdge(edgeName: 'Top', startCoord: tlB.right, endCoord: trB.left, railIntervals: topHB);
       checkBorderEdge(edgeName: 'Bottom', startCoord: blB.right, endCoord: brB.left, railIntervals: botHB);
 
-      // Structural frame mating datum checks (1.6915mm corner miter overhang)
-      const frameOverhang = 1.6915;
+      // Structural frame mating datum checks (outer dovetails overhang outward
+      // by 1.69165mm, so interior corner-to-rail end joints butt flush at 0.0mm!)
+      const frameOverhang = 0.0;
       final tlF = cornerBy(BlowoutPartRole.cornerFrame, BlowoutSide.topLeft).assembledBoundsMm;
       final trF = cornerBy(BlowoutPartRole.cornerFrame, BlowoutSide.topRight).assembledBoundsMm;
       final blF = cornerBy(BlowoutPartRole.cornerFrame, BlowoutSide.bottomLeft).assembledBoundsMm;
@@ -632,6 +633,143 @@ void main() {
           frameBytes: bytes250,
           label: 'Medium_${w}x$h',
           minCoverageRatio: 1.0 - 1e-6,
+        );
+      }
+    },
+  );
+
+  test(
+    'Inner subpanels mate tightly on exact Kumiko lattice datums with 0 gap across Small & Medium panels',
+    () {
+      void verifyInnerTightFit({
+        required PanelConfig config,
+        required Uint8List frameBytes,
+        required String label,
+      }) {
+        final grid = KumikoGrid.fromConfig(config);
+        final colW = grid.colWidthMm;
+        final cells = <String, TriangleCellDesign>{
+          for (final c in grid.cells)
+            c.key: const TriangleCellDesign(
+              patternId: 'asanoha',
+              color: Color(0xFFD3B7A7),
+            ),
+        };
+        final project = KumikoProject(
+          id: 'tight_$label',
+          name: 'Tight $label',
+          createdAt: DateTime(2026),
+          updatedAt: DateTime(2026),
+          config: config,
+          cells: cells,
+        );
+        final calc = PanelCalculator.calculate(config, cells);
+        final res = MakerWorldAutomator.compile(
+          project: project,
+          frameTemplateBytes: frameBytes,
+          insertsTemplateBytes: bytesInserts,
+          encodeZip: false,
+        );
+        final plan = AssemblyBlowoutBuilder.build(
+          project: project,
+          grid: grid,
+          calc: calc,
+          exportResult: res,
+        );
+
+        final inners = plan.piecesForLayer(AssemblyLayerFilter.inner);
+        expect(inners, isNotEmpty, reason: label);
+
+        // 1. Every inner subpanel's left edge must sit within 0.05mm of an
+        //    exact integer multiple of colW (never shifted ±1.5mm!).
+        for (final p in inners) {
+          final colFloat = p.assembledBoundsMm.left / colW;
+          final colErr = (colFloat - colFloat.round()).abs() * colW;
+          expect(
+            colErr,
+            lessThan(0.05),
+            reason:
+                '$label ${p.id} (${p.shortLabel}) left=${p.assembledBoundsMm.left.toStringAsFixed(3)} off lattice colW by ${colErr.toStringAsFixed(3)}mm',
+          );
+        }
+
+        // 2. Every shared diagonal Kumiko lattice edge between two adjacent
+        //    inner subpanels must be covered tightly (< 0.4mm!) by BOTH pieces!
+        final edges = <({Offset p25, Offset p50, Offset p75})>[];
+        final seen = <String>{};
+        String pk(Offset p) => '${(p.dx * 10).round()},${(p.dy * 10).round()}';
+        for (final c in grid.cells) {
+          final v = c.outlineVertices;
+          for (final (u, w) in [(v[0], v[1]), (v[1], v[2]), (v[2], v[0])]) {
+            if ((u.dx - w.dx).abs() < 10.0 || (u.dy - w.dy).abs() < 5.0) continue;
+            final ku = pk(u), kw = pk(w);
+            final k = ku.compareTo(kw) <= 0 ? '$ku|$kw' : '$kw|$ku';
+            if (!seen.add(k)) continue;
+            edges.add((
+              p25: Offset.lerp(u, w, 0.25)!,
+              p50: Offset.lerp(u, w, 0.50)!,
+              p75: Offset.lerp(u, w, 0.75)!,
+            ));
+          }
+        }
+
+        bool coversTight(Path path, Offset pt, double tol) {
+          if (path.contains(pt)) return true;
+          return path.contains(Offset(pt.dx + tol, pt.dy)) ||
+              path.contains(Offset(pt.dx - tol, pt.dy)) ||
+              path.contains(Offset(pt.dx, pt.dy + tol)) ||
+              path.contains(Offset(pt.dx, pt.dy - tol));
+        }
+
+        var tightInnerJoints = 0;
+        var looseInnerJoints = 0;
+        for (final e in edges) {
+          var tightOwners = 0;
+          var looseOwners = 0;
+          for (final p in inners) {
+            if (!p.assembledBoundsMm.inflate(3.0).contains(e.p50)) continue;
+            if (coversTight(p.meshPathMm, e.p50, 0.35) &&
+                coversTight(p.meshPathMm, e.p25, 0.35) &&
+                coversTight(p.meshPathMm, e.p75, 0.35)) {
+              tightOwners++;
+            }
+            if (coversTight(p.meshPathMm, e.p50, 2.4) &&
+                coversTight(p.meshPathMm, e.p25, 2.4) &&
+                coversTight(p.meshPathMm, e.p75, 2.4)) {
+              looseOwners++;
+            }
+          }
+          if (tightOwners >= 2) tightInnerJoints++;
+          if (looseOwners >= 2) looseInnerJoints++;
+        }
+
+        expect(tightInnerJoints, greaterThan(0),
+            reason: '$label must have tightly mated inner subpanel joints');
+        expect(tightInnerJoints, equals(looseInnerJoints),
+            reason:
+                '$label every adjacent inner joint must mate tightly (<0.35mm): tight=$tightInnerJoints vs loose=$looseInnerJoints');
+      }
+
+      for (final (w, h) in const [(5, 4), (5, 5), (6, 6), (7, 7), (8, 8)]) {
+        verifyInnerTightFit(
+          config: PanelConfig(
+            widthTriangles: w,
+            heightTriangles: h,
+            bedPreset: PrinterBedPreset.small180,
+          ),
+          frameBytes: bytes180,
+          label: 'Small_${w}x$h',
+        );
+      }
+      for (final (w, h) in const [(8, 8), (12, 14), (16, 14)]) {
+        verifyInnerTightFit(
+          config: PanelConfig(
+            widthTriangles: w,
+            heightTriangles: h,
+            bedPreset: PrinterBedPreset.medium250,
+          ),
+          frameBytes: bytes250,
+          label: 'Medium_${w}x$h',
         );
       }
     },

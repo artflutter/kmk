@@ -1083,7 +1083,7 @@ class MakerWorldAutomator {
     final utilPct = (bed.utilizationRatio * 100).round();
 
     return _FinalPlate(
-      name: 'Frame ${bIdx + 1}: $summary$more ($utilPct% bed)',
+      name: 'Frame ${bIdx + 1} - $summary$more ($utilPct% bed)',
       category: 'Frame Components',
       filamentColor: frameColor,
       filamentName: frameName,
@@ -1148,8 +1148,8 @@ class MakerWorldAutomator {
       for (var p = 0; p < packedBeds.length; p++) {
         finalPlates.add(_FinalPlate(
           name: packedBeds.length == 1
-              ? 'BG Triangles — $colorName (${toPack.length} pcs)'
-              : 'BG Triangles — $colorName (${p + 1}/${packedBeds.length})',
+              ? 'BG Triangles - $colorName (${toPack.length} pcs)'
+              : 'BG Triangles - $colorName (${p + 1} of ${packedBeds.length})',
           category: 'Background Inserts',
           filamentColor: data.color,
           filamentName: colorName,
@@ -1204,10 +1204,11 @@ class MakerWorldAutomator {
           ),
         );
 
+        final safePatLabel = _sanitizeBambuName(pat.makerWorldLabel);
         for (var i = 0; i < g.fullCount; i++) {
           toPack.add((
             key: fullKey,
-            name: '${pat.makerWorldLabel}_Full_${i + 1}',
+            name: '${safePatLabel}_Full_${i + 1}',
             mesh: fullMesh,
           ));
         }
@@ -1225,7 +1226,7 @@ class MakerWorldAutomator {
             for (var i = 0; i < g.leftHalfCount; i++) {
               toPack.add((
                 key: leftKey,
-                name: '${pat.makerWorldLabel}_HalfA_${i + 1}',
+                name: '${safePatLabel}_HalfA_${i + 1}',
                 mesh: leftMesh,
               ));
             }
@@ -1245,7 +1246,7 @@ class MakerWorldAutomator {
             for (var i = 0; i < g.rightHalfCount; i++) {
               toPack.add((
                 key: rightKey,
-                name: '${pat.makerWorldLabel}_HalfB_${i + 1}',
+                name: '${safePatLabel}_HalfB_${i + 1}',
                 mesh: rightMesh,
               ));
             }
@@ -1265,8 +1266,8 @@ class MakerWorldAutomator {
       for (var p = 0; p < packedBeds.length; p++) {
         finalPlates.add(_FinalPlate(
           name: packedBeds.length == 1
-              ? 'Pattern Inserts — $colorName (${toPack.length} pcs)'
-              : 'Pattern Inserts — $colorName (${p + 1}/${packedBeds.length})',
+              ? 'Pattern Inserts - $colorName (${toPack.length} pcs)'
+              : 'Pattern Inserts - $colorName (${p + 1} of ${packedBeds.length})',
           category: 'Pattern Inserts',
           filamentColor: color,
           filamentName: colorName,
@@ -1381,10 +1382,18 @@ class MakerWorldAutomator {
             if (src.settingsElement != null) {
               final cloned = src.settingsElement!.copy();
               cloned.setAttribute('id', '$rootId');
+              for (final md in cloned.findAllElements('metadata')) {
+                if (md.getAttribute('key') == 'name') {
+                  final rawVal = md.getAttribute('value');
+                  if (rawVal != null) {
+                    md.setAttribute('value', _sanitizeBambuName(rawVal));
+                  }
+                }
+              }
               configObjectsBuf.writeln(cloned.toXmlString(pretty: true));
             } else {
               configObjectsBuf.writeln('''  <object id="$rootId">
-    <metadata key="name" value="${_xmlEscape(src.name)}"/>
+    <metadata key="name" value="${_xmlEscape(_sanitizeBambuName(src.name))}"/>
     <metadata key="extruder" value="1"/>
   </object>''');
             }
@@ -1443,8 +1452,9 @@ class MakerWorldAutomator {
             );
 
             final s = item.settings;
+            final safeItemName = _xmlEscape(_sanitizeBambuName(item.displayName));
             configObjectsBuf.writeln('''  <object id="$rootId">
-    <metadata key="name" value="${_xmlEscape(item.displayName)}"/>
+    <metadata key="name" value="$safeItemName"/>
     <metadata key="extruder" value="${item.extruderIndex}"/>
     <metadata key="layer_height" value="${s.layerHeight}"/>
     <metadata key="initial_layer_print_height" value="${s.initialLayerHeight}"/>
@@ -1455,7 +1465,7 @@ class MakerWorldAutomator {
     <metadata key="top_shell_layers" value="${s.topShellLayers}"/>
     <metadata key="bottom_shell_layers" value="${s.bottomShellLayers}"/>
     <part id="${info.subObjId}" subtype="normal_part">
-      <metadata key="name" value="${_xmlEscape(item.displayName)}"/>
+      <metadata key="name" value="$safeItemName"/>
       <metadata key="extruder" value="${item.extruderIndex}"/>
       <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>
       <mesh_stat edges_fixed="0" degenerate_facets="0" facets_removed="0" facets_reversed="0" backwards_edges="0"/>
@@ -1483,7 +1493,7 @@ class MakerWorldAutomator {
             : '\n    <metadata key="layer_height" value="${fp.settings.layerHeight}"/>';
         configPlatesBuf.writeln('''  <plate>
     <metadata key="plater_id" value="$plateId"/>
-    <metadata key="plater_name" value="${_xmlEscape(fp.name)}"/>
+    <metadata key="plater_name" value="${_xmlEscape(_sanitizeBambuName(fp.name))}"/>
     <metadata key="locked" value="false"/>
     <metadata key="filament_map_mode" value="Auto For Flush"/>$plateLayerHeightXml
 $plateInstancesXml  </plate>''');
@@ -1677,10 +1687,11 @@ $configAssembleBuf  </assemble>
           ),
         );
 
+        final safePatLabel = _sanitizeBambuName(pat.makerWorldLabel);
         for (var i = 0; i < g.fullCount; i++) {
           toPack.add((
             key: fullKey,
-            name: '${pat.makerWorldLabel}_Full_${i + 1}',
+            name: '${safePatLabel}_Full_${i + 1}',
             mesh: fullMesh,
           ));
         }
@@ -1699,7 +1710,7 @@ $configAssembleBuf  </assemble>
             for (var i = 0; i < g.leftHalfCount; i++) {
               toPack.add((
                 key: leftKey,
-                name: '${pat.makerWorldLabel}_HalfA_${i + 1}',
+                name: '${safePatLabel}_HalfA_${i + 1}',
                 mesh: leftMesh,
               ));
             }
@@ -1720,7 +1731,7 @@ $configAssembleBuf  </assemble>
             for (var i = 0; i < g.rightHalfCount; i++) {
               toPack.add((
                 key: rightKey,
-                name: '${pat.makerWorldLabel}_HalfB_${i + 1}',
+                name: '${safePatLabel}_HalfB_${i + 1}',
                 mesh: rightMesh,
               ));
             }
@@ -1746,8 +1757,8 @@ $configAssembleBuf  </assemble>
       for (var p = 0; p < packedBeds.length; p++) {
         finalPlates.add(_FinalPlate(
           name: packedBeds.length == 1
-              ? 'Pattern Inserts — $colorName (${toPack.length} pcs)'
-              : 'Pattern Inserts — $colorName (${p + 1}/${packedBeds.length})',
+              ? 'Pattern Inserts - $colorName (${toPack.length} pcs)'
+              : 'Pattern Inserts - $colorName (${p + 1} of ${packedBeds.length})',
           category: 'Pattern Inserts',
           filamentColor: color,
           filamentName: colorName,
@@ -1865,10 +1876,18 @@ $configAssembleBuf  </assemble>
             if (src.settingsElement != null) {
               final cloned = src.settingsElement!.copy();
               cloned.setAttribute('id', '$rootId');
+              for (final md in cloned.findAllElements('metadata')) {
+                if (md.getAttribute('key') == 'name') {
+                  final rawVal = md.getAttribute('value');
+                  if (rawVal != null) {
+                    md.setAttribute('value', _sanitizeBambuName(rawVal));
+                  }
+                }
+              }
               configObjectsBuf.writeln(cloned.toXmlString(pretty: true));
             } else {
               configObjectsBuf.writeln('''  <object id="$rootId">
-    <metadata key="name" value="${_xmlEscape(src.name)}"/>
+    <metadata key="name" value="${_xmlEscape(_sanitizeBambuName(src.name))}"/>
     <metadata key="extruder" value="1"/>
   </object>''');
             }
@@ -1927,8 +1946,9 @@ $configAssembleBuf  </assemble>
             );
 
             final s = item.settings;
+            final safeItemName = _xmlEscape(_sanitizeBambuName(item.displayName));
             configObjectsBuf.writeln('''  <object id="$rootId">
-    <metadata key="name" value="${_xmlEscape(item.displayName)}"/>
+    <metadata key="name" value="$safeItemName"/>
     <metadata key="extruder" value="${item.extruderIndex}"/>
     <metadata key="layer_height" value="${s.layerHeight}"/>
     <metadata key="initial_layer_print_height" value="${s.initialLayerHeight}"/>
@@ -1939,7 +1959,7 @@ $configAssembleBuf  </assemble>
     <metadata key="top_shell_layers" value="${s.topShellLayers}"/>
     <metadata key="bottom_shell_layers" value="${s.bottomShellLayers}"/>
     <part id="${info.subObjId}" subtype="normal_part">
-      <metadata key="name" value="${_xmlEscape(item.displayName)}"/>
+      <metadata key="name" value="$safeItemName"/>
       <metadata key="extruder" value="${item.extruderIndex}"/>
       <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>
       <mesh_stat edges_fixed="0" degenerate_facets="0" facets_removed="0" facets_reversed="0" backwards_edges="0"/>
@@ -1967,7 +1987,7 @@ $configAssembleBuf  </assemble>
             : '\n    <metadata key="layer_height" value="${fp.settings.layerHeight}"/>';
         configPlatesBuf.writeln('''  <plate>
     <metadata key="plater_id" value="$plateId"/>
-    <metadata key="plater_name" value="${_xmlEscape(fp.name)}"/>
+    <metadata key="plater_name" value="${_xmlEscape(_sanitizeBambuName(fp.name))}"/>
     <metadata key="locked" value="false"/>
     <metadata key="filament_map_mode" value="Auto For Flush"/>$plateLayerHeightXml
 $plateInstancesXml  </plate>''');
@@ -2882,6 +2902,14 @@ $configAssembleBuf  </assemble>
         ? s.replaceFirst(RegExp(r'0+$'), '').replaceFirst(RegExp(r'\.$'), '')
         : s;
   }
+
+  /// Bambu Studio rejects `< > : / \ | ? * "` (and their XML escapes) in any
+  /// plate, object, or part name (`Metadata/model_settings.config`).
+  static String _sanitizeBambuName(String s) => s
+      .replaceAll(RegExp(r'[<>:/\\|?*"]+'), '-')
+      .replaceAll('&', 'and')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
 
   static String _xmlEscape(String s) => s
       .replaceAll('&', '&amp;')

@@ -119,6 +119,24 @@ void verifyBambuStudio3mf({
   final msDoc = XmlDocument.parse(
     utf8.decode(files['Metadata/model_settings.config']!.content as List<int>),
   );
+  // Bambu Studio rejects `<>:/\|?*"` (and XML escapes) in plate/object/part names!
+  final forbiddenBambuChars = RegExp(r'[<>:/\\|?*"]');
+  for (final md in msDoc.findAllElements('metadata')) {
+    final k = md.getAttribute('key');
+    if (k == 'name' || k == 'plater_name') {
+      final v = md.getAttribute('value') ?? '';
+      expect(
+        forbiddenBambuChars.hasMatch(v),
+        isFalse,
+        reason: '$caseName Bambu Studio forbidden char in $k="$v"',
+      );
+      expect(
+        v.contains('&'),
+        isFalse,
+        reason: '$caseName unescaped/entity ampersand in $k="$v"',
+      );
+    }
+  }
   final objectNames = <int, String>{};
   for (final obj in msDoc.rootElement.findElements('object')) {
     final oid = int.parse(obj.getAttribute('id')!);

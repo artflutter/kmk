@@ -7,6 +7,7 @@ import 'package:kmk/main.dart';
 import 'package:kmk/models/kumiko_project.dart';
 import 'package:kmk/state/kumiko_controller.dart';
 import 'package:kmk/storage/project_storage.dart';
+import 'package:kmk/widgets/custom_color_button.dart';
 
 class _FakeStorage implements ProjectStorage {
   final Map<String, KumikoProject> store = {};
@@ -41,6 +42,46 @@ class _FakeStorage implements ProjectStorage {
 }
 
 void main() {
+  testWidgets('custom colors update setup, insert and background controls', (tester) async {
+    tester.view.physicalSize = const Size(1440, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final ctrl = KumikoController(storage: _FakeStorage());
+    await ctrl.initialize();
+    await tester.pumpWidget(KumikoDesignerApp(controller: ctrl));
+    await tester.pumpAndSettle();
+
+    Future<void> pick(Finder button, String hex) async {
+      await tester.ensureVisible(button);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      await tester.enterText(find.widgetWithText(TextField, 'Hex color'), hex);
+      await tester.tap(find.text('Use color'));
+      await tester.pumpAndSettle();
+    }
+
+    await pick(find.byType(CustomColorButton).at(0), '#123456');
+    await pick(find.byType(CustomColorButton).at(1), '#ABCDEF');
+    await pick(find.byType(CustomColorButton).at(2), '#654321');
+    expect(ctrl.config.frameColor.toARGB32(), 0xFF123456);
+    expect(ctrl.config.borderColor.toARGB32(), 0xFFABCDEF);
+    expect(ctrl.config.defaultBgColor.toARGB32(), 0xFF654321);
+
+    await tester.tap(find.text('2. Design'));
+    await tester.pumpAndSettle();
+    await pick(find.byType(CustomColorButton), '#12ABEF');
+    expect(ctrl.activeColor.toARGB32(), 0xFF12ABEF);
+    await tester.tap(find.byTooltip('Paint Background Triangle Color'));
+    await tester.pumpAndSettle();
+    await pick(find.byType(CustomColorButton), '#EF12AB');
+    expect(ctrl.activeBgColor.toARGB32(), 0xFFEF12AB);
+    expect(ctrl.activeColor.toARGB32(), 0xFF12ABEF);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    ctrl.dispose();
+  });
+
   testWidgets('Full 4-step workflow renders cleanly without errors', (
     WidgetTester tester,
   ) async {

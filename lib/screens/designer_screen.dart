@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../data/kumiko_palette.dart';
 import '../data/kumiko_patterns.dart';
 import '../state/kumiko_controller.dart';
+import '../widgets/custom_color_button.dart';
 import '../widgets/kumiko_panel_canvas.dart';
 import '../widgets/kumiko_pattern_thumbnail.dart';
 
@@ -365,6 +366,18 @@ class _DesignerScreenState extends State<DesignerScreen> {
                 ],
               ),
             ],
+            const SizedBox(height: 12),
+            CustomColorButton(
+              color: ctrl.toolMode == DesignerToolMode.bgPaint
+                  ? ctrl.activeBgColor
+                  : ctrl.activeColor,
+              label: ctrl.toolMode == DesignerToolMode.bgPaint
+                  ? 'background triangle'
+                  : 'insert filament',
+              onChanged: ctrl.toolMode == DesignerToolMode.bgPaint
+                  ? ctrl.setActiveBgColor
+                  : ctrl.setActiveColor,
+            ),
             const Divider(height: 24),
             Text(
               'Design Summary (${ctrl.calc.totalDesignedInserts}/${ctrl.config.totalCellCount})',

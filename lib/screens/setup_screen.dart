@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../data/kumiko_palette.dart';
 import '../models/kumiko_project.dart';
 import '../state/kumiko_controller.dart';
+import '../widgets/custom_color_button.dart';
 import '../widgets/kumiko_panel_canvas.dart';
 
 class SetupScreen extends StatefulWidget {
@@ -628,6 +629,13 @@ class _SetupScreenState extends State<SetupScreen> {
           width: 130,
           child: Text(label, style: const TextStyle(fontSize: 13)),
         ),
+        CustomColorButton(
+          color: selected,
+          onChanged: onPick,
+          label: label,
+          compact: true,
+        ),
+        const SizedBox(width: 6),
         Expanded(
           child: SingleChildScrollView(
             scrollDirection: Axis.horizontal,

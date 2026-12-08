@@ -782,6 +782,8 @@ void main() {
       for (final p in filePlates) {
         expect(p.name, startsWith('${p.copies}x '));
         expect(p.name, isNot(matches(RegExp(r'^\d+x Frame \d+ - '))));
+        // The print count is the only quantity in a plate name.
+        expect(p.name, isNot(contains('×')));
       }
       expect(filePlates.map((p) => p.name).toSet().length, filePlates.length);
 

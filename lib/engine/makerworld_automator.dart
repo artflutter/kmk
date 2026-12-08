@@ -1165,7 +1165,8 @@ class MakerWorldAutomator {
 
   /// Merges plates holding exactly the same parts into one plate printed
   /// several times, then names every plate after its print count:
-  /// `"4x 3× Vert Seam, TL (19% bed)"`, `"1x BG Triangles - Ivory White (22 pcs)"`.
+  /// `"12x ML, Vert Seam, Horiz Seam (18% bed)"`,
+  /// `"1x BG Triangles - Ivory White (22 pcs)"`.
   static List<_FinalPlate> _mergeAndNamePlates(List<_FinalPlate> plates) {
     final firstBySig = <String, _FinalPlate>{};
     final countBySig = <String, int>{};
@@ -1336,10 +1337,13 @@ class MakerWorldAutomator {
   }) {
     final instances = <_PlacedTemplateInstance>[];
     final tagCounts = <String, int>{};
+    final tagArea = <String, double>{};
 
     for (final p in bed.placements) {
       final obj = p.payload.obj;
       tagCounts[p.payload.tag] = (tagCounts[p.payload.tag] ?? 0) + 1;
+      tagArea[p.payload.tag] =
+          math.max(tagArea[p.payload.tag] ?? 0, obj.width * obj.depth);
       final rad = p.rotZDeg * math.pi / 180.0;
       final localTr = _Mat34.translation(p.centerXMm, p.centerYMm, 0)
           .multiply(_Mat34.rotationZ(rad))
@@ -1356,13 +1360,13 @@ class MakerWorldAutomator {
       ));
     }
 
+    // Part types only (largest first); the only count in a plate name is
+    // its "Nx" print count.
     final sortedTags = tagCounts.entries.toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
-    final summary = sortedTags
-        .take(3)
-        .map((e) => e.value > 1 ? '${e.value}× ${e.key}' : e.key)
-        .join(', ');
-    final more = sortedTags.length > 3 ? ' +${sortedTags.length - 3}' : '';
+      ..sort((a, b) => tagArea[b.key]!.compareTo(tagArea[a.key]!));
+    final summary = sortedTags.take(3).map((e) => e.key).join(', ');
+    final more =
+        sortedTags.length > 3 ? ' +${sortedTags.length - 3} more' : '';
     final utilPct = (bed.utilizationRatio * 100).round();
 
     return _FinalPlate(

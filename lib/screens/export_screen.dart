@@ -654,7 +654,7 @@ class _ExportScreenState extends State<ExportScreen> {
             subtitle: const Text(
               'Prints full and half backgrounds in the comb colour with a 0.4 mm backing. '
               'Preserves the decorative-insert seat. '
-              '50 mm pitch / 12 mm frame only. Some bottom-row templates are not yet supported. '
+              '50 mm pitch / 12 mm frame only. '
               'Test one comb first.',
               style: TextStyle(fontSize: 11),
             ),

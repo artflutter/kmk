@@ -85,6 +85,22 @@ void main() {
   test('full and half backing is solid, seated, reversible, and serialized on both profiles', () async {
     for (final (bed, width, height, bytes, spec) in [
       (PrinterBedPreset.small180, 5, 5, small, MakerWorldProfileSpec.small180),
+      (PrinterBedPreset.small180, 6, 6, small, MakerWorldProfileSpec.small180),
+      (PrinterBedPreset.small180, 8, 9, small, MakerWorldProfileSpec.small180),
+      (
+        PrinterBedPreset.medium250,
+        8,
+        8,
+        medium,
+        MakerWorldProfileSpec.medium250,
+      ),
+      (
+        PrinterBedPreset.medium250,
+        12,
+        12,
+        medium,
+        MakerWorldProfileSpec.medium250,
+      ),
       (
         PrinterBedPreset.medium250,
         8,
@@ -131,8 +147,10 @@ void main() {
           expect(mesh.depthMm, closeTo(before.depthMm, 0.00001));
           expect(mesh.heightMm, closeTo(before.heightMm, 0.00001));
           volumeAdded += signedVolume(mesh) - signedVolume(before);
-          membraneArea += upwardAreaAt(mesh, 0.4);
-          seatArea += upwardAreaAt(mesh, 0.4 + config.bgInsertThicknessMm);
+          membraneArea += upwardAreaAt(mesh, 0.4) - upwardAreaAt(before, 0.4);
+          seatArea +=
+              upwardAreaAt(mesh, 0.4 + config.bgInsertThicknessMm) -
+              upwardAreaAt(before, 0.4 + config.bgInsertThicknessMm);
           expect(
             degenerateCount(mesh),
             lessThanOrEqualTo(degenerateCount(before)),
@@ -146,13 +164,20 @@ void main() {
       final expectedSeat =
           config.fullTriangleCount * 104.202 +
           config.halfTriangleCount * 80.668;
-      expect(membraneArea, closeTo(expectedMembrane, 0.1));
-      expect(seatArea, closeTo(expectedSeat, 0.1));
+      // Coordinates in the source CAD meshes and the analytical dimensions
+      // above are rounded. Bound their accumulated area/volume error per cell.
+      final geometryTolerance =
+          0.005 * (config.fullTriangleCount + config.halfTriangleCount);
+      expect(
+        membraneArea,
+        closeTo(expectedMembrane - expectedSeat, geometryTolerance),
+      );
+      expect(seatArea, closeTo(expectedSeat, geometryTolerance));
       expect(
         volumeAdded,
         closeTo(
           expectedMembrane * 0.4 + expectedSeat * config.bgInsertThicknessMm,
-          0.2,
+          geometryTolerance,
         ),
       );
       verifyBambuStudio3mf(
@@ -200,7 +225,7 @@ void main() {
     }
   });
 
-  test('enclosed-ridge variants export; incomplete bottom-row variants fail closed', () {
+  test('every official edge variant integrates every triangle, including frame bundles', () {
     for (final (bed, bytes, widths, heights) in [
       (PrinterBedPreset.small180, small, [5, 6], [4, 5, 6]),
       (PrinterBedPreset.medium250, medium, [8, 9, 10, 11], [5, 6, 7, 8]),
@@ -212,34 +237,32 @@ void main() {
             heightTriangles: h,
             bedPreset: bed,
           );
-          ThreeMfExportResult compile() => MakerWorldAutomator.compile(
+          final result = MakerWorldAutomator.compile(
             project: projectFor(config),
             frameTemplateBytes: bytes,
             insertsTemplateBytes: inserts,
             options: backed,
             encodeZip: false,
           );
-          final expected = config.fullTriangleCount + config.halfTriangleCount;
+          expect(
+            result.integratedBackgroundCount,
+            config.fullTriangleCount + config.halfTriangleCount,
+            reason: '${bed.name} ${w}x$h',
+          );
+          expect(
+            result.plates.where((p) => p.category == 'Background Inserts'),
+            isEmpty,
+          );
           if (h == heights.last) {
-            // These source variants have 3 (Small) / 4 (Medium) cells without a
-            // complete enclosed ridge in one mesh. Keep their backgrounds safe.
-            final missing = bed == PrinterBedPreset.small180 ? 3 : 4;
+            final verticalFrameItems = result.plates
+                .expand((p) => p.items)
+                .where((i) => i.sourcePlateId == 12);
+            expect(verticalFrameItems, isNotEmpty);
             expect(
-              compile,
-              throwsA(
-                isA<StateError>().having(
-                  (e) => e.message,
-                  'coverage failure',
-                  contains('${expected - missing} of $expected'),
-                ),
+              verticalFrameItems.every(
+                (i) => result.meshes[i.meshKey]!.name.contains('Integrated BG'),
               ),
-            );
-          } else {
-            final result = compile();
-            expect(
-              result.integratedBackgroundCount,
-              expected,
-              reason: '${bed.name} ${w}x$h',
+              isTrue,
             );
           }
         }

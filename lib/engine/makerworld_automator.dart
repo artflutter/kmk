@@ -816,8 +816,10 @@ class MakerWorldAutomator {
             _isLedRail(obj, entry.value.sourcePlateId)) {
           continue;
         }
-        if (options.integrateBackgroundTriangles &&
-            const {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}.contains(entry.value.sourcePlateId)) {
+        // Ridge-bearing combs also occur in the horizontal/vertical frame
+        // bundles (plates 11/12). Detect actual ridge geometry in every part;
+        // source plate labels are not a complete list of combs.
+        if (options.integrateBackgroundTriangles) {
           obj = _integrateBackgrounds(obj, config.bgInsertThicknessMm);
           integratedCount += obj.integratedBackgroundCount * entry.value.qty;
         }
@@ -860,7 +862,7 @@ class MakerWorldAutomator {
     // -------------------------------------------------------------------------
     if (options.integrateBackgroundTriangles && integratedCount != config.fullTriangleCount + config.halfTriangleCount) {
       throw StateError('Integrated backing recognized $integratedCount of '
-          '${config.fullTriangleCount + config.halfTriangleCount} triangles. This template is not yet supported; turn off integrated backgrounds.');
+          '${config.fullTriangleCount + config.halfTriangleCount} triangles. Backing coverage is incomplete; the export was stopped to avoid missing backgrounds.');
     }
     final insertMeshes = <String, Mesh3D>{};
     final filamentColors = <String>[frameHex];
@@ -1061,8 +1063,10 @@ class MakerWorldAutomator {
             _isLedRail(obj, entry.value.sourcePlateId)) {
           continue;
         }
-        if (options.integrateBackgroundTriangles &&
-            const {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}.contains(entry.value.sourcePlateId)) {
+        // Ridge-bearing combs also occur in the horizontal/vertical frame
+        // bundles (plates 11/12). Detect actual ridge geometry in every part;
+        // source plate labels are not a complete list of combs.
+        if (options.integrateBackgroundTriangles) {
           obj = _integrateBackgrounds(obj, config.bgInsertThicknessMm);
           integratedCount += obj.integratedBackgroundCount * entry.value.qty;
         }
@@ -1096,7 +1100,7 @@ class MakerWorldAutomator {
 
     if (options.integrateBackgroundTriangles && integratedCount != config.fullTriangleCount + config.halfTriangleCount) {
       throw StateError('Integrated backing recognized $integratedCount of '
-          '${config.fullTriangleCount + config.halfTriangleCount} triangles. This template is not yet supported; turn off integrated backgrounds.');
+          '${config.fullTriangleCount + config.halfTriangleCount} triangles. Backing coverage is incomplete; the export was stopped to avoid missing backgrounds.');
     }
     final insertMeshes = <String, Mesh3D>{};
     final filamentColors = <String>[frameHex];

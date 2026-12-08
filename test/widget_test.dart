@@ -90,7 +90,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     final ctrl = KumikoController(storage: _FakeStorage());
     await ctrl.initialize();
-    ctrl.updateConfig(ctrl.config.copyWith(widthTriangles: 8, heightTriangles: 7));
+    ctrl.updateConfig(ctrl.config.copyWith(widthTriangles: 8, heightTriangles: 8));
     await tester.runAsync(() async {
       await MakerWorldAssetLoader.loadAsset(MakerWorldProfileSpec.medium250.assetPath);
       await MakerWorldAssetLoader.loadInsertsTemplate();

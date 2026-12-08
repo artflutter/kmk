@@ -21,9 +21,17 @@ class AssemblyScreen extends StatefulWidget {
 
 class _AssemblyScreenState extends State<AssemblyScreen> {
   ThreeMfExportOptions get _defaultOptions => ThreeMfExportOptions(
-      integrateBackgroundTriangles: widget.controller.config.integrateBackgroundTriangles);
+      integrateBackgroundTriangles: widget.controller.config.integrateBackgroundTriangles,
+      backgroundIntegrationMode: widget.controller.config.backgroundIntegrationMode);
 
   bool get _integratedBackgrounds => widget.controller.config.integrateBackgroundTriangles;
+
+  int get _integratedBackgroundCount => widget.controller.calc.bgColorCounts.values
+      .where((g) => widget.controller.config.integratesBackgroundColor(g.color))
+      .fold(0, (n, g) => n + g.fullCount + g.halfCount);
+
+  bool get _allBackgroundsIntegrated =>
+      _integratedBackgroundCount == widget.controller.config.totalCellCount;
 
   String? _filterPatternId;
   String? _filterColorHex;
@@ -755,15 +763,19 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 _instructionCard(
-                  _integratedBackgrounds
+                  _allBackgroundsIntegrated
                       ? 'Backgrounds Are Integrated Into the Combs'
-                      : 'Seat Background Triangles (${ctrl.config.fullTriangleCount} Full + ${ctrl.config.halfTriangleCount} Half)',
+                      : (_integratedBackgrounds
+                          ? 'Seat Remaining Backgrounds ($_integratedBackgroundCount already integrated)'
+                          : 'Seat Background Triangles (${ctrl.config.fullTriangleCount} Full + ${ctrl.config.halfTriangleCount} Half)'),
                   [
-                    if (_integratedBackgrounds)
-                      'Full and half backgrounds were printed as part of the combs, in the comb colour. No loose backgrounds to install; continue to the decorative inserts.'
+                    if (_allBackgroundsIntegrated)
+                      'Full and half backgrounds were printed as part of the combs in their painted colours. No loose backgrounds to install; continue to the decorative inserts.'
+                    else if (_integratedBackgrounds)
+                      'Backgrounds matching the frame colour are already fused into the combs. Install the remaining coloured backgrounds from the plates below.'
                     else
                       'Drop one thin 0.1mm-layer background triangle into the back of every cell in your frame.',
-                    if (!_integratedBackgrounds) ...[
+                    if (!_allBackgroundsIntegrated) ...[
                       'Push all 3 corners cleanly down to the bottom ledge of each triangle so none sit crooked or creased.',
                       'Click any Plate P# badge below to preview the exact packed build plate for that color.',
                     ],
@@ -771,7 +783,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
                 ),
                 const SizedBox(height: 12),
                 for (final e in calc.bgColorCounts.entries)
-                  if (!_integratedBackgrounds)
+                  if (!ctrl.config.integratesBackgroundColor(e.value.color))
                     _bgColorPlateTile(e.key, e.value),
               ],
             ),
@@ -1296,7 +1308,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
     // Fallback when panel is below official modular frame minimum size
     final totalItems =
         calc.framePlates.length +
-        (_integratedBackgrounds ? 0 : calc.bgColorCounts.length) +
+        calc.bgColorCounts.values.where((g) => !ctrl.config.integratesBackgroundColor(g.color)).length +
         calc.insertGroups.length;
     final doneCount = completed.length;
 

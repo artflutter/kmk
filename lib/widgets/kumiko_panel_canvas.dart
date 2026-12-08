@@ -436,9 +436,7 @@ class _KumikoPanelPainter extends CustomPainter {
       // 3. Draw each triangle cell: BG triangle + Pattern Insert + Selection highlight
       for (final cell in grid.cells) {
         final design = cells[cell.key];
-        final backgroundColor = cfg.integrateBackgroundTriangles
-            ? cfg.frameColor
-            : (design?.bgColor ?? cfg.defaultBgColor);
+        final backgroundColor = design?.bgColor ?? cfg.defaultBgColor;
         final bgCol = backlightPreview
             ? Color.lerp(backgroundColor, const Color(0xFFFFF1D0), 0.72)!
             : backgroundColor;
@@ -631,9 +629,7 @@ class _KumikoPanelPainter extends CustomPainter {
           final triPath = geometry.outline(cell);
 
           final design = cells[cell.key];
-          final backgroundColor = cfg.integrateBackgroundTriangles
-              ? cfg.frameColor
-              : (design?.bgColor ?? cfg.defaultBgColor);
+          final backgroundColor = design?.bgColor ?? cfg.defaultBgColor;
           final bgCol = backlightPreview
               ? Color.lerp(backgroundColor, const Color(0xFFFFF1D0), 0.72)!
               : backgroundColor;

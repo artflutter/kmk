@@ -223,6 +223,32 @@ class PlateMiniMapPainter extends CustomPainter {
       }
     }
 
+    // Coloured fused backgrounds are part of their comb, with per-cell filament
+    // colours. Draw their top surfaces over the frame-colour silhouette.
+    for (var i = 0; i < plate.items.length; i++) {
+      final item = plate.items[i];
+      final mesh = meshes[item.meshKey];
+      if (mesh == null) continue;
+      final radians = item.rotZDeg * math.pi / 180;
+      final c = math.cos(radians), s = math.sin(radians);
+      for (final patch in mesh.colorPatches) {
+        final path = Path();
+        for (var j = 0; j < patch.polygon.length; j++) {
+          final p = patch.polygon[j];
+          final x = ox + (item.xMm + p.dx*c - p.dy*s) * scale;
+          final y = oy + (bedSizeMm - item.yMm - p.dx*s - p.dy*c) * scale;
+          if (j == 0) {
+            path.moveTo(x, y);
+          } else {
+            path.lineTo(x, y);
+          }
+        }
+        path.close();
+        canvas.drawPath(path, Paint()..color = Color.lerp(
+            const Color(0xFF171615), patch.color, normalFillRatio)!);
+      }
+    }
+
     // Pass 2: Highlight target piece(s) cleanly — glow & outer edge underneath,
     // opaque fill on top so ZERO internal triangle wireframe lines show!
     for (final path in highlightedPaths) {

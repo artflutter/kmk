@@ -165,6 +165,7 @@ class ThreeMfExportOptions {
   final bool includeBackgroundTriangles;
   final bool includePatternInserts;
   final bool integrateBackgroundTriangles;
+  final BackgroundIntegrationMode backgroundIntegrationMode;
   final double edgeMarginMm; // Keep away from plate edges (Step 4.6)
   final double partSpacingMm;
 
@@ -176,6 +177,7 @@ class ThreeMfExportOptions {
     this.includeBackgroundTriangles = true,
     this.includePatternInserts = true,
     this.integrateBackgroundTriangles = false,
+    this.backgroundIntegrationMode = BackgroundIntegrationMode.matchingFrame,
     this.edgeMarginMm = 12.0,
     this.partSpacingMm = 4.0,
   });

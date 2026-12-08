@@ -11,6 +11,8 @@ import '../data/makerworld_templates.dart';
 import '../models/kumiko_project.dart';
 import 'kumiko_grid.dart';
 import 'integrated_triangle_backing.dart';
+import 'colored_triangle_backing.dart';
+import 'assembly_blowout_builder.dart';
 import 'mesh_builder.dart';
 import 'panel_calculator.dart';
 import 'plate_packer.dart';
@@ -140,6 +142,9 @@ class _TemplateRootObject {
   final double minX, maxX, minY, maxY, minZ, maxZ;
   final Map<String, Mesh3D> generatedMeshes;
   final int integratedBackgroundCount;
+  final String? variantKey;
+  final List<MeshColorPatch> colorPatches;
+  String get meshVariantKey => variantKey ?? '$id';
 
   _TemplateRootObject({
     required this.id,
@@ -159,6 +164,8 @@ class _TemplateRootObject {
     required this.maxZ,
     this.generatedMeshes = const {},
     this.integratedBackgroundCount = 0,
+    this.variantKey,
+    this.colorPatches = const [],
   });
 
   double get width => maxX - minX;
@@ -843,6 +850,7 @@ class MakerWorldAutomator {
         bedSizeMm: physicalBed,
         clearanceMm: 4.0,
         edgeMarginMm: 2.0,
+        reservedRegions: _backgroundTowerRegions(project, options, physicalBed, frameIdx.rawProjectSettings),
         isCancelled: isCancelled,
         onProgress: (p, msg) => onProgress?.call(0.18 + p * 0.54, msg),
       );
@@ -883,8 +891,22 @@ class MakerWorldAutomator {
       return filamentColors.length;
     }
 
+    var integratedCells = <String>{};
+    if (options.integrateBackgroundTriangles) {
+      onProgress?.call(0.73, 'Mapping background colours to assembled combs...');
+      final preview = _backingAssemblyPreview(frameIdx, finalPlates, filamentColors, stride);
+      final assembly = await AssemblyBlowoutBuilder.buildAsync(project: project,
+          grid: KumikoGrid.fromConfig(config), calc: calc, exportResult: preview,
+          isCancelled: isCancelled);
+      integratedCells = _applyBackgroundColours(project: project, options: options,
+          frameIdx: frameIdx, plates: finalPlates, preview: preview, assembly: assembly,
+          registerFilament: registerFilament);
+      integratedCount = integratedCells.length;
+      await maybeYield(force: true);
+    }
+    final hasLooseBackgrounds = integratedCount < config.totalCellCount;
     final wantsInserts =
-        (options.includeBackgroundTriangles && !options.integrateBackgroundTriangles) ||
+        (options.includeBackgroundTriangles && hasLooseBackgrounds) ||
         options.includePatternInserts;
 
     if (wantsInserts) {
@@ -894,12 +916,14 @@ class MakerWorldAutomator {
       final scaleXY = config.pitchMm / 50.0;
       final scaleZ = ((config.frameDepthMm - 1.0).clamp(2.0, 40.0)) / 11.0;
 
-      if (options.includeBackgroundTriangles && !options.integrateBackgroundTriangles && calc.bgColorCounts.isNotEmpty) {
+      if (options.includeBackgroundTriangles && hasLooseBackgrounds && calc.bgColorCounts.isNotEmpty) {
         onProgress?.call(0.77, 'Packing Background Triangles...');
         await maybeYield();
         _appendBgPlates(
           insertsIdx: insertsIdx,
           calc: calc,
+          cells: project.cells,
+          omittedCells: integratedCells,
           config: config,
           physicalBed: physicalBed,
           options: options,
@@ -1086,6 +1110,7 @@ class MakerWorldAutomator {
         bedSizeMm: physicalBed,
         clearanceMm: 4.0,
         edgeMarginMm: 2.0,
+        reservedRegions: _backgroundTowerRegions(project, options, physicalBed, frameIdx.rawProjectSettings),
       );
 
       for (var bIdx = 0; bIdx < packedBeds.length; bIdx++) {
@@ -1121,8 +1146,19 @@ class MakerWorldAutomator {
       return filamentColors.length;
     }
 
+    var integratedCells = <String>{};
+    if (options.integrateBackgroundTriangles) {
+      final preview = _backingAssemblyPreview(frameIdx, finalPlates, filamentColors, stride);
+      final assembly = AssemblyBlowoutBuilder.build(project: project,
+          grid: KumikoGrid.fromConfig(config), calc: calc, exportResult: preview);
+      integratedCells = _applyBackgroundColours(project: project, options: options,
+          frameIdx: frameIdx, plates: finalPlates, preview: preview, assembly: assembly,
+          registerFilament: registerFilament);
+      integratedCount = integratedCells.length;
+    }
+    final hasLooseBackgrounds = integratedCount < config.totalCellCount;
     final wantsInserts =
-        (options.includeBackgroundTriangles && !options.integrateBackgroundTriangles) ||
+        (options.includeBackgroundTriangles && hasLooseBackgrounds) ||
         options.includePatternInserts;
 
     if (wantsInserts) {
@@ -1130,10 +1166,12 @@ class MakerWorldAutomator {
       final scaleXY = config.pitchMm / 50.0;
       final scaleZ = ((config.frameDepthMm - 1.0).clamp(2.0, 40.0)) / 11.0;
 
-      if (options.includeBackgroundTriangles && !options.integrateBackgroundTriangles && calc.bgColorCounts.isNotEmpty) {
+      if (options.includeBackgroundTriangles && hasLooseBackgrounds && calc.bgColorCounts.isNotEmpty) {
         _appendBgPlates(
           insertsIdx: insertsIdx,
           calc: calc,
+          cells: project.cells,
+          omittedCells: integratedCells,
           config: config,
           physicalBed: physicalBed,
           options: options,
@@ -1189,7 +1227,7 @@ class MakerWorldAutomator {
 
   static String _plateSignature(_FinalPlate p) {
     final parts = p.isFramePlate
-        ? [for (final i in p.frameInstances) '${i.source.id}']
+        ? [for (final i in p.frameInstances) i.source.meshVariantKey]
         : [for (final i in p.insertInstances) i.meshKey];
     parts.sort();
     return '${p.category}|${colorToHex(p.filamentColor)}|'
@@ -1352,7 +1390,7 @@ class MakerWorldAutomator {
     final isSlenderOrSeam =
         obj.height <= 6.5 || math.min(obj.width, obj.depth) <= 50.0;
     return PackPrototype(
-      key: '${specId}_obj_${obj.id}_${obj.generatedMeshes.isEmpty ? 'original' : obj.name}',
+      key: '${specId}_obj_${obj.meshVariantKey}_${obj.generatedMeshes.isEmpty ? 'original' : obj.name}',
       label: obj.name,
       categoryTag: tag,
       centeredVerts: centered,
@@ -1383,6 +1421,48 @@ class MakerWorldAutomator {
   static int _integratedCount(List<_FinalPlate> plates) => plates.fold(0,
       (n, p) => n + p.copies * p.frameInstances.fold(0,
           (m, i) => m + i.source.integratedBackgroundCount));
+
+  static double _backgroundTowerDepth(int colours, Map<String, dynamic> settings) {
+    final volumes = (settings['filament_prime_volume'] as List?) ?? const [];
+    final volume = volumes.fold<double>(60, (v, n) => math.max(v, double.tryParse('$n') ?? 60));
+    return math.max(60, (colours * volume / (24 * 0.2) + 24).ceilToDouble());
+  }
+
+  static List<Rect> _backgroundTowerRegions(KumikoProject project,
+      ThreeMfExportOptions options, double bed, Map<String, dynamic> settings) {
+    if (!options.integrateBackgroundTriangles ||
+        options.backgroundIntegrationMode != BackgroundIntegrationMode.preserveColors) {
+      return const [];
+    }
+    final cfg = project.config;
+    final colours = {colorToHex(cfg.frameColor),
+      for (final c in KumikoGrid.fromConfig(cfg).cells)
+        colorToHex(project.cells[c.key]?.bgColor ?? cfg.defaultBgColor)};
+    if (colours.length == 1) return const [];
+    final depth = math.min(bed - 4, _backgroundTowerDepth(colours.length, settings));
+    return [Rect.fromLTWH(bed - 34, bed - depth - 2, 32, depth)];
+  }
+
+  static void _configureBackgroundTower(Map<String, dynamic> settings,
+      List<_FinalPlate> plates, double bed) {
+    final colours = <String>{};
+    for (final plate in plates) {
+      for (final instance in plate.frameInstances) {
+        if (instance.source.colorPatches.any((p) => p.color != plate.filamentColor)) {
+          colours.add(colorToHex(plate.filamentColor));
+          colours.addAll(instance.source.colorPatches.map((p) => colorToHex(p.color)));
+        }
+      }
+    }
+    if (colours.length < 2) return;
+    final depth = math.min(bed - 4, _backgroundTowerDepth(colours.length, settings));
+    settings['enable_prime_tower'] = '1';
+    settings['prime_tower_width'] = '24';
+    settings['prime_tower_brim_width'] = '3';
+    settings['wipe_tower_rotation_angle'] = '0';
+    settings['wipe_tower_x'] = List<String>.filled(plates.length, '${bed - 30}');
+    settings['wipe_tower_y'] = List<String>.filled(plates.length, '${bed - depth + 3}');
+  }
 
   /// New meshes use template world coordinates with an identity root transform.
   /// Never mutate the shared template cache: toggling the option off must recover
@@ -1455,6 +1535,172 @@ class MakerWorldAutomator {
         generatedMeshes: generated, integratedBackgroundCount: count);
   }
 
+  static _TemplateRootObject _colourBackgroundInstance(
+    _TemplateRootObject source, {
+    required int variantId,
+    required PanelConfig config,
+    required BackingColorChoice? Function(int, TriangleBacking) choose,
+    required int Function(String) registerFilament,
+    required int Function() allocateId,
+  }) {
+    final verts = <Vec3>[];
+    final tris = <Tri3>[];
+    final slices = <ComponentMeshSlice>[];
+    final components = <_RootComponent>[];
+    final generated = <String, Mesh3D>{};
+    final patches = <MeshColorPatch>[];
+    final partsXml = StringBuffer();
+    final key = '${source.id}_v$variantId';
+    int addVolume(Mesh3D mesh, int extruder, String label) {
+      final id = allocateId();
+      final path = '/3D/Objects/kmk_colour_${key}_${components.length}.model';
+      generated[path] = mesh;
+      components.add(_RootComponent(subModelPath: path, subObjectId: id,
+          transform: _Mat34.identity()));
+      partsXml.writeln('''<part id="$id" subtype="normal_part">
+        <metadata key="name" value="${_xmlEscape(label)}"/>
+        <metadata key="extruder" value="$extruder"/>
+        <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>
+      </part>''');
+      return id;
+    }
+    for (final slice in source.componentSlices) {
+      final localVerts = <Vec3>[];
+      final localTris = <Tri3>[];
+      final remap = <int, int>{};
+      int local(int i) => remap.putIfAbsent(i, () {
+        localVerts.add(source.worldVerts[i]);
+        return localVerts.length - 1;
+      });
+      for (var ti = slice.triStart; ti < slice.triStart + slice.triCount; ti++) {
+        final t = source.worldTris[ti];
+        localTris.add(Tri3(local(t.v1), local(t.v2), local(t.v3)));
+      }
+      final result = colorTriangleBackings(Mesh3D(name: source.name,
+          vertices: localVerts, triangles: localTris,
+          widthMm: slice.widthMm, depthMm: slice.depthMm,
+          heightMm: slice.heightMm),
+          thicknessMm: config.bgInsertThicknessMm, frameColor: config.frameColor,
+          choose: (backing) => choose(slice.componentIndex, backing));
+      final frameId = addVolume(result.frame, 1, 'Comb ${source.id}-${slice.componentIndex}');
+      for (final part in result.parts) {
+        addVolume(part.mesh, registerFilament(colorToHex(part.choice.color)),
+            'Background ${part.choice.cellKey}');
+      }
+      patches.addAll(result.patches);
+      final mesh = result.combined;
+      final off = verts.length;
+      slices.add(ComponentMeshSlice(componentIndex: slice.componentIndex,
+          subObjectId: frameId, triStart: tris.length, triCount: mesh.triangles.length,
+          minX: slice.minX, maxX: slice.maxX, minY: slice.minY, maxY: slice.maxY,
+          minZ: slice.minZ, maxZ: slice.maxZ));
+      verts.addAll(mesh.vertices);
+      tris.addAll(mesh.triangles.map((t) => Tri3(off+t.v1,off+t.v2,off+t.v3)));
+    }
+    if (patches.isEmpty) return source;
+    final name = '${source.name} Integrated BG $variantId';
+    final metadata = source.settingsElement?.findElements('metadata')
+        .where((m) => m.getAttribute('face_count') == null &&
+            !const {'name', 'extruder'}.contains(m.getAttribute('key')))
+        .map((m) => m.toXmlString()).join('\n') ?? '';
+    final settings = XmlDocument.parse('''<object id="${source.id}">
+      <metadata key="name" value="${_xmlEscape(name)}"/>
+      <metadata key="extruder" value="1"/>
+      $metadata
+      <metadata face_count="${generated.values.fold<int>(0, (n,m) => n+m.triangles.length)}"/>
+      $partsXml
+    </object>''').rootElement;
+    return _TemplateRootObject(id: source.id, components: components,
+        buildTransform: _Mat34.identity(), printable: source.printable,
+        settingsElement: settings, name: name, worldVerts: verts, worldTris: tris,
+        componentSlices: slices, minX: source.minX, maxX: source.maxX,
+        minY: source.minY, maxY: source.maxY, minZ: source.minZ, maxZ: source.maxZ,
+        generatedMeshes: generated, integratedBackgroundCount: patches.length,
+        variantKey: key, colorPatches: patches);
+  }
+
+  static ThreeMfExportResult _backingAssemblyPreview(
+    _FrameTemplateIndex frameIdx, List<_FinalPlate> plates,
+    List<String> filamentColors, double stride,
+  ) {
+    // Pack with every opening filled so no other part can occupy space needed
+    // by a selected backing. Register colours using the original CAD geometry.
+    final originals = [for (final p in plates) _FinalPlate(
+      name: p.name, category: p.category, filamentColor: p.filamentColor,
+      filamentName: p.filamentName, settings: p.settings, isFramePlate: p.isFramePlate,
+      frameInstances: [for (final i in p.frameInstances) _PlacedTemplateInstance(
+        source: frameIdx.resolveRootObject(i.source.id)!, sourcePlateId: i.sourcePlateId,
+        sourceTag: i.sourceTag, plateLocalTransform: i.plateLocalTransform,
+        localCenterX: i.localCenterX, localCenterY: i.localCenterY, rotZDeg: i.rotZDeg,
+      )],
+    )];
+    return _serializePlates(frameIdx: frameIdx, finalPlates: originals,
+        insertMeshes: const {}, filamentColors: filamentColors, stride: stride,
+        encodeZip: false);
+  }
+
+  static Set<String> _applyBackgroundColours({
+    required KumikoProject project, required ThreeMfExportOptions options,
+    required _FrameTemplateIndex frameIdx, required List<_FinalPlate> plates,
+    required ThreeMfExportResult preview, required AssemblyBlowoutPlan assembly,
+    required int Function(String) registerFilament,
+  }) {
+    final cfg = project.config, grid = assembly.grid;
+    final pieces = {for (final p in assembly.pieces)
+      (p.plateId, p.itemIndex, p.componentIndex): p};
+    final visited = <String>{}, integrated = <String>{};
+    var nextId = 2000000, variant = 0;
+    for (var pi = 0; pi < plates.length; pi++) {
+      final plate = plates[pi];
+      final instances = <_PlacedTemplateInstance>[];
+      for (var ii = 0; ii < plate.frameInstances.length; ii++) {
+        final instance = plate.frameInstances[ii];
+        final original = frameIdx.resolveRootObject(instance.source.id)!;
+        final item = preview.plates[pi].items[ii];
+        final mesh = preview.meshes[item.meshKey]!;
+        final backed = _colourBackgroundInstance(original,
+            variantId: variant++, config: cfg,
+            registerFilament: registerFilament, allocateId: () => nextId++,
+            choose: (component, backing) {
+              final piece = pieces[(pi+1,ii,component)] ?? pieces[(pi+1,ii,null)];
+              if (piece == null) {
+                throw StateError('Missing assembly position for a background.');
+              }
+              final p = AssemblyBlowoutBuilder.meshPointInPanel(mesh, piece,
+                  Vec3(backing.center.x-original.centerX,
+                      backing.center.y-original.centerY, backing.center.z-original.minZ));
+              final cell = grid.hitTest(p);
+              if (cell == null || cell.isHalf != backing.isHalf || !visited.add(cell.key)) {
+                throw StateError('Background could not be uniquely mapped to its painted cell '
+                    '(part ${original.id}, point $p, cell ${cell?.key}).');
+              }
+              final color = project.cells[cell.key]?.bgColor ?? cfg.defaultBgColor;
+              if (options.backgroundIntegrationMode == BackgroundIntegrationMode.matchingFrame &&
+                  color != cfg.frameColor) {
+                return null;
+              }
+              integrated.add(cell.key);
+              return (color: color, cellKey: cell.key);
+            });
+        final tr = _Mat34.translation(instance.localCenterX, instance.localCenterY, 0)
+            .multiply(_Mat34.rotationZ(instance.rotZDeg * math.pi / 180))
+            .multiply(_Mat34.translation(-backed.centerX, -backed.centerY, 0))
+            .multiply(backed.buildTransform);
+        instances.add(_PlacedTemplateInstance(source: backed,
+            sourcePlateId: instance.sourcePlateId, sourceTag: instance.sourceTag,
+            plateLocalTransform: tr, localCenterX: instance.localCenterX,
+            localCenterY: instance.localCenterY, rotZDeg: instance.rotZDeg));
+      }
+      plates[pi] = _FinalPlate(name: plate.name, category: plate.category,
+          filamentColor: plate.filamentColor, filamentName: plate.filamentName,
+          settings: plate.settings, isFramePlate: true, frameInstances: instances);
+    }
+    if (visited.length != grid.cells.length) {
+      throw StateError('Only ${visited.length} of ${grid.cells.length} backgrounds were mapped.');
+    }
+    return integrated;
+  }
+
   static _FinalPlate _buildFinalFramePlate({
     required int bIdx,
     required PackedBed<({_TemplateRootObject obj, int sourcePlateId, String tag})> bed,
@@ -1509,6 +1755,8 @@ class MakerWorldAutomator {
   static void _appendBgPlates({
     required _InsertsTemplateIndex insertsIdx,
     required PanelCalculationResult calc,
+    Map<String, TriangleCellDesign> cells = const {},
+    Set<String> omittedCells = const {},
     required PanelConfig config,
     required double physicalBed,
     required ThreeMfExportOptions options,
@@ -1548,7 +1796,20 @@ class MakerWorldAutomator {
     insertMeshes['bg_half_left'] = halfBgLeftMesh;
     insertMeshes['bg_half_right'] = halfBgRightMesh;
 
-    for (final entry in calc.bgColorCounts.entries) {
+    final counts = Map.of(calc.bgColorCounts);
+    final grid = KumikoGrid.fromConfig(config);
+    for (final key in omittedCells) {
+      final cell = grid.cellByKey[key]!;
+      final hex = colorToHex(cells[key]?.bgColor ?? config.defaultBgColor);
+      final old = counts[hex]!;
+      counts[hex] = (color: old.color,
+          fullCount: old.fullCount - (cell.isHalf ? 0 : 1),
+          halfCount: old.halfCount - (cell.isHalf ? 1 : 0),
+          leftHalfCount: old.leftHalfCount - (cell.halfKind == CellHalfKind.leftHalf ? 1 : 0),
+          rightHalfCount: old.rightHalfCount - (cell.halfKind == CellHalfKind.rightHalf ? 1 : 0));
+    }
+    for (final entry in counts.entries) {
+      if (entry.value.fullCount + entry.value.halfCount == 0) continue;
       final colorHex = entry.key;
       final data = entry.value;
       final extIdx = registerFilament(colorHex);
@@ -1852,10 +2113,10 @@ class MakerWorldAutomator {
     final uiMeshes = <String, Mesh3D>{...insertMeshes};
     var totalInstances = 0;
 
-    final framePreviewCache = <int, Mesh3D>{};
+    final framePreviewCache = <String, Mesh3D>{};
     final copyCounters = <(int, int), int>{};
     Mesh3D previewMeshFor(_TemplateRootObject src) {
-      return framePreviewCache.putIfAbsent(src.id, () {
+      return framePreviewCache.putIfAbsent(src.meshVariantKey, () {
         final cx = src.centerX;
         final cy = src.centerY;
         final mz = src.minZ;
@@ -1885,6 +2146,10 @@ class MakerWorldAutomator {
           depthMm: src.depth,
           heightMm: src.height,
           componentSlices: centeredSlices,
+          colorPatches: [for (final p in src.colorPatches) MeshColorPatch(
+            color: p.color, cellKey: p.cellKey,
+            polygon: [for (final v in p.polygon) Offset(v.dx-cx, v.dy-cy)],
+          )],
         );
       });
     }
@@ -1964,7 +2229,7 @@ class MakerWorldAutomator {
             );
           }
 
-          final pKey = 'tpl_obj_${src.id}';
+          final pKey = 'tpl_obj_${src.meshVariantKey}';
           uiMeshes.putIfAbsent(pKey, () => previewMeshFor(src));
           final copyKey = (inst.sourcePlateId, src.id);
           final cIdx = copyCounters[copyKey] ?? 0;
@@ -2095,6 +2360,7 @@ $plateInstancesXml  </plate>''');
       jsonEncode(frameIdx.rawProjectSettings),
     ) as Map<String, dynamic>;
     _reconcileProjectSettings(projectSettings, filamentColors);
+    _configureBackgroundTower(projectSettings, finalPlates, frameIdx.physicalBed);
 
     final outArchive = Archive();
 
@@ -2328,10 +2594,10 @@ $configAssembleBuf  </assemble>
     final uiMeshes = <String, Mesh3D>{...insertMeshes};
     var totalInstances = 0;
 
-    final framePreviewCache = <int, Mesh3D>{};
+    final framePreviewCache = <String, Mesh3D>{};
     final copyCounters = <(int, int), int>{};
     Mesh3D previewMeshFor(_TemplateRootObject src) {
-      return framePreviewCache.putIfAbsent(src.id, () {
+      return framePreviewCache.putIfAbsent(src.meshVariantKey, () {
         final cx = src.centerX;
         final cy = src.centerY;
         final mz = src.minZ;
@@ -2361,6 +2627,10 @@ $configAssembleBuf  </assemble>
           depthMm: src.depth,
           heightMm: src.height,
           componentSlices: centeredSlices,
+          colorPatches: [for (final p in src.colorPatches) MeshColorPatch(
+            color: p.color, cellKey: p.cellKey,
+            polygon: [for (final v in p.polygon) Offset(v.dx-cx, v.dy-cy)],
+          )],
         );
       });
     }
@@ -2441,7 +2711,7 @@ $configAssembleBuf  </assemble>
             );
           }
 
-          final pKey = 'tpl_obj_${src.id}';
+          final pKey = 'tpl_obj_${src.meshVariantKey}';
           uiMeshes.putIfAbsent(pKey, () => previewMeshFor(src));
           final copyKey = (inst.sourcePlateId, src.id);
           final cIdx = copyCounters[copyKey] ?? 0;
@@ -2578,6 +2848,7 @@ $plateInstancesXml  </plate>''');
       jsonEncode(frameIdx.rawProjectSettings),
     ) as Map<String, dynamic>;
     _reconcileProjectSettings(projectSettings, filamentColors);
+    _configureBackgroundTower(projectSettings, finalPlates, frameIdx.physicalBed);
 
     final outArchive = Archive();
 
@@ -3625,6 +3896,11 @@ $configAssembleBuf  </assemble>
     }
 
     ps['filament_colour'] = finalColours;
+    // The source profiles pin these features to filament 1. Zero follows each
+    // object's/part's assigned filament, including coloured fused backgrounds.
+    ps['wall_filament'] = '0';
+    ps['sparse_infill_filament'] = '0';
+    ps['solid_infill_filament'] = '0';
     if (ps.containsKey('filament_multi_colour')) {
       ps['filament_multi_colour'] = List<String>.from(finalColours);
     }

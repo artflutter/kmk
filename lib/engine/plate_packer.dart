@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' show Rect;
 import 'mesh_builder.dart';
 
 /// Input prototype for real-geometry 2D bin packing (computed once per unique object ID).
@@ -157,6 +158,7 @@ class HighDensityPlatePacker {
     void Function(double progress, String message)? onProgress,
     bool Function()? isCancelled,
     bool preferRepeatedPlates = true,
+    List<Rect> reservedRegions = const [],
   }) async {
     if (demands.isEmpty) return const [];
 
@@ -237,6 +239,7 @@ class HighDensityPlatePacker {
         clearanceMm: clearanceMm,
         repeatedBeds: repeatedBeds,
         leftover: leftover,
+        reservedRegions: reservedRegions,
       )) {
         await maybeYield();
       }
@@ -286,7 +289,8 @@ class HighDensityPlatePacker {
           dilateR: dilateR,
         );
       } else {
-        final bed = _BitsetBed<T>(gridN: gridN, wordsPerRow: bedWordsPerRow);
+        final bed = _BitsetBed<T>(gridN: gridN, wordsPerRow: bedWordsPerRow,
+            reservedRegions: reservedRegions);
         var cand = _findBestPlacement(
           bed: bed,
           masks: masks,
@@ -423,6 +427,7 @@ class HighDensityPlatePacker {
     double clearanceMm = 4.0,
     double edgeMarginMm = 3.0,
     bool preferRepeatedPlates = true,
+    List<Rect> reservedRegions = const [],
   }) {
     if (demands.isEmpty) return const [];
 
@@ -490,6 +495,7 @@ class HighDensityPlatePacker {
         clearanceMm: clearanceMm,
         repeatedBeds: repeatedBeds,
         leftover: leftover,
+        reservedRegions: reservedRegions,
       )) {}
       work = leftover;
     }
@@ -535,7 +541,8 @@ class HighDensityPlatePacker {
 
       if (!placed) {
         // Open new bed and anchor the piece tightly at bottom-left
-        final bed = _BitsetBed<T>(gridN: gridN, wordsPerRow: bedWordsPerRow);
+        final bed = _BitsetBed<T>(gridN: gridN, wordsPerRow: bedWordsPerRow,
+            reservedRegions: reservedRegions);
         var cand = _findBestPlacement(
           bed: bed,
           masks: masks,
@@ -681,6 +688,7 @@ class HighDensityPlatePacker {
     required List<_BitsetBed<T>> repeatedBeds,
     required List<({PackPrototype proto, T payload})> leftover,
     double? minRelativeDensity,
+    List<Rect> reservedRegions = const [],
   }) sync* {
     final densityRatio = minRelativeDensity ?? repeatDensityRatio;
     // Part types in placement priority order (largest / hardest first).
@@ -692,7 +700,8 @@ class HighDensityPlatePacker {
     }
 
     _BitsetBed<T> fill(Map<String, int> caps) {
-      final bed = _BitsetBed<T>(gridN: gridN, wordsPerRow: wordsPerRow);
+      final bed = _BitsetBed<T>(gridN: gridN, wordsPerRow: wordsPerRow,
+          reservedRegions: reservedRegions);
       for (final t in types.values) {
         final cap = caps[t.proto.key] ?? 0;
         final m = masks[t.proto.key]!;
@@ -814,6 +823,12 @@ class HighDensityPlatePacker {
       if (mxX + shiftX > bedSizeMm) shiftX = bedSizeMm - mxX;
       if (mnY + shiftY < 0) shiftY = -mnY;
       if (mxY + shiftY > bedSizeMm) shiftY = bedSizeMm - mxY;
+      // Reservations are fixed in plate coordinates. Recentering parts after
+      // collision checking would move them back into the reserved tower space.
+      if (bed.hasReservedRegions) {
+        shiftX = 0;
+        shiftY = 0;
+      }
 
       final placed = [
         for (final it in bed.items)
@@ -1226,6 +1241,7 @@ class _PlacedBitItem<T> {
 class _BitsetBed<T> {
   final int gridN;
   final int wordsPerRow;
+  final bool hasReservedRegions;
   final Uint32List clearanceMask;
   final List<_PlacedBitItem<T>> items;
   int occupiedCells;
@@ -1240,8 +1256,21 @@ class _BitsetBed<T> {
     this.occupiedCells = 0,
     this.usedMaxX = 0,
     this.usedMaxY = 0,
-  })  : clearanceMask = clearanceMask ?? Uint32List(gridN * wordsPerRow),
-        items = items ?? <_PlacedBitItem<T>>[];
+    List<Rect> reservedRegions = const [],
+    bool hasReservedRegions = false,
+  })  : hasReservedRegions = hasReservedRegions || reservedRegions.isNotEmpty,
+        clearanceMask = clearanceMask ?? Uint32List(gridN * wordsPerRow),
+        items = items ?? <_PlacedBitItem<T>>[] {
+    if (clearanceMask == null) {
+      for (final rect in reservedRegions) {
+        for (var y = math.max(0, rect.top.floor()); y < math.min(gridN, rect.bottom.ceil()); y++) {
+          for (var x = math.max(0, rect.left.floor()); x < math.min(gridN, rect.right.ceil()); x++) {
+            this.clearanceMask[y * wordsPerRow + (x >> 5)] |= 1 << (x & 31);
+          }
+        }
+      }
+    }
+  }
 
   _BitsetBed<T> clone() => _BitsetBed<T>(
         gridN: gridN,
@@ -1251,6 +1280,7 @@ class _BitsetBed<T> {
         occupiedCells: occupiedCells,
         usedMaxX: usedMaxX,
         usedMaxY: usedMaxY,
+        hasReservedRegions: hasReservedRegions,
       );
 
   /// Ultra-fast 32-bit word-shifted collision test against `clearanceMask`.

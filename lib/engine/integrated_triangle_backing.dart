@@ -1,18 +1,38 @@
 import 'dart:math' as math;
+import 'dart:ui';
 
 import 'mesh_builder.dart';
+
+/// Additional material only: a bed-supported membrane and a raised seat.
+/// Both closed shells meet the original comb at shared faces, with no overlapping
+/// volume. They can therefore use a different filament within the same object.
+class TriangleBacking {
+  final Vec3 center;
+  final bool isHalf;
+  final Mesh3D addedMaterial;
+  final List<Offset> footprint;
+  const TriangleBacking({
+    required this.center,
+    required this.isHalf,
+    required this.addedMaterial,
+    required this.footprint,
+  });
+}
 
 /// Closes the full and half triangular holes in the official 50 mm comb's rear ridge.
 /// This is a boundary edit, not a collection of overlapping solids: the bottom
 /// cap shares the original mesh edges and the inner walls start at the new
 /// membrane. The perimeter is raised to the old background insert's seat.
 /// Only enclosed CAD cavities are filled; joint geometry is untouched.
-({Mesh3D mesh, int count}) integrateTriangleBackings(
+({Mesh3D mesh, int count, List<TriangleBacking> backings})
+integrateTriangleBackings(
   Mesh3D source, {
   required double backgroundThicknessMm,
+  bool Function(TriangleBacking)? shouldIntegrate,
+  bool includeMaterials = false,
 }) {
   if ((source.heightMm - 12).abs() > 0.01) {
-    return (mesh: source, count: 0);
+    return (mesh: source, count: 0, backings: const []);
   }
   const ridgeHeight = 0.4;
   const membraneHeight = 0.4;
@@ -57,6 +77,7 @@ import 'mesh_builder.dart';
   final triangles = List<Tri3>.of(source.triangles);
   final raiseVertices = <int>{};
   var count = 0;
+  final backings = <TriangleBacking>[];
   while (sideFaces.isNotEmpty) {
     final queue = [sideFaces.first];
     final group = <int>{};
@@ -164,6 +185,19 @@ import 'mesh_builder.dart';
         'Unrecognized triangle support ridge; backing was not generated.',
       );
     }
+    if (includeMaterials || shouldIntegrate != null) {
+      final backing = _addedMaterial(
+        source,
+        bottom,
+        ringFaces,
+        ringVertices,
+        Vec3(cx, cy, z0),
+        seatHeight,
+        isHalf,
+      );
+      if (shouldIntegrate != null && !shouldIntegrate(backing)) continue;
+      backings.add(backing);
+    }
     raiseVertices.addAll(ringVertices);
 
     final membrane = <int, int>{};
@@ -191,7 +225,7 @@ import 'mesh_builder.dart';
     }
     count++;
   }
-  if (count == 0) return (mesh: source, count: 0);
+  if (count == 0) return (mesh: source, count: 0, backings: const []);
   for (final i in raiseVertices) {
     final v = vertices[i];
     vertices[i] = Vec3(v.x, v.y, z0 + seatHeight);
@@ -206,5 +240,100 @@ import 'mesh_builder.dart';
       heightMm: source.heightMm,
     ),
     count: count,
+    backings: backings,
+  );
+}
+
+TriangleBacking _addedMaterial(
+  Mesh3D source,
+  List<int> bottom,
+  Set<int> ringFaces,
+  Set<int> ringVertices,
+  Vec3 center,
+  double seatHeight,
+  bool isHalf,
+) {
+  final vertices = <Vec3>[];
+  final triangles = <Tri3>[];
+  final n = bottom.length;
+  for (final z in [center.z, center.z + 0.4]) {
+    for (final i in bottom) {
+      final v = source.vertices[i];
+      vertices.add(Vec3(v.x, v.y, z));
+    }
+  }
+  final bc = vertices.length;
+  vertices.add(center);
+  final tc = vertices.length;
+  vertices.add(Vec3(center.x, center.y, center.z + 0.4));
+  for (var j = 0; j < n; j++) {
+    final k = (j + 1) % n;
+    triangles.addAll([
+      Tri3(bc, k, j),
+      Tri3(tc, n + j, n + k),
+      Tri3(j, k, n + k),
+      Tri3(j, n + k, n + j),
+    ]);
+  }
+  final low = <int, int>{}, high = <int, int>{};
+  for (final i in ringVertices) {
+    final v = source.vertices[i];
+    low[i] = vertices.length;
+    vertices.add(Vec3(v.x, v.y, center.z + 0.4));
+    high[i] = vertices.length;
+    vertices.add(Vec3(v.x, v.y, center.z + seatHeight));
+  }
+  final edges = <(int, int), ({int a, int b, int uses})>{};
+  for (final ti in ringFaces) {
+    final t = source.triangles[ti];
+    triangles.add(Tri3(low[t.v1]!, low[t.v3]!, low[t.v2]!));
+    triangles.add(Tri3(high[t.v1]!, high[t.v2]!, high[t.v3]!));
+    for (final (a, b) in [(t.v1, t.v2), (t.v2, t.v3), (t.v3, t.v1)]) {
+      final key = a < b ? (a, b) : (b, a);
+      edges[key] = (a: a, b: b, uses: (edges[key]?.uses ?? 0) + 1);
+    }
+  }
+  for (final e in edges.values.where((e) => e.uses == 1)) {
+    triangles.add(Tri3(low[e.a]!, low[e.b]!, high[e.b]!));
+    triangles.add(Tri3(low[e.a]!, high[e.b]!, high[e.a]!));
+  }
+  final points =
+      ringVertices
+          .map((i) => Offset(source.vertices[i].x, source.vertices[i].y))
+          .toList()
+        ..sort(
+          (a, b) => a.dx == b.dx ? a.dy.compareTo(b.dy) : a.dx.compareTo(b.dx),
+        );
+  double cross(Offset a, Offset b, Offset c) =>
+      (b.dx - a.dx) * (c.dy - a.dy) - (b.dy - a.dy) * (c.dx - a.dx);
+  List<Offset> chain(Iterable<Offset> pts) {
+    final out = <Offset>[];
+    for (final p in pts) {
+      while (out.length >= 2 &&
+          cross(out[out.length - 2], out.last, p) <= 0.00001) {
+        out.removeLast();
+      }
+      out.add(p);
+    }
+    return out;
+  }
+
+  final lower = chain(points), upper = chain(points.reversed);
+  final footprint = [
+    ...lower.take(lower.length - 1),
+    ...upper.take(upper.length - 1),
+  ];
+  return TriangleBacking(
+    center: center,
+    isHalf: isHalf,
+    footprint: footprint,
+    addedMaterial: Mesh3D(
+      name: 'Integrated background',
+      vertices: vertices,
+      triangles: triangles,
+      widthMm: source.widthMm,
+      depthMm: source.depthMm,
+      heightMm: seatHeight,
+    ),
   );
 }

@@ -53,6 +53,14 @@ class ComponentMeshSlice {
   double get centerY => (minY + maxY) * 0.5;
 }
 
+/// A coloured backing surface in the same XY coordinates as its mesh.
+class MeshColorPatch {
+  final List<Offset> polygon;
+  final Color color;
+  final String cellKey;
+  const MeshColorPatch({required this.polygon, required this.color, required this.cellKey});
+}
+
 /// Watertight 3D triangle mesh in millimeters, resting on z >= 0 and centered in XY.
 class Mesh3D {
   final String name;
@@ -62,6 +70,7 @@ class Mesh3D {
   final double depthMm;
   final double heightMm;
   final List<ComponentMeshSlice> componentSlices;
+  final List<MeshColorPatch> colorPatches;
 
   const Mesh3D({
     required this.name,
@@ -71,6 +80,7 @@ class Mesh3D {
     required this.depthMm,
     required this.heightMm,
     this.componentSlices = const [],
+    this.colorPatches = const [],
   });
 
   bool get isEmpty => vertices.isEmpty || triangles.isEmpty;

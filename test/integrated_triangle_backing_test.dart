@@ -14,7 +14,8 @@ import 'package:kmk/models/kumiko_project.dart';
 
 import 'makerworld_automator_test.dart' show verifyBambuStudio3mf;
 
-const backed = ThreeMfExportOptions(integrateBackgroundTriangles: true);
+const backed = ThreeMfExportOptions(integrateBackgroundTriangles: true,
+    backgroundIntegrationMode: BackgroundIntegrationMode.preserveColors);
 
 KumikoProject projectFor(PanelConfig config) => KumikoProject(
   id: 'backing-test',
@@ -141,7 +142,7 @@ void main() {
         for (final item in plate.items) {
           final mesh = result.meshes[item.meshKey]!;
           if (!mesh.name.contains('Integrated BG')) continue;
-          final before = original.meshes[item.meshKey]!;
+          final before = original.meshes['tpl_obj_${item.sourceObjectId}']!;
           expect(edgeDefects(mesh), edgeDefects(before), reason: mesh.name);
           expect(mesh.widthMm, closeTo(before.widthMm, 0.00001));
           expect(mesh.depthMm, closeTo(before.depthMm, 0.00001));
@@ -326,6 +327,10 @@ void main() {
         PanelConfig.fromJson(config.toJson()).integrateBackgroundTriangles,
         isTrue,
       );
+      for (final mode in BackgroundIntegrationMode.values) {
+        expect(PanelConfig.fromJson(config.copyWith(backgroundIntegrationMode: mode).toJson())
+            .backgroundIntegrationMode, mode);
+      }
     },
   );
 }

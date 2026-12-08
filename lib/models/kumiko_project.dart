@@ -23,6 +23,8 @@ enum PrinterBedPreset {
 
 enum SizeInputMode { triangles, dimensions }
 
+enum BackgroundIntegrationMode { matchingFrame, preserveColors }
+
 class PanelConfig {
   final int widthTriangles; // W (columns of triangles horizontally)
   final int heightTriangles; // H (rows of triangles vertically)
@@ -33,6 +35,7 @@ class PanelConfig {
   final double backgroundDepthMm; // Border background standoff depth, default 12 mm
   final double insertClearanceMm; // Press-fit clearance per side, default 0.25 mm
   final bool integrateBackgroundTriangles;
+  final BackgroundIntegrationMode backgroundIntegrationMode;
   final double bgInsertThicknessMm; // Thin background triangle height, default 0.8 mm
   final PrinterBedPreset bedPreset;
   final double customBedSizeMm;
@@ -55,6 +58,7 @@ class PanelConfig {
     this.insertClearanceMm = 0.25,
     this.bgInsertThicknessMm = 0.8,
     this.integrateBackgroundTriangles = false,
+    this.backgroundIntegrationMode = BackgroundIntegrationMode.matchingFrame,
     this.bedPreset = PrinterBedPreset.medium250,
     this.customBedSizeMm = 250.0,
     this.sizeInputMode = SizeInputMode.triangles,
@@ -156,6 +160,7 @@ class PanelConfig {
     double? insertClearanceMm,
     double? bgInsertThicknessMm,
     bool? integrateBackgroundTriangles,
+    BackgroundIntegrationMode? backgroundIntegrationMode,
     PrinterBedPreset? bedPreset,
     double? customBedSizeMm,
     SizeInputMode? sizeInputMode,
@@ -178,6 +183,7 @@ class PanelConfig {
       bgInsertThicknessMm: bgInsertThicknessMm ?? this.bgInsertThicknessMm,
       integrateBackgroundTriangles:
           integrateBackgroundTriangles ?? this.integrateBackgroundTriangles,
+      backgroundIntegrationMode: backgroundIntegrationMode ?? this.backgroundIntegrationMode,
       bedPreset: bedPreset ?? this.bedPreset,
       customBedSizeMm: customBedSizeMm ?? this.customBedSizeMm,
       sizeInputMode: sizeInputMode ?? this.sizeInputMode,
@@ -190,6 +196,11 @@ class PanelConfig {
     );
   }
 
+  bool integratesBackgroundColor(Color color) =>
+      integrateBackgroundTriangles &&
+      (backgroundIntegrationMode == BackgroundIntegrationMode.preserveColors ||
+          color == frameColor);
+
   Map<String, dynamic> toJson() => {
         'widthTriangles': widthTriangles,
         'heightTriangles': heightTriangles,
@@ -201,6 +212,7 @@ class PanelConfig {
         'insertClearanceMm': insertClearanceMm,
         'bgInsertThicknessMm': bgInsertThicknessMm,
         'integrateBackgroundTriangles': integrateBackgroundTriangles,
+        'backgroundIntegrationMode': backgroundIntegrationMode.name,
         'bedPreset': bedPreset.name,
         'customBedSizeMm': customBedSizeMm,
         'sizeInputMode': sizeInputMode.name,
@@ -228,6 +240,10 @@ class PanelConfig {
           (json['bgInsertThicknessMm'] as num?)?.toDouble() ?? 0.8,
       integrateBackgroundTriangles:
           json['integrateBackgroundTriangles'] as bool? ?? false,
+      backgroundIntegrationMode: BackgroundIntegrationMode.values.firstWhere(
+        (m) => m.name == json['backgroundIntegrationMode'],
+        orElse: () => BackgroundIntegrationMode.matchingFrame,
+      ),
       bedPreset: PrinterBedPreset.values.firstWhere(
         (e) => e.name == json['bedPreset'],
         orElse: () => PrinterBedPreset.medium250,

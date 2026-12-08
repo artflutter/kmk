@@ -417,10 +417,12 @@ class _RawPhysicalPart {
 class _Projected2DMesh {
   final List<Offset> triPts; // length = 3 * triCount
   final Rect bounds; // local bounding box in mm
+  final Offset sourceOrigin;
 
   const _Projected2DMesh({
     required this.triPts,
     required this.bounds,
+    this.sourceOrigin = Offset.zero,
   });
 
   double get width => bounds.width;
@@ -1194,6 +1196,20 @@ class AssemblyBlowoutBuilder {
               kAssemblyPartColors.length) %
           kAssemblyPartColors.length];
 
+  /// Maps a point in the preview mesh's CAD coordinates to its assembled cell.
+  /// Uses the same projection, reflection and rigid rotation as the diagram.
+  static Offset meshPointInPanel(Mesh3D mesh, BlowoutPiece piece, Vec3 point) {
+    final base = _projectMeshTopDown(mesh, piece.componentIndex);
+    var p = Offset(point.x, -point.y) - base.sourceOrigin - base.bounds.center;
+    if (piece.mirrorX) p = Offset(-p.dx, p.dy);
+    final turn = (piece.displayRotDeg / 90).round() % 4;
+    final rotated = switch (turn) {
+      0 => p, 1 => Offset(-p.dy, p.dx), 2 => -p, _ => Offset(p.dy, -p.dx),
+    };
+    final extent = turn.isOdd ? Offset(base.height, base.width) : Offset(base.width, base.height);
+    return piece.assembledBoundsMm.topLeft + rotated + extent / 2;
+  }
+
   static _Projected2DMesh _projectMeshTopDown(
     Mesh3D mesh,
     int? componentIndex,
@@ -1263,6 +1279,7 @@ class AssemblyBlowoutBuilder {
     ];
     return _Projected2DMesh(
       triPts: norm,
+      sourceOrigin: Offset(minX, minY),
       bounds: Rect.fromLTWH(
         0,
         0,
@@ -4286,6 +4303,16 @@ class AssemblyBlowoutBuilder {
       return (
         layer: AssemblyLayer.outerFrame,
         role: BlowoutPartRole.vertFrame,
+        isRearPart: false,
+      );
+    }
+    // Short horizontal half-triangle combs are also bundled with the wider
+    // corner variants (e.g. Medium TR object 365). They are straight frame
+    // extensions, not extra corner borders to stack over the corner itself.
+    if (minSpan >= 25.0 && minSpan <= 32.0 && maxSpan >= 40.0) {
+      return (
+        layer: AssemblyLayer.outerFrame,
+        role: BlowoutPartRole.horizFrame,
         isRearPart: false,
       );
     }

@@ -92,11 +92,20 @@ class _ExportScreenState extends State<ExportScreen> {
         includePatternInserts: _includePatternInserts,
         integrateBackgroundTriangles: widget.controller.config.integrateBackgroundTriangles &&
             _includeSubpanels && _includeBorders && _includeBgTriangles,
+        backgroundIntegrationMode: widget.controller.config.backgroundIntegrationMode,
         edgeMarginMm: _edgeMarginMm,
       );
 
   String _computeCacheKey() =>
       widget.controller.compilationFingerprint(_options);
+
+  int get _integratedBackgroundCount => !_options.integrateBackgroundTriangles ? 0 :
+      widget.controller.calc.bgColorCounts.values
+          .where((g) => widget.controller.config.integratesBackgroundColor(g.color))
+          .fold(0, (n, g) => n + g.fullCount + g.halfCount);
+
+  int get _looseBackgroundCount =>
+      widget.controller.config.totalCellCount - _integratedBackgroundCount;
 
   void _syncCompileState({bool notify = true}) {
     if (_blockedByMinSize || !_hasAnyPlateGroup) {
@@ -634,12 +643,14 @@ class _ExportScreenState extends State<ExportScreen> {
             contentPadding: EdgeInsets.zero,
             title: Text(
               _options.integrateBackgroundTriangles
-                  ? 'Background Triangles (${cfg.fullTriangleCount + cfg.halfTriangleCount} integrated)'
+                  ? 'Background Triangles ($_integratedBackgroundCount integrated · $_looseBackgroundCount separate)'
                   : 'Background Triangles (${cfg.fullTriangleCount} Full + ${cfg.halfTriangleCount} Half)',
             ),
             subtitle: Text(
               _options.integrateBackgroundTriangles
-                  ? 'Included in the comb plates • no separate background plates'
+                  ? (_looseBackgroundCount == 0
+                      ? 'Included in the comb plates • no separate background plates'
+                      : 'Unmatched colours stay on separate background plates')
                   : 'Official Inserts.3mf BG mesh + exact half-cuts • 0.10mm layer',
               style: TextStyle(fontSize: 11),
             ),
@@ -652,7 +663,7 @@ class _ExportScreenState extends State<ExportScreen> {
             contentPadding: EdgeInsets.zero,
             title: const Text('Integrate backgrounds into combs (experimental)'),
             subtitle: const Text(
-              'Prints full and half backgrounds in the comb colour with a 0.4 mm backing. '
+              'Adds a 0.4 mm backing while keeping your painted colours. '
               'Preserves the decorative-insert seat. '
               '50 mm pitch / 12 mm frame only. '
               'Test one comb first.',
@@ -664,6 +675,30 @@ class _ExportScreenState extends State<ExportScreen> {
                     integrateBackgroundTriangles: v ?? false))
                 : null,
           ),
+          if (_options.integrateBackgroundTriangles)
+            DropdownButtonFormField<BackgroundIntegrationMode>(
+              initialValue: cfg.backgroundIntegrationMode,
+              decoration: const InputDecoration(labelText: 'Background integration'),
+              isExpanded: true,
+              items: const [
+                DropdownMenuItem(value: BackgroundIntegrationMode.matchingFrame,
+                    child: Text('Only backgrounds matching the frame colour')),
+                DropdownMenuItem(value: BackgroundIntegrationMode.preserveColors,
+                    child: Text('All backgrounds — preserve painted colours')),
+              ],
+              onChanged: (mode) {
+                if (mode != null) {
+                  widget.controller.updateConfig(cfg.copyWith(backgroundIntegrationMode: mode));
+                }
+              },
+            ),
+          if (_options.integrateBackgroundTriangles)
+            Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: Text(
+              cfg.backgroundIntegrationMode == BackgroundIntegrationMode.preserveColors
+                  ? 'Painted background colours become material parts in each comb. Different colours require multicolour printing.'
+                  : 'Only matching colours are fused. Other backgrounds retain their colours and print separately.',
+              style: const TextStyle(fontSize: 11),
+            )),
           CheckboxListTile(
             dense: true,
             contentPadding: EdgeInsets.zero,

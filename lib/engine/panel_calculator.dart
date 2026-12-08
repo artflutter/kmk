@@ -500,22 +500,22 @@ class PanelCalculator {
         ((config.frameDepthMm + config.backgroundDepthMm) / 24.0);
     addFilament(config.borderColor, borderGrams, 'Outer Borders & Hangers');
 
-    if (config.integrateBackgroundTriangles) {
-      // Added solid volume: 0.4 mm membrane plus the raised seat annulus.
-      // Existing ridge material is already included in the frame estimate.
-      final fullMm3 = 765.019 * 0.4 + 104.202 * config.bgInsertThicknessMm;
-      final halfMm3 = 353.943 * 0.4 + 80.668 * config.bgInsertThicknessMm;
-      addFilament(
-        config.frameColor,
-        (config.fullTriangleCount * fullMm3 +
-                config.halfTriangleCount * halfMm3) * 0.00124,
-        'Integrated Backgrounds',
-      );
-    } else {
-      // Background triangles: ~1.0g per full 50mm triangle @ 0.8mm thickness
-      final bgScale = (config.pitchMm / 50.0) * (config.pitchMm / 50.0) *
-          (config.bgInsertThicknessMm / 0.8);
-      for (final entry in bgMap.entries) {
+    for (final entry in bgMap.entries) {
+      if (config.integratesBackgroundColor(entry.value.color)) {
+        // Added solid volume: membrane plus raised seat. The original ridge
+        // material is already included in the frame estimate.
+        final fullMm3 = 765.019 * 0.4 + 104.202 * config.bgInsertThicknessMm;
+        final halfMm3 = 353.943 * 0.4 + 80.668 * config.bgInsertThicknessMm;
+        addFilament(
+          entry.value.color,
+          (entry.value.fullCount * fullMm3 +
+                  entry.value.halfCount * halfMm3) * 0.00124,
+          'Integrated Backgrounds',
+        );
+      } else {
+        // Background triangles: ~1.0g per full 50mm triangle @ 0.8mm thickness.
+        final bgScale = (config.pitchMm / 50.0) * (config.pitchMm / 50.0) *
+            (config.bgInsertThicknessMm / 0.8);
         final g = (entry.value.fullCount * 1.0 + entry.value.halfCount * 0.5) *
             bgScale;
         addFilament(
@@ -524,7 +524,6 @@ class PanelCalculator {
           'BG Triangles (${entry.value.fullCount} full, ${entry.value.halfCount} half)',
         );
       }
-
     }
 
     // Pattern inserts: ~1.8g per full 50mm insert @ 12mm depth

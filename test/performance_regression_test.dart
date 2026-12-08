@@ -160,6 +160,7 @@ void main() {
       expect(painters()[0].shouldRepaint(selected[0]), isTrue);
       expect(tester.takeException(), isNull);
       await mouse.removePointer();
+      await tester.pump(const Duration(milliseconds: 600)); // Flush the edit's autosave timer.
     },
   );
 }

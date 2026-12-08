@@ -81,9 +81,7 @@ class KumikoPanelImageRenderer {
 
     for (final cell in grid.cells) {
       final design = cells[cell.key];
-      final backgroundColor = cfg.integrateBackgroundTriangles
-          ? cfg.frameColor
-          : (design?.bgColor ?? cfg.defaultBgColor);
+      final backgroundColor = design?.bgColor ?? cfg.defaultBgColor;
       final bgCol = backlightPreview
           ? Color.lerp(backgroundColor, const Color(0xFFFFF1D0), 0.72)!
           : backgroundColor;

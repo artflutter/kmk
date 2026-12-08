@@ -131,7 +131,8 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     final ctrl = KumikoController(storage: _FakeStorage());
     await ctrl.initialize();
-    ctrl.updateConfig(ctrl.config.copyWith(widthTriangles: 8, heightTriangles: 8));
+    ctrl.updateConfig(ctrl.config.copyWith(widthTriangles: 8, heightTriangles: 8,
+        backgroundIntegrationMode: BackgroundIntegrationMode.preserveColors));
     await tester.runAsync(() async {
       await MakerWorldAssetLoader.loadAsset(MakerWorldProfileSpec.medium250.assetPath);
       await MakerWorldAssetLoader.loadInsertsTemplate();
@@ -147,6 +148,19 @@ void main() {
     expect(ctrl.config.integrateBackgroundTriangles, isTrue);
     expect(find.textContaining('no separate background plates'), findsOneWidget);
     expect(find.textContaining('Could not compile'), findsNothing);
+    await tester.ensureVisible(find.text('All backgrounds — preserve painted colours'));
+    await tester.tap(find.text('All backgrounds — preserve painted colours'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Only backgrounds matching the frame colour').last);
+    await tester.pumpAndSettle();
+    expect(ctrl.config.backgroundIntegrationMode, BackgroundIntegrationMode.matchingFrame);
+    expect(find.text('Unmatched colours stay on separate background plates'), findsOneWidget);
+    await tester.ensureVisible(find.text('Only backgrounds matching the frame colour'));
+    await tester.tap(find.text('Only backgrounds matching the frame colour'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('All backgrounds — preserve painted colours').last);
+    await tester.pumpAndSettle();
+    expect(ctrl.config.backgroundIntegrationMode, BackgroundIntegrationMode.preserveColors);
     await tester.tap(find.text('4. Assembly Guide'));
     await tester.pumpAndSettle();
     ctrl.setAssemblyStep(4);

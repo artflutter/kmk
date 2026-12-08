@@ -72,6 +72,24 @@ void verifyBambuStudio3mf({
             ),
         ];
         expect(verts, isNotEmpty, reason: '$caseName empty mesh $path:$sid');
+        // Check the serialized geometry, not only the in-memory preview or the
+        // source-relative defect count. Bambu flags >2 incident faces and any
+        // same-direction edge as reversed/non-manifold geometry.
+        final edgeUses = <(int,int), int>{};
+        final edgeDirections = <(int,int), int>{};
+        for (final face in obj.findAllElements('triangle')) {
+          final ids = [for (final key in ['v1','v2','v3']) int.parse(face.getAttribute(key)!)];
+          for (var i = 0; i < 3; i++) {
+            final a = ids[i], b = ids[(i+1)%3];
+            final edge = a < b ? (a,b) : (b,a);
+            edgeUses[edge] = (edgeUses[edge] ?? 0)+1;
+            edgeDirections[edge] = (edgeDirections[edge] ?? 0)+(a < b ? 1 : -1);
+          }
+        }
+        expect(edgeUses.values.where((n) => n != 2), isEmpty,
+            reason: '$caseName open/non-manifold edge in $path:$sid');
+        expect(edgeDirections.values.where((n) => n != 0), isEmpty,
+            reason: '$caseName reversed edge in $path:$sid');
         subMeshes[(path, sid)] = verts;
       }
     }

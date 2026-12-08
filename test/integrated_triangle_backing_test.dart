@@ -45,8 +45,7 @@ double upwardAreaAt(Mesh3D mesh, double z) => mesh.triangles.fold(0, (sum, t) {
       math.max(0, ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)) / 2);
 });
 
-// A boundary edit must preserve the original CAD's edge incidence and winding.
-// A few source models already contain a touching edge with four incident faces.
+// Every exported edge must have exactly two faces with opposite winding.
 (int, int) edgeDefects(Mesh3D mesh) {
   final uses = <(int, int), int>{};
   final directions = <(int, int), int>{};
@@ -143,7 +142,7 @@ void main() {
           final mesh = result.meshes[item.meshKey]!;
           if (!mesh.name.contains('Integrated BG')) continue;
           final before = original.meshes['tpl_obj_${item.sourceObjectId}']!;
-          expect(edgeDefects(mesh), edgeDefects(before), reason: mesh.name);
+          expect(edgeDefects(mesh), (0, 0), reason: mesh.name);
           expect(mesh.widthMm, closeTo(before.widthMm, 0.00001));
           expect(mesh.depthMm, closeTo(before.depthMm, 0.00001));
           expect(mesh.heightMm, closeTo(before.heightMm, 0.00001));

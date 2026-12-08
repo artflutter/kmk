@@ -14,6 +14,7 @@ import 'integrated_triangle_backing.dart';
 import 'colored_triangle_backing.dart';
 import 'assembly_blowout_builder.dart';
 import 'mesh_builder.dart';
+import 'mesh_repair.dart';
 import 'panel_calculator.dart';
 import 'plate_packer.dart';
 import 'threemf_exporter.dart';
@@ -248,6 +249,7 @@ class _FrameTemplateIndex {
 
   // Lazily parsed & cached per submodel path and per root object ID
   final Map<(String, int), _RawMesh> subMeshes = {};
+  final Map<String, List<int>> repairedSubModels = {};
   final Set<String> parsedSubPaths = {};
   final Map<int, _TemplateRootObject> rootObjects = {};
   int maxLoadedSubObjectId = 1000;
@@ -365,7 +367,8 @@ class _FrameTemplateIndex {
     final file = archiveMap[zipKey];
     if (file == null) return;
     final subDoc = XmlDocument.parse(utf8.decode(file.content as List<int>));
-    for (final obj in subDoc.findAllElements('object')) {
+    var changed = false;
+    for (final obj in subDoc.findAllElements('object').toList()) {
       final oid = int.parse(obj.getAttribute('id')!);
       if (oid > maxLoadedSubObjectId) maxLoadedSubObjectId = oid;
       final verts = <Vec3>[];
@@ -384,8 +387,30 @@ class _FrameTemplateIndex {
           int.parse(t.getAttribute('v3')!),
         ));
       }
-      subMeshes[(leadingPath, oid)] = _RawMesh(verts, tris);
+      final repair = repairZeroThicknessSheets(verts, tris);
+      if (!meshEdgeDiagnostics(repair.triangles).isClosedAndOriented) {
+        throw StateError('Frame mesh $oid still has open, non-manifold or incorrectly oriented edges.');
+      }
+      subMeshes[(leadingPath, oid)] = _RawMesh(verts, repair.triangles);
+      if (repair.changed) {
+        changed = true;
+        final originalFaces = obj.findAllElements('triangle').toList();
+        final container = obj.findAllElements('triangles').single;
+        final replacements = <XmlElement>[];
+        for (var i = 0; i < repair.triangles.length; i++) {
+          final face = originalFaces[repair.sourceFaceIndices[i]].copy();
+          final t = repair.triangles[i];
+          face.setAttribute('v1', '${t.v1}');
+          face.setAttribute('v2', '${t.v2}');
+          face.setAttribute('v3', '${t.v3}');
+          replacements.add(face);
+        }
+        container.children
+          ..clear()
+          ..addAll(replacements);
+      }
     }
+    if (changed) repairedSubModels[leadingPath] = utf8.encode(subDoc.toXmlString());
   }
 }
 
@@ -2381,7 +2406,7 @@ $plateInstancesXml  </plate>''');
       if (name.startsWith('3D/Objects/') && name.endsWith('.model')) {
         if (!usedSubModelPaths.contains('/$name')) continue;
       }
-      final content = file.content as List<int>;
+      final content = frameIdx.repairedSubModels['/$name'] ?? file.content as List<int>;
       outArchive.addFile(ArchiveFile(name, content.length, content));
     }
 
@@ -2870,7 +2895,7 @@ $plateInstancesXml  </plate>''');
         if (!usedSubModelPaths.contains('/$name')) continue;
       }
       await maybeYield();
-      final content = file.content as List<int>;
+      final content = frameIdx.repairedSubModels['/$name'] ?? file.content as List<int>;
       outArchive.addFile(ArchiveFile(name, content.length, content));
     }
 

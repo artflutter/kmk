@@ -20,7 +20,10 @@ class AssemblyScreen extends StatefulWidget {
 }
 
 class _AssemblyScreenState extends State<AssemblyScreen> {
-  static const _defaultOptions = ThreeMfExportOptions();
+  ThreeMfExportOptions get _defaultOptions => ThreeMfExportOptions(
+      integrateBackgroundTriangles: widget.controller.config.integrateBackgroundTriangles);
+
+  bool get _integratedBackgrounds => widget.controller.config.integrateBackgroundTriangles;
 
   String? _filterPatternId;
   String? _filterColorHex;
@@ -752,16 +755,24 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 _instructionCard(
-                  'Seat Background Triangles (${ctrl.config.fullTriangleCount} Full + ${ctrl.config.halfTriangleCount} Half)',
+                  _integratedBackgrounds
+                      ? 'Backgrounds Are Integrated Into the Combs'
+                      : 'Seat Background Triangles (${ctrl.config.fullTriangleCount} Full + ${ctrl.config.halfTriangleCount} Half)',
                   [
-                    'Drop one thin 0.1mm-layer background triangle into the back of every cell in your frame.',
-                    'Push all 3 corners cleanly down to the bottom ledge of each triangle so none sit crooked or creased.',
-                    'Click any Plate P# badge below to preview the exact packed build plate for that color.',
+                    if (_integratedBackgrounds)
+                      'Full and half backgrounds were printed as part of the combs, in the comb colour. No loose backgrounds to install; continue to the decorative inserts.'
+                    else
+                      'Drop one thin 0.1mm-layer background triangle into the back of every cell in your frame.',
+                    if (!_integratedBackgrounds) ...[
+                      'Push all 3 corners cleanly down to the bottom ledge of each triangle so none sit crooked or creased.',
+                      'Click any Plate P# badge below to preview the exact packed build plate for that color.',
+                    ],
                   ],
                 ),
                 const SizedBox(height: 12),
                 for (final e in calc.bgColorCounts.entries)
-                  _bgColorPlateTile(e.key, e.value),
+                  if (!_integratedBackgrounds)
+                    _bgColorPlateTile(e.key, e.value),
               ],
             ),
           ),
@@ -1285,7 +1296,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
     // Fallback when panel is below official modular frame minimum size
     final totalItems =
         calc.framePlates.length +
-        calc.bgColorCounts.length +
+        (_integratedBackgrounds ? 0 : calc.bgColorCounts.length) +
         calc.insertGroups.length;
     final doneCount = completed.length;
 

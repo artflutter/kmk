@@ -90,6 +90,8 @@ class _ExportScreenState extends State<ExportScreen> {
         includeWallHangers: _includeHangers,
         includeBackgroundTriangles: _includeBgTriangles,
         includePatternInserts: _includePatternInserts,
+        integrateBackgroundTriangles: widget.controller.config.integrateBackgroundTriangles &&
+            _includeSubpanels && _includeBorders && _includeBgTriangles,
         edgeMarginMm: _edgeMarginMm,
       );
 
@@ -631,15 +633,36 @@ class _ExportScreenState extends State<ExportScreen> {
             dense: true,
             contentPadding: EdgeInsets.zero,
             title: Text(
-              'Background Triangles (${cfg.fullTriangleCount} Full + ${cfg.halfTriangleCount} Half)',
+              _options.integrateBackgroundTriangles
+                  ? 'Background Triangles (${cfg.fullTriangleCount + cfg.halfTriangleCount} integrated)'
+                  : 'Background Triangles (${cfg.fullTriangleCount} Full + ${cfg.halfTriangleCount} Half)',
             ),
-            subtitle: const Text(
-              'Official Inserts.3mf BG mesh + exact half-cuts • 0.10mm layer',
+            subtitle: Text(
+              _options.integrateBackgroundTriangles
+                  ? 'Included in the comb plates • no separate background plates'
+                  : 'Official Inserts.3mf BG mesh + exact half-cuts • 0.10mm layer',
               style: TextStyle(fontSize: 11),
             ),
             value: _includeBgTriangles,
             onChanged: (v) =>
                 _updateOption(() => _includeBgTriangles = v ?? true),
+          ),
+          CheckboxListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Integrate backgrounds into combs (experimental)'),
+            subtitle: const Text(
+              'Prints full and half backgrounds in the comb colour with a 0.4 mm backing. '
+              'Preserves the decorative-insert seat. '
+              '50 mm pitch / 12 mm frame only. Some bottom-row templates are not yet supported. '
+              'Test one comb first.',
+              style: TextStyle(fontSize: 11),
+            ),
+            value: _options.integrateBackgroundTriangles,
+            onChanged: _includeSubpanels && _includeBorders && _includeBgTriangles
+                ? (v) => widget.controller.updateConfig(cfg.copyWith(
+                    integrateBackgroundTriangles: v ?? false))
+                : null,
           ),
           CheckboxListTile(
             dense: true,

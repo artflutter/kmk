@@ -32,6 +32,7 @@ class PanelConfig {
   final double frameDepthMm; // Default 12 mm (or 24 mm)
   final double backgroundDepthMm; // Border background standoff depth, default 12 mm
   final double insertClearanceMm; // Press-fit clearance per side, default 0.25 mm
+  final bool integrateBackgroundTriangles;
   final double bgInsertThicknessMm; // Thin background triangle height, default 0.8 mm
   final PrinterBedPreset bedPreset;
   final double customBedSizeMm;
@@ -53,6 +54,7 @@ class PanelConfig {
     this.backgroundDepthMm = 12.0,
     this.insertClearanceMm = 0.25,
     this.bgInsertThicknessMm = 0.8,
+    this.integrateBackgroundTriangles = false,
     this.bedPreset = PrinterBedPreset.medium250,
     this.customBedSizeMm = 250.0,
     this.sizeInputMode = SizeInputMode.triangles,
@@ -153,6 +155,7 @@ class PanelConfig {
     double? backgroundDepthMm,
     double? insertClearanceMm,
     double? bgInsertThicknessMm,
+    bool? integrateBackgroundTriangles,
     PrinterBedPreset? bedPreset,
     double? customBedSizeMm,
     SizeInputMode? sizeInputMode,
@@ -173,6 +176,8 @@ class PanelConfig {
       backgroundDepthMm: backgroundDepthMm ?? this.backgroundDepthMm,
       insertClearanceMm: insertClearanceMm ?? this.insertClearanceMm,
       bgInsertThicknessMm: bgInsertThicknessMm ?? this.bgInsertThicknessMm,
+      integrateBackgroundTriangles:
+          integrateBackgroundTriangles ?? this.integrateBackgroundTriangles,
       bedPreset: bedPreset ?? this.bedPreset,
       customBedSizeMm: customBedSizeMm ?? this.customBedSizeMm,
       sizeInputMode: sizeInputMode ?? this.sizeInputMode,
@@ -195,6 +200,7 @@ class PanelConfig {
         'backgroundDepthMm': backgroundDepthMm,
         'insertClearanceMm': insertClearanceMm,
         'bgInsertThicknessMm': bgInsertThicknessMm,
+        'integrateBackgroundTriangles': integrateBackgroundTriangles,
         'bedPreset': bedPreset.name,
         'customBedSizeMm': customBedSizeMm,
         'sizeInputMode': sizeInputMode.name,
@@ -220,6 +226,8 @@ class PanelConfig {
           (json['insertClearanceMm'] as num?)?.toDouble() ?? 0.25,
       bgInsertThicknessMm:
           (json['bgInsertThicknessMm'] as num?)?.toDouble() ?? 0.8,
+      integrateBackgroundTriangles:
+          json['integrateBackgroundTriangles'] as bool? ?? false,
       bedPreset: PrinterBedPreset.values.firstWhere(
         (e) => e.name == json['bedPreset'],
         orElse: () => PrinterBedPreset.medium250,

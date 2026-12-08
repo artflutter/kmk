@@ -81,13 +81,12 @@ class KumikoPanelImageRenderer {
 
     for (final cell in grid.cells) {
       final design = cells[cell.key];
-      final bgCol = backlightPreview
-          ? Color.lerp(
-              design?.bgColor ?? cfg.defaultBgColor,
-              const Color(0xFFFFF1D0),
-              0.72,
-            )!
+      final backgroundColor = cfg.integrateBackgroundTriangles
+          ? cfg.frameColor
           : (design?.bgColor ?? cfg.defaultBgColor);
+      final bgCol = backlightPreview
+          ? Color.lerp(backgroundColor, const Color(0xFFFFF1D0), 0.72)!
+          : backgroundColor;
 
       final triPath = Path()
         ..moveTo(cell.outlineVertices[0].dx, cell.outlineVertices[0].dy)

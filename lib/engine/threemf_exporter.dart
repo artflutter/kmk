@@ -164,6 +164,7 @@ class ThreeMfExportOptions {
   final bool includeWallHangers;
   final bool includeBackgroundTriangles;
   final bool includePatternInserts;
+  final bool integrateBackgroundTriangles;
   final double edgeMarginMm; // Keep away from plate edges (Step 4.6)
   final double partSpacingMm;
 
@@ -174,6 +175,7 @@ class ThreeMfExportOptions {
     this.includeWallHangers = true,
     this.includeBackgroundTriangles = true,
     this.includePatternInserts = true,
+    this.integrateBackgroundTriangles = false,
     this.edgeMarginMm = 12.0,
     this.partSpacingMm = 4.0,
   });
@@ -214,6 +216,7 @@ class ThreeMfExportResult {
   final int totalObjectInstances;
   final int uniqueMeshCount;
   final double bedSizeMm;
+  final int integratedBackgroundCount;
 
   /// Set when the plates did not fit into one Bambu Studio project
   /// ([kBambuMaxPlatesPerFile]); empty for single-file exports.
@@ -227,6 +230,7 @@ class ThreeMfExportResult {
     required this.totalObjectInstances,
     required this.uniqueMeshCount,
     this.bedSizeMm = 256.0,
+    this.integratedBackgroundCount = 0,
     this.parts = const [],
   });
 
@@ -277,6 +281,9 @@ class BambuThreeMfExporter {
     required KumikoProject project,
     ThreeMfExportOptions options = const ThreeMfExportOptions(),
   }) {
+    if (options.integrateBackgroundTriangles) {
+      throw UnsupportedError('Integrated backgrounds require the official MakerWorld compiler.');
+    }
     final config = project.config;
     final calc = PanelCalculator.calculate(config, project.cells);
     final grid = KumikoGrid.fromConfig(config);

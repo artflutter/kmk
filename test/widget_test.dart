@@ -83,4 +83,38 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('STEP 1 OF 8'), findsOneWidget);
   });
+
+  testWidgets('integrated backing option persists into the assembly guide', (tester) async {
+    tester.view.physicalSize = const Size(1440, 1000);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    final ctrl = KumikoController(storage: _FakeStorage());
+    await ctrl.initialize();
+    ctrl.updateConfig(ctrl.config.copyWith(widthTriangles: 8, heightTriangles: 7));
+    await tester.runAsync(() async {
+      await MakerWorldAssetLoader.loadAsset(MakerWorldProfileSpec.medium250.assetPath);
+      await MakerWorldAssetLoader.loadInsertsTemplate();
+    });
+    await tester.pumpWidget(KumikoDesignerApp(controller: ctrl));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('3. 3MF Export'));
+    await tester.pumpAndSettle();
+    final option = find.text('Integrate backgrounds into combs (experimental)');
+    await tester.ensureVisible(option);
+    await tester.tap(option);
+    await tester.pumpAndSettle();
+    expect(ctrl.config.integrateBackgroundTriangles, isTrue);
+    expect(find.textContaining('no separate background plates'), findsOneWidget);
+    expect(find.textContaining('Could not compile'), findsNothing);
+    await tester.tap(find.text('4. Assembly Guide'));
+    await tester.pumpAndSettle();
+    ctrl.setAssemblyStep(4);
+    await tester.pumpAndSettle();
+    expect(find.text('Backgrounds Are Integrated Into the Combs'), findsOneWidget);
+    expect(find.textContaining('No loose backgrounds to install'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    ctrl.dispose();
+  });
+
 }

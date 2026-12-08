@@ -10,6 +10,7 @@ import '../data/kumiko_patterns.dart';
 import '../data/makerworld_templates.dart';
 import '../models/kumiko_project.dart';
 import 'kumiko_grid.dart';
+import 'integrated_triangle_backing.dart';
 import 'mesh_builder.dart';
 import 'panel_calculator.dart';
 import 'plate_packer.dart';
@@ -137,6 +138,8 @@ class _TemplateRootObject {
   final List<Tri3> worldTris;
   final List<ComponentMeshSlice> componentSlices;
   final double minX, maxX, minY, maxY, minZ, maxZ;
+  final Map<String, Mesh3D> generatedMeshes;
+  final int integratedBackgroundCount;
 
   _TemplateRootObject({
     required this.id,
@@ -154,6 +157,8 @@ class _TemplateRootObject {
     required this.maxY,
     required this.minZ,
     required this.maxZ,
+    this.generatedMeshes = const {},
+    this.integratedBackgroundCount = 0,
   });
 
   double get width => maxX - minX;
@@ -712,6 +717,8 @@ class MakerWorldAutomator {
     }
 
     final config = project.config;
+    _validateIntegratedBackingOptions(config, options);
+    var integratedCount = 0;
     final spec = MakerWorldProfileSpec.forConfig(config);
     final plan = spec.planFor(config.widthTriangles, config.heightTriangles);
     final calc = PanelCalculator.calculate(project.config, project.cells);
@@ -799,7 +806,7 @@ class MakerWorldAutomator {
           'Loading official CAD mesh ${resolved + 1}/$totalUnique...',
         );
         await maybeYield();
-        final obj = frameIdx.resolveRootObject(entry.key);
+        var obj = frameIdx.resolveRootObject(entry.key);
         if (obj == null) {
           throw StateError(
             'Template ${spec.id} is missing verified object ${entry.key} (${entry.value.tag}).',
@@ -808,6 +815,11 @@ class MakerWorldAutomator {
         if (!options.includeLedRails &&
             _isLedRail(obj, entry.value.sourcePlateId)) {
           continue;
+        }
+        if (options.integrateBackgroundTriangles &&
+            const {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}.contains(entry.value.sourcePlateId)) {
+          obj = _integrateBackgrounds(obj, config.bgInsertThicknessMm);
+          integratedCount += obj.integratedBackgroundCount * entry.value.qty;
         }
         packDemands.add(PackDemand(
           prototype: _buildPrototype(spec.id, obj, entry.value.tag),
@@ -846,6 +858,10 @@ class MakerWorldAutomator {
     // -------------------------------------------------------------------------
     // STAGE 3 (0.72 .. 0.88): Lazily Load Inserts.3mf & Pack Inserts / BG
     // -------------------------------------------------------------------------
+    if (options.integrateBackgroundTriangles && integratedCount != config.fullTriangleCount + config.halfTriangleCount) {
+      throw StateError('Integrated backing recognized $integratedCount of '
+          '${config.fullTriangleCount + config.halfTriangleCount} triangles. This template is not yet supported; turn off integrated backgrounds.');
+    }
     final insertMeshes = <String, Mesh3D>{};
     final filamentColors = <String>[frameHex];
     final origFilColours =
@@ -866,7 +882,8 @@ class MakerWorldAutomator {
     }
 
     final wantsInserts =
-        options.includeBackgroundTriangles || options.includePatternInserts;
+        (options.includeBackgroundTriangles && !options.integrateBackgroundTriangles) ||
+        options.includePatternInserts;
 
     if (wantsInserts) {
       onProgress?.call(0.74, 'Loading official Inserts.3mf catalog...');
@@ -875,7 +892,7 @@ class MakerWorldAutomator {
       final scaleXY = config.pitchMm / 50.0;
       final scaleZ = ((config.frameDepthMm - 1.0).clamp(2.0, 40.0)) / 11.0;
 
-      if (options.includeBackgroundTriangles && calc.bgColorCounts.isNotEmpty) {
+      if (options.includeBackgroundTriangles && !options.integrateBackgroundTriangles && calc.bgColorCounts.isNotEmpty) {
         onProgress?.call(0.77, 'Packing Background Triangles...');
         await maybeYield();
         _appendBgPlates(
@@ -960,6 +977,8 @@ class MakerWorldAutomator {
     bool encodeZip = true,
   }) {
     final config = project.config;
+    _validateIntegratedBackingOptions(config, options);
+    var integratedCount = 0;
     final spec = MakerWorldProfileSpec.forConfig(config);
     final plan = spec.planFor(config.widthTriangles, config.heightTriangles);
     final calc = PanelCalculator.calculate(project.config, project.cells);
@@ -1032,7 +1051,7 @@ class MakerWorldAutomator {
       final packDemands =
           <PackDemand<({_TemplateRootObject obj, int sourcePlateId, String tag})>>[];
       for (final entry in rawDemandMap.entries) {
-        final obj = frameIdx.resolveRootObject(entry.key);
+        var obj = frameIdx.resolveRootObject(entry.key);
         if (obj == null) {
           throw StateError(
             'Template ${spec.id} is missing verified object ${entry.key} (${entry.value.tag}).',
@@ -1041,6 +1060,11 @@ class MakerWorldAutomator {
         if (!options.includeLedRails &&
             _isLedRail(obj, entry.value.sourcePlateId)) {
           continue;
+        }
+        if (options.integrateBackgroundTriangles &&
+            const {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}.contains(entry.value.sourcePlateId)) {
+          obj = _integrateBackgrounds(obj, config.bgInsertThicknessMm);
+          integratedCount += obj.integratedBackgroundCount * entry.value.qty;
         }
         packDemands.add(PackDemand(
           prototype: _buildPrototype(spec.id, obj, entry.value.tag),
@@ -1070,6 +1094,10 @@ class MakerWorldAutomator {
       }
     }
 
+    if (options.integrateBackgroundTriangles && integratedCount != config.fullTriangleCount + config.halfTriangleCount) {
+      throw StateError('Integrated backing recognized $integratedCount of '
+          '${config.fullTriangleCount + config.halfTriangleCount} triangles. This template is not yet supported; turn off integrated backgrounds.');
+    }
     final insertMeshes = <String, Mesh3D>{};
     final filamentColors = <String>[frameHex];
     final origFilColours =
@@ -1090,14 +1118,15 @@ class MakerWorldAutomator {
     }
 
     final wantsInserts =
-        options.includeBackgroundTriangles || options.includePatternInserts;
+        (options.includeBackgroundTriangles && !options.integrateBackgroundTriangles) ||
+        options.includePatternInserts;
 
     if (wantsInserts) {
       final insertsIdx = _getInsertsIndex(insertsTemplateBytes);
       final scaleXY = config.pitchMm / 50.0;
       final scaleZ = ((config.frameDepthMm - 1.0).clamp(2.0, 40.0)) / 11.0;
 
-      if (options.includeBackgroundTriangles && calc.bgColorCounts.isNotEmpty) {
+      if (options.includeBackgroundTriangles && !options.integrateBackgroundTriangles && calc.bgColorCounts.isNotEmpty) {
         _appendBgPlates(
           insertsIdx: insertsIdx,
           calc: calc,
@@ -1260,6 +1289,7 @@ class MakerWorldAutomator {
       uniqueMeshCount: uniqueMeshes,
       bedSizeMm: results.first.bedSizeMm,
       parts: parts,
+      integratedBackgroundCount: results.fold(0, (n, r) => n + r.integratedBackgroundCount),
     );
   }
 
@@ -1318,7 +1348,7 @@ class MakerWorldAutomator {
     final isSlenderOrSeam =
         obj.height <= 6.5 || math.min(obj.width, obj.depth) <= 50.0;
     return PackPrototype(
-      key: '${specId}_obj_${obj.id}',
+      key: '${specId}_obj_${obj.id}_${obj.generatedMeshes.isEmpty ? 'original' : obj.name}',
       label: obj.name,
       categoryTag: tag,
       centeredVerts: centered,
@@ -1327,6 +1357,98 @@ class MakerWorldAutomator {
       depthMm: obj.depth,
       allowExtendedAngles: isSlenderOrSeam,
     );
+  }
+
+  static void _validateIntegratedBackingOptions(
+    PanelConfig config, ThreeMfExportOptions options,
+  ) {
+    if (!options.integrateBackgroundTriangles) return;
+    if (!options.includeFrameSubpanels || !options.includeBordersAndSeams || !options.includeBackgroundTriangles) {
+      throw ArgumentError('Integrated backgrounds require Frame Subpanels, Borders & Seams and Background Triangles.');
+    }
+    if (!config.pitchMm.isFinite || !config.frameDepthMm.isFinite ||
+        (config.pitchMm - 50).abs() > 0.0001 ||
+        (config.frameDepthMm - 12).abs() > 0.0001 ||
+        !config.bgInsertThicknessMm.isFinite ||
+        config.bgInsertThicknessMm < 0.2 || config.bgInsertThicknessMm > 2.0) {
+      throw ArgumentError('Experimental integrated backgrounds require 50 mm pitch, '
+          '12 mm frame depth and 0.2–2.0 mm background thickness.');
+    }
+  }
+
+  static int _integratedCount(List<_FinalPlate> plates) => plates.fold(0,
+      (n, p) => n + p.copies * p.frameInstances.fold(0,
+          (m, i) => m + i.source.integratedBackgroundCount));
+
+  /// New meshes use template world coordinates with an identity root transform.
+  /// Never mutate the shared template cache: toggling the option off must recover
+  /// the exact original mesh, including original part IDs and settings.
+  static _TemplateRootObject _integrateBackgrounds(
+    _TemplateRootObject source, double backgroundThicknessMm,
+  ) {
+    final verts = <Vec3>[];
+    final tris = <Tri3>[];
+    final slices = <ComponentMeshSlice>[];
+    final components = <_RootComponent>[];
+    final generated = <String, Mesh3D>{};
+    final partsXml = StringBuffer();
+    var count = 0;
+    for (final slice in source.componentSlices) {
+      final localVerts = <Vec3>[];
+      final localTris = <Tri3>[];
+      final remap = <int, int>{};
+      int local(int i) => remap.putIfAbsent(i, () {
+        localVerts.add(source.worldVerts[i]);
+        return localVerts.length - 1;
+      });
+      for (var ti = slice.triStart; ti < slice.triStart + slice.triCount; ti++) {
+        final t = source.worldTris[ti];
+        localTris.add(Tri3(local(t.v1), local(t.v2), local(t.v3)));
+      }
+      final result = integrateTriangleBackings(Mesh3D(
+        name: source.name, vertices: localVerts, triangles: localTris,
+        widthMm: slice.widthMm, depthMm: slice.depthMm,
+        heightMm: slice.heightMm,
+      ), backgroundThicknessMm: backgroundThicknessMm);
+      count += result.count;
+      final mesh = result.mesh;
+      final sid = 1000000 + source.id * 100 + slice.componentIndex;
+      final path = '/3D/Objects/kmk_backed_${source.id}_${slice.componentIndex}.model';
+      components.add(_RootComponent(subModelPath: path, subObjectId: sid,
+          transform: _Mat34.identity()));
+      generated[path] = mesh;
+      final vOff = verts.length;
+      slices.add(ComponentMeshSlice(componentIndex: slice.componentIndex,
+          subObjectId: sid, triStart: tris.length, triCount: mesh.triangles.length,
+          minX: slice.minX, maxX: slice.maxX, minY: slice.minY, maxY: slice.maxY,
+          minZ: slice.minZ, maxZ: slice.maxZ));
+      verts.addAll(mesh.vertices);
+      tris.addAll(mesh.triangles.map((t) => Tri3(t.v1 + vOff, t.v2 + vOff, t.v3 + vOff)));
+      partsXml.writeln('''<part id="$sid" subtype="normal_part">
+        <metadata key="name" value="Integrated comb ${source.id}-${slice.componentIndex}"/>
+        <metadata key="extruder" value="1"/>
+        <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>
+      </part>''');
+    }
+    if (count == 0) return source;
+    final name = '${source.name} Integrated BG ${backgroundThicknessMm.toStringAsFixed(3)}';
+    final metadata = source.settingsElement?.findElements('metadata')
+        .where((m) => m.getAttribute('face_count') == null &&
+            !const {'name', 'extruder'}.contains(m.getAttribute('key')))
+        .map((m) => m.toXmlString()).join('\n') ?? '';
+    final settings = XmlDocument.parse('''<object id="${source.id}">
+      <metadata key="name" value="${_xmlEscape(name)}"/>
+      <metadata key="extruder" value="1"/>
+      $metadata
+      <metadata face_count="${tris.length}"/>
+      $partsXml
+    </object>''').rootElement;
+    return _TemplateRootObject(id: source.id, components: components,
+        buildTransform: _Mat34.identity(), printable: source.printable,
+        settingsElement: settings, name: name, worldVerts: verts, worldTris: tris,
+        componentSlices: slices, minX: source.minX, maxX: source.maxX,
+        minY: source.minY, maxY: source.maxY, minZ: source.minZ, maxZ: source.maxZ,
+        generatedMeshes: generated, integratedBackgroundCount: count);
   }
 
   static _FinalPlate _buildFinalFramePlate({
@@ -1784,7 +1906,8 @@ class MakerWorldAutomator {
           if (encodeZip) {
             final rootId = nextRootId++;
             final identifyId = nextIdentifyId++;
-            final srcBrim = frameIdx.brimEarBySourceRootId[src.id];
+            final srcBrim = src.generatedMeshes.isEmpty
+                ? frameIdx.brimEarBySourceRootId[src.id] : null;
             if (srcBrim != null) {
               brimEarLines.add('object_id=$rootId|$srcBrim');
             }
@@ -1959,6 +2082,7 @@ $plateInstancesXml  </plate>''');
         totalObjectInstances: totalInstances,
         uniqueMeshCount: usedSubModelPaths.length,
         bedSizeMm: frameIdx.physicalBed,
+        integratedBackgroundCount: _integratedCount(finalPlates),
       );
     }
 
@@ -1991,6 +2115,18 @@ $plateInstancesXml  </plate>''');
       outArchive.addFile(ArchiveFile(name, content.length, content));
     }
 
+    final writtenGenerated = <String>{};
+    for (final plate in finalPlates) {
+      for (final instance in plate.frameInstances) {
+        final src = instance.source;
+        for (final component in src.components) {
+          final mesh = src.generatedMeshes[component.subModelPath];
+          if (mesh == null || !writtenGenerated.add(component.subModelPath)) continue;
+          final bytes = utf8.encode(_buildSubModelXml(component.subObjectId, mesh));
+          outArchive.addFile(ArchiveFile(component.subModelPath.substring(1), bytes.length, bytes));
+        }
+      }
+    }
     for (final info in insertSubInfo.values) {
       if (!usedSubModelPaths.contains(info.path)) continue;
       final bytes = utf8.encode(_buildSubModelXml(info.subObjId, info.mesh));
@@ -2077,6 +2213,7 @@ $configAssembleBuf  </assemble>
       totalObjectInstances: totalInstances,
       uniqueMeshCount: usedSubModelPaths.length,
       bedSizeMm: frameIdx.physicalBed,
+      integratedBackgroundCount: _integratedCount(finalPlates),
     );
   }
 
@@ -2246,7 +2383,8 @@ $configAssembleBuf  </assemble>
           if (encodeZip) {
             final rootId = nextRootId++;
             final identifyId = nextIdentifyId++;
-            final srcBrim = frameIdx.brimEarBySourceRootId[src.id];
+            final srcBrim = src.generatedMeshes.isEmpty
+                ? frameIdx.brimEarBySourceRootId[src.id] : null;
             if (srcBrim != null) {
               brimEarLines.add('object_id=$rootId|$srcBrim');
             }
@@ -2428,6 +2566,7 @@ $plateInstancesXml  </plate>''');
         totalObjectInstances: totalInstances,
         uniqueMeshCount: usedSubModelPaths.length,
         bedSizeMm: frameIdx.physicalBed,
+        integratedBackgroundCount: _integratedCount(finalPlates),
       );
     }
 
@@ -2460,6 +2599,18 @@ $plateInstancesXml  </plate>''');
       outArchive.addFile(ArchiveFile(name, content.length, content));
     }
 
+    final writtenGenerated = <String>{};
+    for (final plate in finalPlates) {
+      for (final instance in plate.frameInstances) {
+        final src = instance.source;
+        for (final component in src.components) {
+          final mesh = src.generatedMeshes[component.subModelPath];
+          if (mesh == null || !writtenGenerated.add(component.subModelPath)) continue;
+          final bytes = utf8.encode(_buildSubModelXml(component.subObjectId, mesh));
+          outArchive.addFile(ArchiveFile(component.subModelPath.substring(1), bytes.length, bytes));
+        }
+      }
+    }
     for (final info in insertSubInfo.values) {
       if (!usedSubModelPaths.contains(info.path)) continue;
       await maybeYield();
@@ -2563,6 +2714,7 @@ $configAssembleBuf  </assemble>
       totalObjectInstances: totalInstances,
       uniqueMeshCount: usedSubModelPaths.length,
       bedSizeMm: frameIdx.physicalBed,
+      integratedBackgroundCount: _integratedCount(finalPlates),
     );
   }
 

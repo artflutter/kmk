@@ -141,7 +141,9 @@ void main() {
         for (final item in plate.items) {
           final mesh = result.meshes[item.meshKey]!;
           if (!mesh.name.contains('Integrated BG')) continue;
-          final before = original.meshes['tpl_obj_${item.sourceObjectId}']!;
+          final beforeItem = original.plates.expand((p) => p.items).firstWhere((i) =>
+              i.sourceObjectId == item.sourceObjectId && original.meshes[i.meshKey]!.borderPlacement == null);
+          final before = original.meshes[beforeItem.meshKey]!;
           expect(edgeDefects(mesh), (0, 0), reason: mesh.name);
           expect(mesh.widthMm, closeTo(before.widthMm, 0.00001));
           expect(mesh.depthMm, closeTo(before.depthMm, 0.00001));

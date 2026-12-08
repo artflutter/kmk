@@ -206,7 +206,7 @@ void main() {
     );
   });
 
-  test('Small Plate 11 (6-component root 27) splits cleanly into Outer Frame (4) + Seam Covers (2)', () {
+  test('Small Plate 11 retains Outer Frame (4) + Seam Covers (2) after border re-segmentation', () {
     // Use 7x8 (rowIdx = 2) so both top & bottom borders use 1-row 29.73mm seams
     // (requiring both Plate 11's top-handed & bottom-handed seam components!).
     const cfg = PanelConfig(
@@ -246,10 +246,13 @@ void main() {
       p11Pieces.where((p) => p.layer == AssemblyLayer.seamCovers).length,
       equals(2),
     );
-    expect(
-      p11Pieces.map((p) => p.componentIndex).toSet(),
-      equals({0, 1, 2, 3, 4, 5}),
-    );
+    final standaloneBorders = p11Pieces.where((p) => plan.meshes[p.meshKey]!.borderPlacement != null).toList();
+    expect(standaloneBorders.length, 2);
+    expect(standaloneBorders.every((p) => p.componentIndex == null), isTrue);
+    expect(p11Pieces.where((p) => p.componentIndex != null).map((p) => p.componentIndex).toSet().length, 4);
+    for (final p in p11Pieces) {
+      expect(plan.plateById[p.plateId]!.items[p.itemIndex].meshKey, p.meshKey);
+    }
   });
 
   test('Outer borders & structural frames connect end-to-end with 0 gap & 0 overlap across Small 5x4, 5x5, 6x6, 7x7, 8x8 and Medium 8x8, 12x14, 16x14 (including shuffled plate order)', () {

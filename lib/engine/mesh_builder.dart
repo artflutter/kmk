@@ -61,6 +61,18 @@ class MeshColorPatch {
   const MeshColorPatch({required this.polygon, required this.color, required this.cellKey});
 }
 
+/// Exact assembly destination for a re-segmented outer border piece. The
+/// geometry retains the stock dovetail sockets; only the piece boundaries move.
+class BorderAssemblyPlacement {
+  final String role;
+  final String side;
+  final Rect bounds;
+  final int rotationSteps;
+  final bool mirrorX;
+  const BorderAssemblyPlacement({required this.role, required this.side,
+      required this.bounds, required this.rotationSteps, required this.mirrorX});
+}
+
 /// Watertight 3D triangle mesh in millimeters, resting on z >= 0 and centered in XY.
 class Mesh3D {
   final String name;
@@ -71,6 +83,7 @@ class Mesh3D {
   final double heightMm;
   final List<ComponentMeshSlice> componentSlices;
   final List<MeshColorPatch> colorPatches;
+  final BorderAssemblyPlacement? borderPlacement;
 
   const Mesh3D({
     required this.name,
@@ -81,6 +94,7 @@ class Mesh3D {
     required this.heightMm,
     this.componentSlices = const [],
     this.colorPatches = const [],
+    this.borderPlacement,
   });
 
   bool get isEmpty => vertices.isEmpty || triangles.isEmpty;

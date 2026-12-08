@@ -166,6 +166,9 @@ class ThreeMfExportOptions {
   final bool includePatternInserts;
   final bool integrateBackgroundTriangles;
   final BackgroundIntegrationMode backgroundIntegrationMode;
+  /// Official-template exports normally re-segment the border to span frame
+  /// joints. Disable only when inspecting the original stock-part layout.
+  final bool staggerBorderJoints;
   final double edgeMarginMm; // Keep away from plate edges (Step 4.6)
   final double partSpacingMm;
 
@@ -178,6 +181,7 @@ class ThreeMfExportOptions {
     this.includePatternInserts = true,
     this.integrateBackgroundTriangles = false,
     this.backgroundIntegrationMode = BackgroundIntegrationMode.matchingFrame,
+    this.staggerBorderJoints = true,
     this.edgeMarginMm = 12.0,
     this.partSpacingMm = 4.0,
   });

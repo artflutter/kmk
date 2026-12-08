@@ -699,6 +699,7 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
                   [
                     'Each corner frame, L-border, and straight rail is highlighted in its own color around the panel perimeter. Pinch to zoom and click any piece to inspect its packed plate (P#) in the right panel.',
                     'Fit the 4 Corner Frames (TL, TR, BL, BR) and straight horizontal/vertical Frame Rails first, then slide the outer Border trim bars over them.',
+                    'Use the staggered border pieces in the order shown. Each border spans the underlying frame joins; do not line up a border end with a frame joint. Older stock corner borders may need reprinting from the updated export.',
                     'Apply a small drop of super glue at each RED dot shown between vertical subpanel rows (place scrap cardboard underneath first).',
                     if (calc.hasUnsupportedBrCorner)
                       'UNSUPPORTED BR CORNER: Because your BR subpanel is 1 unit wide/tall, add a drop of super glue to secure the BR corner!',

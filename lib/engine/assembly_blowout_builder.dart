@@ -1886,10 +1886,22 @@ class AssemblyBlowoutBuilder {
           (needTop ? em.bottom : em.top) + (needLeft ? em.right : em.left);
       var score = targetMass - oppositeMass * 1.15;
 
+      if (isFaceDownPrinted) {
+        // A corner border must present both continuous walls to its corner.
+        // Raw area plus the inner-panel width estimate can incorrectly rotate
+        // a long L-border onto its short arm (notably Medium TR, column 1).
+        final horizontal = needTop ? em.top : em.bottom;
+        final vertical = needLeft ? em.left : em.right;
+        final otherHorizontal = needTop ? em.bottom : em.top;
+        final otherVertical = needLeft ? em.right : em.left;
+        score = horizontal / cand.width + vertical / cand.height -
+            1.15 * (otherHorizontal / cand.width + otherVertical / cand.height);
+      }
+
       // Gentle width tie-breaker when both arms have similar thickness
       if (expectedWidthMm != null && expectedWidthMm > 0) {
         final err = (cand.width - expectedWidthMm).abs();
-        score -= err * 8.0;
+        score -= err * (isFaceDownPrinted ? 0.001 : 8.0);
       }
 
       if (score > bestScore) {
@@ -2276,13 +2288,15 @@ class AssemblyBlowoutBuilder {
             ));
           }
         } else {
-          final cls = _classifyPhysicalPart(
+          final placement = mesh.borderPlacement;
+          final cls = placement == null ? _classifyPhysicalPart(
             sourcePlateId: spid,
             widthMm: mesh.widthMm,
             depthMm: mesh.depthMm,
             heightMm: mesh.heightMm,
             triCount: mesh.triangles.length,
-          );
+          ) : (layer: AssemblyLayer.outerFrame,
+              role: BlowoutPartRole.values.byName(placement.role), isRearPart: false);
           rawParts.add(_RawPhysicalPart(
             plateId: plate.plateId,
             plateName: plate.name,
@@ -2685,15 +2699,17 @@ class AssemblyBlowoutBuilder {
       for (var i = 0; i < list.length; i++) {
         final rp = list[i];
         final base = projectedFor(rp.meshKey, rp.componentIndex);
-        final oriented = _orientCornerPiece(
+        final placement = exportResult.meshes[rp.meshKey]?.borderPlacement;
+        final oriented = placement == null ? _orientCornerPiece(
           base: base,
           side: side,
           isFaceDownPrinted: true,
           expectedWidthMm: isLeft ? leftColSpanMm + borderW : rightColSpanMm + borderW,
-        );
+        ) : (mesh: base.transformed(rotStepsCw: placement.rotationSteps, mirrorX: placement.mirrorX),
+            rotStepsCw: placement.rotationSteps, mirrorX: placement.mirrorX);
         final m = oriented.mesh;
-        final left = isLeft ? outerLeft : (outerRight - m.width);
-        final top = isTop ? outerTop : (outerBottom - m.height);
+        final left = placement?.bounds.left ?? (isLeft ? outerLeft : (outerRight - m.width));
+        final top = placement?.bounds.top ?? (isTop ? outerTop : (outerBottom - m.height));
         final topLeft = Offset(left, top);
         cornerBorderBounds[side] = Rect.fromLTWH(left, top, m.width, m.height);
 
@@ -2749,7 +2765,11 @@ class AssemblyBlowoutBuilder {
       final topGap = math.max(0.0, topEnd - topStart);
       final botGap = math.max(0.0, botEnd - botStart);
 
-      final partitioned = _partitionRailsByExactSpan<_RawPhysicalPart>(
+      final explicit = isBorder && list.every((p) => exportResult.meshes[p.meshKey]?.borderPlacement != null);
+      final partitioned = explicit ? (
+        sideA: list.where((p) => exportResult.meshes[p.meshKey]!.borderPlacement!.side == BlowoutSide.top.name).toList(),
+        sideB: list.where((p) => exportResult.meshes[p.meshKey]!.borderPlacement!.side == BlowoutSide.bottom.name).toList(),
+      ) : _partitionRailsByExactSpan<_RawPhysicalPart>(
         items: list,
         lengthOf: (rp) => math.max(rp.widthMm, rp.depthMm),
         targetA: topGap,
@@ -2773,6 +2793,9 @@ class AssemblyBlowoutBuilder {
         // Deterministic ordering: full-length P11 bars first, shorter end bars last
         final ordered = List<_RawPhysicalPart>.from(edgeParts)
           ..sort((a, b) {
+            if (explicit) { return exportResult.meshes[a.meshKey]!.borderPlacement!.bounds.left
+                .compareTo(exportResult.meshes[b.meshKey]!.borderPlacement!.bounds.left);
+            }
             final lenCmp = math
                 .max(b.widthMm, b.depthMm)
                 .compareTo(math.max(a.widthMm, a.depthMm));
@@ -2786,7 +2809,13 @@ class AssemblyBlowoutBuilder {
           for (final rp in ordered)
             (
               rp: rp,
-              oriented: _orientEdgePiece(
+              oriented: explicit ? (
+                mesh: projectedFor(rp.meshKey, rp.componentIndex).transformed(
+                  rotStepsCw: exportResult.meshes[rp.meshKey]!.borderPlacement!.rotationSteps,
+                  mirrorX: exportResult.meshes[rp.meshKey]!.borderPlacement!.mirrorX),
+                rotStepsCw: exportResult.meshes[rp.meshKey]!.borderPlacement!.rotationSteps,
+                mirrorX: exportResult.meshes[rp.meshKey]!.borderPlacement!.mirrorX,
+              ) : _orientEdgePiece(
                 base: projectedFor(rp.meshKey, rp.componentIndex),
                 side: side,
                 mirrorX: isBorder,
@@ -2805,16 +2834,17 @@ class AssemblyBlowoutBuilder {
           final rp = orientedItems[i].rp;
           final oriented = orientedItems[i].oriented;
           final m = oriented.mesh;
-          final left = cursorX;
+          final placement = exportResult.meshes[rp.meshKey]?.borderPlacement;
+          final left = placement?.bounds.left ?? cursorX;
           cursorX += m.width;
-          final top = isTop
+          final top = placement?.bounds.top ?? (isTop
               ? (isBorder
                   ? outerTop
                   : frameTop - frameOuterDovetailOverhangMm)
               : ((isBorder
                       ? outerBottom
                       : frameBottom + frameOuterDovetailOverhangMm) -
-                  m.height);
+                  m.height));
 
           pieces.add(makePiece(
             id: 'outer_h_${pieceSeq++}',
@@ -2879,7 +2909,11 @@ class AssemblyBlowoutBuilder {
       final leftGap = math.max(0.0, leftEnd - leftStart);
       final rightGap = math.max(0.0, rightEnd - rightStart);
 
-      final partitioned = _partitionRailsByExactSpan<_RawPhysicalPart>(
+      final explicit = isBorder && list.every((p) => exportResult.meshes[p.meshKey]?.borderPlacement != null);
+      final partitioned = explicit ? (
+        sideA: list.where((p) => exportResult.meshes[p.meshKey]!.borderPlacement!.side == BlowoutSide.left.name).toList(),
+        sideB: list.where((p) => exportResult.meshes[p.meshKey]!.borderPlacement!.side == BlowoutSide.right.name).toList(),
+      ) : _partitionRailsByExactSpan<_RawPhysicalPart>(
         items: list,
         lengthOf: (rp) => math.max(rp.widthMm, rp.depthMm),
         targetA: leftGap,
@@ -2904,6 +2938,9 @@ class AssemblyBlowoutBuilder {
         // bottom-supplemental rails adjacent to BL/BR corner!
         final ordered = List<_RawPhysicalPart>.from(sideParts)
           ..sort((a, b) {
+            if (explicit) { return exportResult.meshes[a.meshKey]!.borderPlacement!.bounds.top
+                .compareTo(exportResult.meshes[b.meshKey]!.borderPlacement!.bounds.top);
+            }
             final lenCmp = math
                 .max(b.widthMm, b.depthMm)
                 .compareTo(math.max(a.widthMm, a.depthMm));
@@ -2917,7 +2954,13 @@ class AssemblyBlowoutBuilder {
           for (final rp in ordered)
             (
               rp: rp,
-              oriented: _orientEdgePiece(
+              oriented: explicit ? (
+                mesh: projectedFor(rp.meshKey, rp.componentIndex).transformed(
+                  rotStepsCw: exportResult.meshes[rp.meshKey]!.borderPlacement!.rotationSteps,
+                  mirrorX: exportResult.meshes[rp.meshKey]!.borderPlacement!.mirrorX),
+                rotStepsCw: exportResult.meshes[rp.meshKey]!.borderPlacement!.rotationSteps,
+                mirrorX: exportResult.meshes[rp.meshKey]!.borderPlacement!.mirrorX,
+              ) : _orientEdgePiece(
                 base: projectedFor(rp.meshKey, rp.componentIndex),
                 side: side,
                 mirrorX: isBorder,
@@ -2936,16 +2979,17 @@ class AssemblyBlowoutBuilder {
           final rp = orientedItems[i].rp;
           final oriented = orientedItems[i].oriented;
           final m = oriented.mesh;
-          final top = cursorY;
+          final placement = exportResult.meshes[rp.meshKey]?.borderPlacement;
+          final top = placement?.bounds.top ?? cursorY;
           cursorY += m.height;
-          final left = isLeft
+          final left = placement?.bounds.left ?? (isLeft
               ? (isBorder
                   ? outerLeft
                   : frameLeft - frameOuterDovetailOverhangMm)
               : ((isBorder
                       ? outerRight
                       : frameRight + frameOuterDovetailOverhangMm) -
-                  m.width);
+                  m.width));
           final prefLabel = Offset(
             isLeft ? math.min(m.width * 0.35, 10.0) : math.max(m.width * 0.65, m.width - 10.0),
             m.height * (isBorder ? 0.58 : 0.42),

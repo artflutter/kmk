@@ -15,6 +15,7 @@ import 'colored_triangle_backing.dart';
 import 'assembly_blowout_builder.dart';
 import 'mesh_builder.dart';
 import 'mesh_repair.dart';
+import 'staggered_borders.dart';
 import 'panel_calculator.dart';
 import 'plate_packer.dart';
 import 'threemf_exporter.dart';
@@ -145,6 +146,9 @@ class _TemplateRootObject {
   final int integratedBackgroundCount;
   final String? variantKey;
   final List<MeshColorPatch> colorPatches;
+  final BorderAssemblyPlacement? borderPlacement;
+  final _TemplateRootObject? preBackingSource;
+  final bool suppressBrimEars;
   String get meshVariantKey => variantKey ?? '$id';
 
   _TemplateRootObject({
@@ -167,6 +171,9 @@ class _TemplateRootObject {
     this.integratedBackgroundCount = 0,
     this.variantKey,
     this.colorPatches = const [],
+    this.borderPlacement,
+    this.preBackingSource,
+    this.suppressBrimEars = false,
   });
 
   double get width => maxX - minX;
@@ -916,6 +923,22 @@ class MakerWorldAutomator {
       return filamentColors.length;
     }
 
+    if (options.staggerBorderJoints && options.includeBordersAndSeams && finalPlates.isNotEmpty) {
+      onProgress?.call(0.72, 'Staggering border joints across frame joins...');
+      final preview = _backingAssemblyPreview(frameIdx, finalPlates, filamentColors, stride);
+      final assembly = await AssemblyBlowoutBuilder.buildAsync(project: project,
+          grid: KumikoGrid.fromConfig(config), calc: calc, exportResult: preview, isCancelled: isCancelled);
+      final demands = _staggeredBorderDemands(project: project, plates: finalPlates, preview: preview, assembly: assembly);
+      final beds = await HighDensityPlatePacker.packAllAsync(demands: demands,
+          bedSizeMm: physicalBed, clearanceMm: 4, edgeMarginMm: 2,
+          reservedRegions: _backgroundTowerRegions(project, options, physicalBed, frameIdx.rawProjectSettings),
+          isCancelled: isCancelled);
+      finalPlates.clear();
+      for (var i = 0; i < beds.length; i++) {
+        finalPlates.add(_buildFinalFramePlate(bIdx: i, bed: beds[i],
+            frameColor: config.frameColor, frameName: frameName));
+      }
+    }
     var integratedCells = <String>{};
     if (options.integrateBackgroundTriangles) {
       onProgress?.call(0.73, 'Mapping background colours to assembled combs...');
@@ -1171,6 +1194,20 @@ class MakerWorldAutomator {
       return filamentColors.length;
     }
 
+    if (options.staggerBorderJoints && options.includeBordersAndSeams && finalPlates.isNotEmpty) {
+      final preview = _backingAssemblyPreview(frameIdx, finalPlates, filamentColors, stride);
+      final assembly = AssemblyBlowoutBuilder.build(project: project,
+          grid: KumikoGrid.fromConfig(config), calc: calc, exportResult: preview);
+      final demands = _staggeredBorderDemands(project: project, plates: finalPlates, preview: preview, assembly: assembly);
+      final beds = HighDensityPlatePacker.packAll(demands: demands,
+          bedSizeMm: physicalBed, clearanceMm: 4, edgeMarginMm: 2,
+          reservedRegions: _backgroundTowerRegions(project, options, physicalBed, frameIdx.rawProjectSettings));
+      finalPlates.clear();
+      for (var i = 0; i < beds.length; i++) {
+        finalPlates.add(_buildFinalFramePlate(bIdx: i, bed: beds[i],
+            frameColor: config.frameColor, frameName: frameName));
+      }
+    }
     var integratedCells = <String>{};
     if (options.integrateBackgroundTriangles) {
       final preview = _backingAssemblyPreview(frameIdx, finalPlates, filamentColors, stride);
@@ -1557,7 +1594,8 @@ class MakerWorldAutomator {
         settingsElement: settings, name: name, worldVerts: verts, worldTris: tris,
         componentSlices: slices, minX: source.minX, maxX: source.maxX,
         minY: source.minY, maxY: source.maxY, minZ: source.minZ, maxZ: source.maxZ,
-        generatedMeshes: generated, integratedBackgroundCount: count);
+        generatedMeshes: generated, integratedBackgroundCount: count,
+        preBackingSource: source);
   }
 
   static _TemplateRootObject _colourBackgroundInstance(
@@ -1641,7 +1679,7 @@ class MakerWorldAutomator {
         componentSlices: slices, minX: source.minX, maxX: source.maxX,
         minY: source.minY, maxY: source.maxY, minZ: source.minZ, maxZ: source.maxZ,
         generatedMeshes: generated, integratedBackgroundCount: patches.length,
-        variantKey: key, colorPatches: patches);
+        variantKey: key, colorPatches: patches, preBackingSource: source);
   }
 
   static ThreeMfExportResult _backingAssemblyPreview(
@@ -1654,7 +1692,7 @@ class MakerWorldAutomator {
       name: p.name, category: p.category, filamentColor: p.filamentColor,
       filamentName: p.filamentName, settings: p.settings, isFramePlate: p.isFramePlate,
       frameInstances: [for (final i in p.frameInstances) _PlacedTemplateInstance(
-        source: frameIdx.resolveRootObject(i.source.id)!, sourcePlateId: i.sourcePlateId,
+        source: i.source.preBackingSource ?? i.source, sourcePlateId: i.sourcePlateId,
         sourceTag: i.sourceTag, plateLocalTransform: i.plateLocalTransform,
         localCenterX: i.localCenterX, localCenterY: i.localCenterY, rotZDeg: i.rotZDeg,
       )],
@@ -1680,7 +1718,7 @@ class MakerWorldAutomator {
       final instances = <_PlacedTemplateInstance>[];
       for (var ii = 0; ii < plate.frameInstances.length; ii++) {
         final instance = plate.frameInstances[ii];
-        final original = frameIdx.resolveRootObject(instance.source.id)!;
+        final original = instance.source.preBackingSource ?? instance.source;
         final item = preview.plates[pi].items[ii];
         final mesh = preview.meshes[item.meshKey]!;
         final backed = _colourBackgroundInstance(original,
@@ -1724,6 +1762,107 @@ class MakerWorldAutomator {
       throw StateError('Only ${visited.length} of ${grid.cells.length} backgrounds were mapped.');
     }
     return integrated;
+  }
+
+  static _TemplateRootObject _retainPhysicalComponents(
+    _TemplateRootObject source, Set<int> keep,
+  ) {
+    final verts=<Vec3>[], tris=<Tri3>[], slices=<ComponentMeshSlice>[];
+    final retained=source.componentSlices.where((s)=>keep.contains(s.componentIndex)).toList();
+    final ids=retained.map((s)=>s.subObjectId).toSet();
+    for(final slice in retained) {
+      final map=<int,int>{};
+      int vertex(int i)=>map.putIfAbsent(i,(){verts.add(source.worldVerts[i]);return verts.length-1;});
+      final start=tris.length;
+      for(var i=slice.triStart;i<slice.triStart+slice.triCount;i++) {
+        final t=source.worldTris[i];tris.add(Tri3(vertex(t.v1),vertex(t.v2),vertex(t.v3)));
+      }
+      slices.add(ComponentMeshSlice(componentIndex:slice.componentIndex,subObjectId:slice.subObjectId,
+          triStart:start,triCount:tris.length-start,minX:slice.minX,maxX:slice.maxX,
+          minY:slice.minY,maxY:slice.maxY,minZ:slice.minZ,maxZ:slice.maxZ));
+    }
+    final components=source.components.where((c)=>ids.contains(c.subObjectId)).toList();
+    final settings=source.settingsElement?.copy();
+    if(settings!=null) {
+      settings.children.removeWhere((n)=>n is XmlElement&&n.name.local=='part'&&!ids.contains(int.tryParse(n.getAttribute('id')??'')));
+      for(final m in settings.findElements('metadata')) {
+        if(m.getAttribute('face_count')!=null)m.setAttribute('face_count','${tris.length}');
+      }
+    }
+    return _TemplateRootObject(id:source.id,components:components,buildTransform:source.buildTransform,
+        printable:source.printable,settingsElement:settings,name:source.name,
+        worldVerts:verts,worldTris:tris,componentSlices:slices,
+        minX:verts.map((v)=>v.x).reduce(math.min),maxX:verts.map((v)=>v.x).reduce(math.max),
+        minY:verts.map((v)=>v.y).reduce(math.min),maxY:verts.map((v)=>v.y).reduce(math.max),
+        minZ:verts.map((v)=>v.z).reduce(math.min),maxZ:verts.map((v)=>v.z).reduce(math.max),
+        generatedMeshes:{for(final c in components) if(source.generatedMeshes.containsKey(c.subModelPath))
+          c.subModelPath:source.generatedMeshes[c.subModelPath]!},
+        integratedBackgroundCount:source.integratedBackgroundCount,
+        variantKey:'${source.meshVariantKey}_without_border',suppressBrimEars:true,
+        preBackingSource:source.preBackingSource==null?null:_retainPhysicalComponents(source.preBackingSource!,keep));
+  }
+
+  static List<PackDemand<({_TemplateRootObject obj,int sourcePlateId,String tag})>> _staggeredBorderDemands({
+    required KumikoProject project, required List<_FinalPlate> plates,
+    required ThreeMfExportResult preview, required AssemblyBlowoutPlan assembly,
+  }) {
+    final revised=buildStaggeredBorders(assembly:assembly,preview:preview,clipper:clipMeshByYPlane);
+    final removed=<(int,int),Set<int>>{};
+    for(final p in revised) {
+      removed.putIfAbsent((p.owner.plateId,p.owner.itemIndex),()=>{}).add(p.owner.componentIndex??0);
+    }
+    final demands=<PackDemand<({_TemplateRootObject obj,int sourcePlateId,String tag})>>[];
+    for(var pi=0;pi<plates.length;pi++) {
+      for(var ii=0;ii<plates[pi].frameInstances.length;ii++) {
+        final i=plates[pi].frameInstances[ii];
+        var src=i.source;
+        final drop=removed[(pi+1,ii)];
+        if(drop!=null) {
+          final keep=src.componentSlices.map((s)=>s.componentIndex).where((n)=>!drop.contains(n)).toSet();
+          if(keep.isEmpty)continue;
+          src=_retainPhysicalComponents(src,keep);
+        }
+        demands.add(PackDemand(prototype:_buildPrototype('staggered',src,i.sourceTag),
+            payload:(obj:src,sourcePlateId:i.sourcePlateId,tag:i.sourceTag),quantity:1));
+      }
+    }
+    var nextId=4000000;
+    final configuration=jsonEncode(project.config.toJson());
+    for(var index=0;index<revised.length;index++) {
+      final p=revised[index];
+      final item=preview.plates.firstWhere((b)=>b.plateId==p.owner.plateId).items[p.owner.itemIndex];
+      final originalSource=plates[p.owner.plateId-1].frameInstances[p.owner.itemIndex].source;
+      final printMetadata=originalSource.settingsElement?.findElements('metadata')
+          .where((m)=>m.getAttribute('face_count')==null &&
+              !const {'name','extruder'}.contains(m.getAttribute('key')))
+          .map((m)=>m.toXmlString()).join('\n') ?? '';
+      final components=<_RootComponent>[], generated=<String,Mesh3D>{};
+      final verts=<Vec3>[],tris=<Tri3>[];
+      final parts=StringBuffer();
+      for(var j=0;j<p.volumes.length;j++) {
+        final mesh=p.volumes[j],id=nextId++;
+        final path='/3D/Objects/kmk_staggered_border_${index}_$j.model';
+        generated[path]=mesh;
+        components.add(_RootComponent(subModelPath:path,subObjectId:id,transform:_Mat34.identity()));
+        final offset=verts.length;verts.addAll(mesh.vertices);
+        tris.addAll(mesh.triangles.map((t)=>Tri3(t.v1+offset,t.v2+offset,t.v3+offset)));
+        parts.writeln('<part id="$id" subtype="normal_part"><metadata key="name" value="Border section ${j+1}"/>'
+            '<metadata key="extruder" value="1"/><metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/></part>');
+      }
+      final name='Staggered ${p.owner.side.name} ${p.owner.shortLabel} ${index+1}';
+      final settings=XmlDocument.parse('<object id="${item.sourceObjectId}"><metadata key="name" value="${_xmlEscape(name)}"/>'
+          '<metadata key="extruder" value="1"/>$printMetadata<metadata face_count="${tris.length}"/>$parts</object>').rootElement;
+      final source=_TemplateRootObject(id:item.sourceObjectId!,components:components,
+          buildTransform:_Mat34.identity(),printable:true,settingsElement:settings,name:name,
+          worldVerts:verts,worldTris:tris,componentSlices:const [],
+          minX:verts.map((v)=>v.x).reduce(math.min),maxX:verts.map((v)=>v.x).reduce(math.max),
+          minY:verts.map((v)=>v.y).reduce(math.min),maxY:verts.map((v)=>v.y).reduce(math.max),
+          minZ:verts.map((v)=>v.z).reduce(math.min),maxZ:verts.map((v)=>v.z).reduce(math.max),
+          generatedMeshes:generated,variantKey:'border_${index}_$configuration',borderPlacement:p.placement);
+      demands.add(PackDemand(prototype:_buildPrototype('staggered',source,'Staggered Borders'),
+          payload:(obj:source,sourcePlateId:p.owner.sourcePlateId,tag:'Staggered Borders'),quantity:1));
+    }
+    return demands;
   }
 
   static _FinalPlate _buildFinalFramePlate({
@@ -2171,6 +2310,7 @@ class MakerWorldAutomator {
           depthMm: src.depth,
           heightMm: src.height,
           componentSlices: centeredSlices,
+          borderPlacement: src.borderPlacement,
           colorPatches: [for (final p in src.colorPatches) MeshColorPatch(
             color: p.color, cellKey: p.cellKey,
             polygon: [for (final v in p.polygon) Offset(v.dx-cx, v.dy-cy)],
@@ -2200,7 +2340,7 @@ class MakerWorldAutomator {
           if (encodeZip) {
             final rootId = nextRootId++;
             final identifyId = nextIdentifyId++;
-            final srcBrim = src.generatedMeshes.isEmpty
+            final srcBrim = src.generatedMeshes.isEmpty && !src.suppressBrimEars
                 ? frameIdx.brimEarBySourceRootId[src.id] : null;
             if (srcBrim != null) {
               brimEarLines.add('object_id=$rootId|$srcBrim');
@@ -2652,6 +2792,7 @@ $configAssembleBuf  </assemble>
           depthMm: src.depth,
           heightMm: src.height,
           componentSlices: centeredSlices,
+          borderPlacement: src.borderPlacement,
           colorPatches: [for (final p in src.colorPatches) MeshColorPatch(
             color: p.color, cellKey: p.cellKey,
             polygon: [for (final v in p.polygon) Offset(v.dx-cx, v.dy-cy)],
@@ -2682,7 +2823,7 @@ $configAssembleBuf  </assemble>
           if (encodeZip) {
             final rootId = nextRootId++;
             final identifyId = nextIdentifyId++;
-            final srcBrim = src.generatedMeshes.isEmpty
+            final srcBrim = src.generatedMeshes.isEmpty && !src.suppressBrimEars
                 ? frameIdx.brimEarBySourceRootId[src.id] : null;
             if (srcBrim != null) {
               brimEarLines.add('object_id=$rootId|$srcBrim');
@@ -3146,6 +3287,7 @@ $configAssembleBuf  </assemble>
     Mesh3D mesh, {
     required bool keepPositiveY,
     required String name,
+    bool recenter = true,
   }) {
     const eps = 1e-5;
     final sign = keepPositiveY ? 1.0 : -1.0;
@@ -3269,7 +3411,8 @@ $configAssembleBuf  </assemble>
     final cx = (minX + maxX) * 0.5;
     final cy = (minY + maxY) * 0.5;
     final centered = [
-      for (final v in outVerts) Vec3(v.x - cx, v.y - cy, v.z - minZ),
+      for (final v in outVerts)
+        recenter ? Vec3(v.x - cx, v.y - cy, v.z - minZ) : v,
     ];
 
     return Mesh3D(

@@ -608,7 +608,7 @@ class _ExportScreenState extends State<ExportScreen> {
             contentPadding: EdgeInsets.zero,
             title: const Text('Borders & Seams (Plates 3, 5, 8, 10–16)'),
             subtitle: const Text(
-              'Exact corner borders, full-length bars & zigzag seams',
+              'Staggered outer borders that bridge frame joints, plus joint seams',
               style: TextStyle(fontSize: 11),
             ),
             value: _includeBorders,

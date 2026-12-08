@@ -1230,7 +1230,7 @@ class KumikoController extends ChangeNotifier {
         '${options.includeFrameSubpanels}|${options.includeBordersAndSeams}|'
         '${options.includeLedRails}|'
         '${options.includeWallHangers}|${options.includeBackgroundTriangles}|'
-        '${options.includePatternInserts}|${options.integrateBackgroundTriangles}|${options.backgroundIntegrationMode.name}|${options.edgeMarginMm}|'
+        '${options.includePatternInserts}|${options.integrateBackgroundTriangles}|${options.backgroundIntegrationMode.name}|${options.staggerBorderJoints}|${options.edgeMarginMm}|'
         '${options.partSpacingMm}';
   }
 

@@ -1841,8 +1841,8 @@ class MakerWorldAutomator {
   }) {
     final revised=buildStaggeredBorders(assembly:assembly,preview:preview,clipper:clipMeshByYPlane);
     final removed=<(int,int),Set<int>>{};
-    for(final p in revised) {
-      removed.putIfAbsent((p.owner.plateId,p.owner.itemIndex),()=>{}).add(p.owner.componentIndex??0);
+    for(final p in assembly.pieces.where((p)=>!p.isRearPart && isOuterBorderRole(p.role))) {
+      removed.putIfAbsent((p.plateId,p.itemIndex),()=>{}).add(p.componentIndex??0);
     }
     final demands=<PackDemand<({_TemplateRootObject obj,int sourcePlateId,String tag})>>[];
     for(var pi=0;pi<plates.length;pi++) {

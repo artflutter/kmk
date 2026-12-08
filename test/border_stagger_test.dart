@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -173,6 +174,8 @@ void main() {
       (PrinterBedPreset.small180, 8, 9),
       (PrinterBedPreset.medium250, 12, 14),
       (PrinterBedPreset.medium250, 16, 14),
+      (PrinterBedPreset.small180, 14, 13),
+      (PrinterBedPreset.medium250, 14, 13),
     ];
     for (final (bed, w, h) in cases) {
       final cfg = PanelConfig(
@@ -224,14 +227,33 @@ void main() {
       final parts = updated.pieces
           .where((p) => isOuterBorderRole(p.role))
           .toList();
-      expect(
-        parts.length,
-        stock.pieces.where((p) => isOuterBorderRole(p.role)).length,
-        reason: label,
-      );
+      final stockCount = stock.pieces
+          .where((p) => isOuterBorderRole(p.role))
+          .length;
+      expect(parts.length, lessThanOrEqualTo(stockCount), reason: label);
+      for (final side in [
+        BlowoutSide.top,
+        BlowoutSide.bottom,
+        BlowoutSide.left,
+        BlowoutSide.right,
+      ]) {
+        final intervals = edgeIntervals(updated, side, true);
+        final minimum = math.max(
+          2,
+          ((intervals.last.$2 - intervals.first.$1) / (result.bedSizeMm - 4))
+              .ceil(),
+        );
+        expect(
+          intervals.length,
+          minimum,
+          reason: '$label ${side.name} minimal pieces',
+        );
+      }
       expect(
         borderVolume(updated),
-        closeTo(borderVolume(stock), parts.length * .02),
+        // CAD seam-coordinate rounding is proportional to the source inventory,
+        // which is unchanged even when several sources become one output piece.
+        closeTo(borderVolume(stock), stockCount * .02),
         reason: '$label material conservation',
       );
       for (final piece in parts) {
@@ -259,15 +281,24 @@ void main() {
         final left = -(cfg.effectiveBorderWidthMm + cfg.gridThicknessMm / 2),
             top = -(cfg.effectiveBorderHeightMm + cfg.gridThicknessMm);
         if (z == .5) {
-          for (final side in [BlowoutSide.top,BlowoutSide.bottom,BlowoutSide.left,BlowoutSide.right]) {
-            for (final joint in joints(edgeIntervals(updated,side,false))) {
-              final point = switch(side) {
-                BlowoutSide.top => Offset(joint,top+3),
-                BlowoutSide.bottom => Offset(joint,ph-top-3),
-                BlowoutSide.left => Offset(left+3,joint),
-                _ => Offset(pw-left-3,joint),
+          for (final side in [
+            BlowoutSide.top,
+            BlowoutSide.bottom,
+            BlowoutSide.left,
+            BlowoutSide.right,
+          ]) {
+            for (final joint in joints(edgeIntervals(updated, side, false))) {
+              final point = switch (side) {
+                BlowoutSide.top => Offset(joint, top + 3),
+                BlowoutSide.bottom => Offset(joint, ph - top - 3),
+                BlowoutSide.left => Offset(left + 3, joint),
+                _ => Offset(pw - left - 3, joint),
               };
-              expect(after.contains(point),isTrue,reason:'$label no solid border over $side joint $joint');
+              expect(
+                after.contains(point),
+                isTrue,
+                reason: '$label no solid border over $side joint $joint',
+              );
             }
           }
         }

@@ -13,6 +13,8 @@ typedef BorderClipper = Mesh3D Function(
   bool recenter,
 });
 
+typedef _BorderPlan = ({int count, double cost, List<double> joints});
+
 class StaggeredBorderPiece {
   final BlowoutPiece owner;
   final List<Mesh3D> volumes;
@@ -126,7 +128,9 @@ List<StaggeredBorderPiece> buildStaggeredBorders({
     sources.add(_BorderSource(p, _mesh(p.title, v, t), origin, ax, ay));
   }
   final limits = {
-    for (final p in borders)
+    for (final p in borders.where(
+      (p) => p.role == BlowoutPartRole.cornerBorder,
+    ))
       p.id: <double>[
         double.negativeInfinity,
         double.infinity,
@@ -205,12 +209,31 @@ List<StaggeredBorderPiece> buildStaggeredBorders({
       core + period,
       preview.bedSizeMm - 4,
     );
-    for (var i = 0; i < trim.length; i++) {
-      final box = limits[trim[i].id]!;
+    // Keep the four corners, but only allocate as many straight pieces as the
+    // optimised segmentation needs. Owners supply print orientation/metadata;
+    // the geometry below can span any number of original CAD pieces.
+    if (shifted.length >= trim.length) {
+      throw StateError('Insufficient border owners for the planned edge.');
+    }
+    final selected = [
+      trim.first,
+      ...trim.skip(1).take(shifted.length - 1),
+      trim.last,
+    ];
+    for (var i = 0; i < selected.length; i++) {
+      final box = limits.putIfAbsent(
+        selected[i].id,
+        () => [
+          double.negativeInfinity,
+          double.infinity,
+          double.negativeInfinity,
+          double.infinity,
+        ],
+      );
       final axis = horizontal ? 0 : 2;
       if (i > 0) box[axis] = shifted[i - 1];
-      if (i + 1 < trim.length) box[axis + 1] = shifted[i];
-      if (trim[i].role != BlowoutPartRole.cornerBorder) {
+      if (i + 1 < selected.length) box[axis + 1] = shifted[i];
+      if (selected[i].role != BlowoutPartRole.cornerBorder) {
         switch (side) {
           case BlowoutSide.top:
             box[3] = assembly.panelHeightMm / 2;
@@ -277,7 +300,8 @@ List<StaggeredBorderPiece> buildStaggeredBorders({
 
   final out = <StaggeredBorderPiece>[];
   for (final target in sources) {
-    final box = limits[target.owner.id]!;
+    final box = limits[target.owner.id];
+    if (box == null) continue;
     final volumes = <Mesh3D>[], all = <Vec3>[];
     for (final source in sources) {
       final bounds = source.owner.assembledBoundsMm;
@@ -335,38 +359,64 @@ List<double> _staggerJoints(
   double minimumCorner,
   double maximumLength,
 ) {
-  final memo = <(int, int), ({double cost, List<double> joints})?>{};
-  ({double cost, List<double> joints})? solve(int index, int previousStep) {
-    final key = (index, previousStep);
-    if (memo.containsKey(key)) return memo[key];
-    final previous = index == 0
-        ? start
-        : original[index - 1] + previousStep * period;
-    if (index == original.length) {
-      final length = end - previous;
-      return memo[key] =
-          (length >= minimumCorner - .1 && length <= maximumLength + .1)
-          ? (cost: 0, joints: <double>[])
-          : null;
-    }
-    ({double cost, List<double> joints})? best;
-    for (final step in [0, 1, -1, 2, -2]) {
-      final joint = original[index] + step * period;
-      if (frame.any((p) => (joint - p).abs() < period * .9)) continue;
-      final length = joint - previous,
-          minimum = index == 0 ? minimumCorner : period;
-      if (length < minimum - .1 || length > maximumLength + .1) continue;
-      final rest = solve(index + 1, step);
-      if (rest == null) continue;
-      final cost = rest.cost + step.abs();
-      if (best == null || cost < best.cost) {
-        best = (cost: cost, joints: [joint, ...rest.joints]);
+  // The socket profile repeats at this pitch. Search all compatible cut planes,
+  // rather than moving each stock seam and retaining its original piece count.
+  final candidates = <double>[];
+  final steps = ((end - start) / period).ceil();
+  for (final seam in original) {
+    for (var step = -steps; step <= steps; step++) {
+      final joint = seam + step * period;
+      if (joint < start + minimumCorner - .1 ||
+          joint > end - minimumCorner + .1 ||
+          frame.any((p) => (joint - p).abs() < period * .9)) {
+        continue;
       }
+      candidates.add(joint);
     }
-    return memo[key] = best;
+  }
+  candidates.sort();
+  final cuts = <double>[];
+  for (final candidate in candidates) {
+    if (cuts.isEmpty || candidate - cuts.last > .001) cuts.add(candidate);
   }
 
-  final result = solve(0, 0);
+  // Shortest path through printable intervals: piece count first, then balanced
+  // lengths so an equally small inventory doesn't leave unnecessary short ends.
+  bool better(_BorderPlan a, _BorderPlan? b) =>
+      b == null ||
+      a.count < b.count ||
+      (a.count == b.count && a.cost < b.cost - 1e-6);
+  final paths = <_BorderPlan?>[];
+  for (var i = 0; i < cuts.length; i++) {
+    final firstLength = cuts[i] - start;
+    _BorderPlan? best = firstLength <= maximumLength + .1
+        ? (count: 1, cost: firstLength * firstLength, joints: [cuts[i]])
+        : null;
+    for (var j = i - 1; j >= 0; j--) {
+      final length = cuts[i] - cuts[j];
+      if (length > maximumLength + .1) break;
+      final previous = paths[j];
+      if (previous == null || length < period - .1) continue;
+      final next = (
+        count: previous.count + 1,
+        cost: previous.cost + length * length,
+        joints: [...previous.joints, cuts[i]],
+      );
+      if (better(next, best)) best = next;
+    }
+    paths.add(best);
+  }
+  _BorderPlan? result;
+  for (var i = 0; i < cuts.length; i++) {
+    final length = end - cuts[i], previous = paths[i];
+    if (previous == null || length > maximumLength + .1) continue;
+    final next = (
+      count: previous.count + 1,
+      cost: previous.cost + length * length,
+      joints: previous.joints,
+    );
+    if (better(next, result)) result = next;
+  }
   if (result == null) {
     throw StateError(
       'No printable staggered border segmentation fits this edge.',

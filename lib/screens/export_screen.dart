@@ -648,7 +648,7 @@ class _ExportScreenState extends State<ExportScreen> {
             contentPadding: EdgeInsets.zero,
             title: const Text('Stagger border joints'),
             subtitle: const Text(
-                'On: borders bridge frame joins. Off: original stock border pieces. Saved with this project.',
+                'On: fewer, longer borders that bridge frame joins and fit your bed. Off: original stock pieces. Saved with this project.',
                 style: TextStyle(fontSize: 11)),
             value: cfg.staggerBorderJoints,
             onChanged: (v) => widget.controller.updateConfig(

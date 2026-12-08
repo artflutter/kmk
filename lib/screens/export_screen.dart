@@ -19,6 +19,7 @@ class ExportScreen extends StatefulWidget {
 class _ExportScreenState extends State<ExportScreen> {
   bool _includeSubpanels = true;
   bool _includeBorders = true;
+  bool _includeOuterBorders = true;
   bool _includeLedRails = true;
   bool _includeHangers = true;
   bool _includeBgTriangles = true;
@@ -70,7 +71,7 @@ class _ExportScreenState extends State<ExportScreen> {
   }
 
   bool get _wantsFrame =>
-      _includeSubpanels || _includeBorders || _includeLedRails || _includeHangers;
+      _includeSubpanels || _includeBorders || _includeOuterBorders || _includeLedRails || _includeHangers;
 
   bool get _blockedByMinSize =>
       _wantsFrame && !widget.controller.calc.makerWorldPlan.isSupportedByProfile;
@@ -78,6 +79,7 @@ class _ExportScreenState extends State<ExportScreen> {
   bool get _hasAnyPlateGroup =>
       _includeSubpanels ||
       _includeBorders ||
+      _includeOuterBorders ||
       _includeLedRails ||
       _includeHangers ||
       _includeBgTriangles ||
@@ -86,6 +88,8 @@ class _ExportScreenState extends State<ExportScreen> {
   ThreeMfExportOptions get _options => ThreeMfExportOptions(
         includeFrameSubpanels: _includeSubpanels,
         includeBordersAndSeams: _includeBorders,
+        includeOuterBorders: _includeOuterBorders,
+        staggerBorderJoints: widget.controller.config.staggerBorderJoints,
         includeLedRails: _includeLedRails,
         includeWallHangers: _includeHangers,
         includeBackgroundTriangles: _includeBgTriangles,
@@ -589,6 +593,22 @@ class _ExportScreenState extends State<ExportScreen> {
             style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
           ),
           const SizedBox(height: 6),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              icon: const Icon(Icons.filter_alt_outlined, size: 18),
+              label: const Text('Export only outer borders'),
+              onPressed: () => _updateOption(() {
+                _includeOuterBorders = true;
+                _includeSubpanels = false;
+                _includeBorders = false;
+                _includeLedRails = false;
+                _includeHangers = false;
+                _includeBgTriangles = false;
+                _includePatternInserts = false;
+              }),
+            ),
+          ),
           CheckboxListTile(
             dense: true,
             contentPadding: EdgeInsets.zero,
@@ -606,13 +626,33 @@ class _ExportScreenState extends State<ExportScreen> {
           CheckboxListTile(
             dense: true,
             contentPadding: EdgeInsets.zero,
-            title: const Text('Borders & Seams (Plates 3, 5, 8, 10–16)'),
+            title: const Text('Outer Frames & Joint Seams'),
             subtitle: const Text(
-              'Staggered outer borders that bridge frame joints, plus joint seams',
+              'Perimeter comb frames and joint covers; outer trim is selected separately',
               style: TextStyle(fontSize: 11),
             ),
             value: _includeBorders,
             onChanged: (v) => _updateOption(() => _includeBorders = v ?? true),
+          ),
+          CheckboxListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Outer Borders'),
+            subtitle: const Text('Corner and straight outer trim pieces only',
+                style: TextStyle(fontSize: 11)),
+            value: _includeOuterBorders,
+            onChanged: (v) => _updateOption(() => _includeOuterBorders = v ?? true),
+          ),
+          CheckboxListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Stagger border joints'),
+            subtitle: const Text(
+                'On: borders bridge frame joins. Off: original stock border pieces. Saved with this project.',
+                style: TextStyle(fontSize: 11)),
+            value: cfg.staggerBorderJoints,
+            onChanged: (v) => widget.controller.updateConfig(
+                cfg.copyWith(staggerBorderJoints: v ?? true)),
           ),
           CheckboxListTile(
             dense: true,

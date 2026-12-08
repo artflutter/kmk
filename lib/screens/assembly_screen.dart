@@ -22,6 +22,7 @@ class AssemblyScreen extends StatefulWidget {
 class _AssemblyScreenState extends State<AssemblyScreen> {
   ThreeMfExportOptions get _defaultOptions => ThreeMfExportOptions(
       integrateBackgroundTriangles: widget.controller.config.integrateBackgroundTriangles,
+      staggerBorderJoints: widget.controller.config.staggerBorderJoints,
       backgroundIntegrationMode: widget.controller.config.backgroundIntegrationMode);
 
   bool get _integratedBackgrounds => widget.controller.config.integrateBackgroundTriangles;
@@ -699,7 +700,10 @@ class _AssemblyScreenState extends State<AssemblyScreen> {
                   [
                     'Each corner frame, L-border, and straight rail is highlighted in its own color around the panel perimeter. Pinch to zoom and click any piece to inspect its packed plate (P#) in the right panel.',
                     'Fit the 4 Corner Frames (TL, TR, BL, BR) and straight horizontal/vertical Frame Rails first, then slide the outer Border trim bars over them.',
-                    'Use the staggered border pieces in the order shown. Each border spans the underlying frame joins; do not line up a border end with a frame joint. Older stock corner borders may need reprinting from the updated export.',
+                    if (ctrl.config.staggerBorderJoints)
+                      'Use the staggered border pieces in the order shown. Each border spans the underlying frame joins; do not line up a border end with a frame joint. Older stock corner borders may need reprinting from the updated export.'
+                    else
+                      'This project uses the original stock border layout. Enable Stagger border joints in 3MF Export to generate borders that bridge the frame joins.',
                     'Apply a small drop of super glue at each RED dot shown between vertical subpanel rows (place scrap cardboard underneath first).',
                     if (calc.hasUnsupportedBrCorner)
                       'UNSUPPORTED BR CORNER: Because your BR subpanel is 1 unit wide/tall, add a drop of super glue to secure the BR corner!',

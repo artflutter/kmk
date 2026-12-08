@@ -36,6 +36,7 @@ class PanelConfig {
   final double insertClearanceMm; // Press-fit clearance per side, default 0.25 mm
   final bool integrateBackgroundTriangles;
   final BackgroundIntegrationMode backgroundIntegrationMode;
+  final bool staggerBorderJoints;
   final double bgInsertThicknessMm; // Thin background triangle height, default 0.8 mm
   final PrinterBedPreset bedPreset;
   final double customBedSizeMm;
@@ -59,6 +60,7 @@ class PanelConfig {
     this.bgInsertThicknessMm = 0.8,
     this.integrateBackgroundTriangles = false,
     this.backgroundIntegrationMode = BackgroundIntegrationMode.matchingFrame,
+    this.staggerBorderJoints = true,
     this.bedPreset = PrinterBedPreset.medium250,
     this.customBedSizeMm = 250.0,
     this.sizeInputMode = SizeInputMode.triangles,
@@ -161,6 +163,7 @@ class PanelConfig {
     double? bgInsertThicknessMm,
     bool? integrateBackgroundTriangles,
     BackgroundIntegrationMode? backgroundIntegrationMode,
+    bool? staggerBorderJoints,
     PrinterBedPreset? bedPreset,
     double? customBedSizeMm,
     SizeInputMode? sizeInputMode,
@@ -184,6 +187,7 @@ class PanelConfig {
       integrateBackgroundTriangles:
           integrateBackgroundTriangles ?? this.integrateBackgroundTriangles,
       backgroundIntegrationMode: backgroundIntegrationMode ?? this.backgroundIntegrationMode,
+      staggerBorderJoints: staggerBorderJoints ?? this.staggerBorderJoints,
       bedPreset: bedPreset ?? this.bedPreset,
       customBedSizeMm: customBedSizeMm ?? this.customBedSizeMm,
       sizeInputMode: sizeInputMode ?? this.sizeInputMode,
@@ -213,6 +217,7 @@ class PanelConfig {
         'bgInsertThicknessMm': bgInsertThicknessMm,
         'integrateBackgroundTriangles': integrateBackgroundTriangles,
         'backgroundIntegrationMode': backgroundIntegrationMode.name,
+        'staggerBorderJoints': staggerBorderJoints,
         'bedPreset': bedPreset.name,
         'customBedSizeMm': customBedSizeMm,
         'sizeInputMode': sizeInputMode.name,
@@ -240,6 +245,7 @@ class PanelConfig {
           (json['bgInsertThicknessMm'] as num?)?.toDouble() ?? 0.8,
       integrateBackgroundTriangles:
           json['integrateBackgroundTriangles'] as bool? ?? false,
+      staggerBorderJoints: json['staggerBorderJoints'] as bool? ?? true,
       backgroundIntegrationMode: BackgroundIntegrationMode.values.firstWhere(
         (m) => m.name == json['backgroundIntegrationMode'],
         orElse: () => BackgroundIntegrationMode.matchingFrame,

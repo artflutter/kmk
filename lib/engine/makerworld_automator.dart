@@ -764,6 +764,7 @@ class MakerWorldAutomator {
 
     final wantsAnyFrame = options.includeFrameSubpanels ||
         options.includeBordersAndSeams ||
+        options.includeOuterBorders ||
         options.includeLedRails ||
         options.includeWallHangers;
 
@@ -793,16 +794,8 @@ class MakerWorldAutomator {
         final q = plan.plateQuantities[pid] ?? 0;
         if (q <= 0) continue;
 
-        final isSubpanelPlate = const {1, 2, 4, 6, 7, 9}.contains(pid);
-        final isBorderSeamPlate =
-            const {3, 5, 8, 10, 11, 12, 13, 14, 15, 16}.contains(pid);
-        final isLedRailPlate = pid == 17 || pid == 18;
-        final isHangerPlate = const {19, 20, 21}.contains(pid);
-
-        if (isSubpanelPlate && !options.includeFrameSubpanels) continue;
-        if (isBorderSeamPlate && !options.includeBordersAndSeams) continue;
-        if (isLedRailPlate && !options.includeLedRails) continue;
-        if (isHangerPlate && !options.includeWallHangers) continue;
+        // Plan the complete frame first: stock plates mix border trim, frame
+        // combs, seams and LED rails. Select physical components after layout.
 
         final tag = _plateShortTag(pid);
         final sourceIds = _sourceObjectIdsForPlate(pid, plan, frameIdx);
@@ -817,7 +810,7 @@ class MakerWorldAutomator {
 
       // Add verified Small-180 seam supplements where official template selections
       // under-supply a vertical/row/top-handed seam cover (100% cover + 0 gap).
-      if (options.includeBordersAndSeams) {
+      {
         for (final e in plan.seamSupplements.entries) {
           final prev = rawDemandMap[e.key];
           rawDemandMap[e.key] = prev == null
@@ -850,10 +843,6 @@ class MakerWorldAutomator {
           throw StateError(
             'Template ${spec.id} is missing verified object ${entry.key} (${entry.value.tag}).',
           );
-        }
-        if (!options.includeLedRails &&
-            _isLedRail(obj, entry.value.sourcePlateId)) {
-          continue;
         }
         // Ridge-bearing combs also occur in the horizontal/vertical frame
         // bundles (plates 11/12). Detect actual ridge geometry in every part;
@@ -923,12 +912,16 @@ class MakerWorldAutomator {
       return filamentColors.length;
     }
 
-    if (options.staggerBorderJoints && options.includeBordersAndSeams && finalPlates.isNotEmpty) {
-      onProgress?.call(0.72, 'Staggering border joints across frame joins...');
+    final stagger = options.staggerBorderJoints && options.includeOuterBorders;
+    if (finalPlates.isNotEmpty && (stagger || _needsFrameSelection(options))) {
+      onProgress?.call(0.72, stagger ? 'Staggering border joints across frame joins...' : 'Selecting requested frame components...');
       final preview = _backingAssemblyPreview(frameIdx, finalPlates, filamentColors, stride);
       final assembly = await AssemblyBlowoutBuilder.buildAsync(project: project,
           grid: KumikoGrid.fromConfig(config), calc: calc, exportResult: preview, isCancelled: isCancelled);
-      final demands = _staggeredBorderDemands(project: project, plates: finalPlates, preview: preview, assembly: assembly);
+      final planned = stagger
+          ? _staggeredBorderDemands(project: project, plates: finalPlates, preview: preview, assembly: assembly)
+          : _frameDemands(finalPlates);
+      final demands = _selectFrameDemands(planned, assembly, preview, options);
       final beds = await HighDensityPlatePacker.packAllAsync(demands: demands,
           bedSizeMm: physicalBed, clearanceMm: 4, edgeMarginMm: 2,
           reservedRegions: _backgroundTowerRegions(project, options, physicalBed, frameIdx.rawProjectSettings),
@@ -1059,6 +1052,7 @@ class MakerWorldAutomator {
 
     final wantsAnyFrame = options.includeFrameSubpanels ||
         options.includeBordersAndSeams ||
+        options.includeOuterBorders ||
         options.includeLedRails ||
         options.includeWallHangers;
 
@@ -1083,16 +1077,7 @@ class MakerWorldAutomator {
         final q = plan.plateQuantities[pid] ?? 0;
         if (q <= 0) continue;
 
-        final isSubpanelPlate = const {1, 2, 4, 6, 7, 9}.contains(pid);
-        final isBorderSeamPlate =
-            const {3, 5, 8, 10, 11, 12, 13, 14, 15, 16}.contains(pid);
-        final isLedRailPlate = pid == 17 || pid == 18;
-        final isHangerPlate = const {19, 20, 21}.contains(pid);
-
-        if (isSubpanelPlate && !options.includeFrameSubpanels) continue;
-        if (isBorderSeamPlate && !options.includeBordersAndSeams) continue;
-        if (isLedRailPlate && !options.includeLedRails) continue;
-        if (isHangerPlate && !options.includeWallHangers) continue;
+        // Inclusion is resolved per physical component after the complete layout.
 
         final tag = _plateShortTag(pid);
         final sourceIds = _sourceObjectIdsForPlate(pid, plan, frameIdx);
@@ -1105,7 +1090,7 @@ class MakerWorldAutomator {
         }
       }
 
-      if (options.includeBordersAndSeams) {
+      {
         for (final e in plan.seamSupplements.entries) {
           final prev = rawDemandMap[e.key];
           rawDemandMap[e.key] = prev == null
@@ -1130,10 +1115,6 @@ class MakerWorldAutomator {
           throw StateError(
             'Template ${spec.id} is missing verified object ${entry.key} (${entry.value.tag}).',
           );
-        }
-        if (!options.includeLedRails &&
-            _isLedRail(obj, entry.value.sourcePlateId)) {
-          continue;
         }
         // Ridge-bearing combs also occur in the horizontal/vertical frame
         // bundles (plates 11/12). Detect actual ridge geometry in every part;
@@ -1194,11 +1175,15 @@ class MakerWorldAutomator {
       return filamentColors.length;
     }
 
-    if (options.staggerBorderJoints && options.includeBordersAndSeams && finalPlates.isNotEmpty) {
+    final stagger = options.staggerBorderJoints && options.includeOuterBorders;
+    if (finalPlates.isNotEmpty && (stagger || _needsFrameSelection(options))) {
       final preview = _backingAssemblyPreview(frameIdx, finalPlates, filamentColors, stride);
       final assembly = AssemblyBlowoutBuilder.build(project: project,
           grid: KumikoGrid.fromConfig(config), calc: calc, exportResult: preview);
-      final demands = _staggeredBorderDemands(project: project, plates: finalPlates, preview: preview, assembly: assembly);
+      final planned = stagger
+          ? _staggeredBorderDemands(project: project, plates: finalPlates, preview: preview, assembly: assembly)
+          : _frameDemands(finalPlates);
+      final demands = _selectFrameDemands(planned, assembly, preview, options);
       final beds = HighDensityPlatePacker.packAll(demands: demands,
           bedSizeMm: physicalBed, clearanceMm: 4, edgeMarginMm: 2,
           reservedRegions: _backgroundTowerRegions(project, options, physicalBed, frameIdx.rawProjectSettings));
@@ -1281,10 +1266,58 @@ class MakerWorldAutomator {
 
   /// 3 mm border-background standoff rails (the LED cavity rails): every
   /// object of plates 17/18 plus identical rails bundled on plates 5/6/8/10.
-  static bool _isLedRail(_TemplateRootObject obj, int sourcePlateId) {
+  static bool _isLedRail(double height, int sourcePlateId) {
     if (sourcePlateId == 17 || sourcePlateId == 18) return true;
     if (sourcePlateId >= 19) return false; // hanger cleats / drill templates
-    return (obj.height - 3.0).abs() <= 0.4;
+    return (height - 3.0).abs() <= 0.4;
+  }
+
+  static bool _needsFrameSelection(ThreeMfExportOptions options) =>
+      !options.includeFrameSubpanels || !options.includeBordersAndSeams ||
+      !options.includeOuterBorders || !options.includeLedRails || !options.includeWallHangers;
+
+  static List<PackDemand<({_TemplateRootObject obj,int sourcePlateId,String tag})>> _frameDemands(
+    List<_FinalPlate> plates,
+  ) => [for (final p in plates) for (final i in p.frameInstances)
+    PackDemand(prototype: _buildPrototype('selected',i.source,i.sourceTag),
+        payload: (obj:i.source,sourcePlateId:i.sourcePlateId,tag:i.sourceTag),quantity:1)];
+
+  static List<PackDemand<({_TemplateRootObject obj,int sourcePlateId,String tag})>> _selectFrameDemands(
+    List<PackDemand<({_TemplateRootObject obj,int sourcePlateId,String tag})>> demands,
+    AssemblyBlowoutPlan assembly, ThreeMfExportResult preview, ThreeMfExportOptions options,
+  ) {
+    final borders=<(int,int)>{
+      for (final p in assembly.pieces.where((p)=>isOuterBorderRole(p.role)))
+        (preview.plates.firstWhere((b)=>b.plateId==p.plateId).items[p.itemIndex].sourceObjectId!,
+            p.componentIndex??0),
+    };
+    bool keep(int plate, double height, bool border) {
+      if (border) return options.includeOuterBorders;
+      if (_isLedRail(height,plate)) return options.includeLedRails;
+      if (plate>=19) return options.includeWallHangers;
+      if (const {1,2,4,6,7,9}.contains(plate)) return options.includeFrameSubpanels;
+      return options.includeBordersAndSeams;
+    }
+    final selected=<PackDemand<({_TemplateRootObject obj,int sourcePlateId,String tag})>>[];
+    for (final demand in demands) {
+      var source=demand.payload.obj;
+      var allBorders=source.borderPlacement!=null;
+      if (source.borderPlacement!=null || source.componentSlices.isEmpty) {
+        if (!keep(demand.payload.sourcePlateId,source.height,allBorders)) continue;
+      } else {
+        final slices=source.componentSlices.where((s)=>keep(demand.payload.sourcePlateId,
+            s.heightMm,borders.contains((source.id,s.componentIndex)))).toList();
+        if (slices.isEmpty) continue;
+        allBorders=slices.every((s)=>borders.contains((source.id,s.componentIndex)));
+        if (slices.length!=source.componentSlices.length) {
+          source=_retainPhysicalComponents(source,slices.map((s)=>s.componentIndex).toSet());
+        }
+      }
+      final tag=allBorders?(source.borderPlacement!=null?'Staggered Borders':'Outer Borders'):demand.payload.tag;
+      selected.add(PackDemand(prototype:_buildPrototype('selected',source,tag),
+          payload:(obj:source,sourcePlateId:demand.payload.sourcePlateId,tag:tag),quantity:demand.quantity));
+    }
+    return selected;
   }
 
   static String _plateSignature(_FinalPlate p) {
@@ -1468,7 +1501,7 @@ class MakerWorldAutomator {
   ) {
     if (!options.integrateBackgroundTriangles) return;
     if (!options.includeFrameSubpanels || !options.includeBordersAndSeams || !options.includeBackgroundTriangles) {
-      throw ArgumentError('Integrated backgrounds require Frame Subpanels, Borders & Seams and Background Triangles.');
+      throw ArgumentError('Integrated backgrounds require Frame Subpanels, Outer Frames & Joint Seams and Background Triangles.');
     }
     if (!config.pitchMm.isFinite || !config.frameDepthMm.isFinite ||
         (config.pitchMm - 50).abs() > 0.0001 ||
@@ -1798,7 +1831,7 @@ class MakerWorldAutomator {
         generatedMeshes:{for(final c in components) if(source.generatedMeshes.containsKey(c.subModelPath))
           c.subModelPath:source.generatedMeshes[c.subModelPath]!},
         integratedBackgroundCount:source.integratedBackgroundCount,
-        variantKey:'${source.meshVariantKey}_without_border',suppressBrimEars:true,
+        variantKey:'${source.meshVariantKey}_components_${(keep.toList()..sort()).join('_')}',suppressBrimEars:true,
         preBackingSource:source.preBackingSource==null?null:_retainPhysicalComponents(source.preBackingSource!,keep));
   }
 

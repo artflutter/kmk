@@ -1227,7 +1227,7 @@ class KumikoController extends ChangeNotifier {
       _compilationRevision++;
     }
     return '$_compilationRevision|'
-        '${options.includeFrameSubpanels}|${options.includeBordersAndSeams}|'
+        '${options.includeFrameSubpanels}|${options.includeBordersAndSeams}|${options.includeOuterBorders}|'
         '${options.includeLedRails}|'
         '${options.includeWallHangers}|${options.includeBackgroundTriangles}|'
         '${options.includePatternInserts}|${options.integrateBackgroundTriangles}|${options.backgroundIntegrationMode.name}|${options.staggerBorderJoints}|${options.edgeMarginMm}|'

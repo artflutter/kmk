@@ -159,15 +159,18 @@ class BuildPlatePlan {
 
 class ThreeMfExportOptions {
   final bool includeFrameSubpanels;
+  /// Perimeter frames and seam covers. Also supplies the legacy default for
+  /// [includeOuterBorders] when that independent selection is omitted.
   final bool includeBordersAndSeams;
+  /// Outer trim only; independent of the perimeter frames and joint seams.
+  final bool includeOuterBorders;
   final bool includeLedRails; // 3 mm border-background (LED cavity) rails
   final bool includeWallHangers;
   final bool includeBackgroundTriangles;
   final bool includePatternInserts;
   final bool integrateBackgroundTriangles;
   final BackgroundIntegrationMode backgroundIntegrationMode;
-  /// Official-template exports normally re-segment the border to span frame
-  /// joints. Disable only when inspecting the original stock-part layout.
+  /// Re-segment borders to span frame joints, or use the original stock parts.
   final bool staggerBorderJoints;
   final double edgeMarginMm; // Keep away from plate edges (Step 4.6)
   final double partSpacingMm;
@@ -175,6 +178,7 @@ class ThreeMfExportOptions {
   const ThreeMfExportOptions({
     this.includeFrameSubpanels = true,
     this.includeBordersAndSeams = true,
+    bool? includeOuterBorders,
     this.includeLedRails = true,
     this.includeWallHangers = true,
     this.includeBackgroundTriangles = true,
@@ -184,7 +188,7 @@ class ThreeMfExportOptions {
     this.staggerBorderJoints = true,
     this.edgeMarginMm = 12.0,
     this.partSpacingMm = 4.0,
-  });
+  }) : includeOuterBorders = includeOuterBorders ?? includeBordersAndSeams;
 }
 
 /// Bambu Studio refuses to create more than 36 plates per project
@@ -611,7 +615,7 @@ class BambuThreeMfExporter {
     // -------------------------------------------------------------------------
     // 2. OUTER BORDERS, SEAMS & BORDER BACKGROUND RAILS
     // -------------------------------------------------------------------------
-    if (options.includeBordersAndSeams) {
+    if (options.includeOuterBorders) {
       final colStep = config.pitchMm * math.sqrt(3) / 2.0;
       final cornerW = math.min(
         bedSize - 30.0,
@@ -731,6 +735,9 @@ class BambuThreeMfExporter {
         itemsToPlace: straightBorders,
       );
 
+    }
+
+    if (options.includeBordersAndSeams) {
       // Internal Seams
       final seamItems = <({String meshKey, String displayName})>[];
       final horizSeamsCount = math.max(0, calc.nRows - 1) * calc.nCols;
@@ -767,6 +774,9 @@ class BambuThreeMfExporter {
         itemsToPlace: seamItems,
       );
 
+    }
+
+    if (options.includeLedRails) {
       // Border Background LED Standoff Rails
       const bbKey = 'border_bg_rail';
       final railLen = math.min(bedSize - 32.0, 150.0);
@@ -1094,6 +1104,7 @@ class BambuThreeMfExporter {
       options: const ThreeMfExportOptions(
         includeFrameSubpanels: false,
         includeBordersAndSeams: false,
+        includeLedRails: false,
         includeWallHangers: false,
         includeBackgroundTriangles: true,
         includePatternInserts: true,

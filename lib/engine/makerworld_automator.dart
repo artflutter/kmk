@@ -1164,8 +1164,8 @@ class MakerWorldAutomator {
   }
 
   /// Merges plates holding exactly the same parts into one plate printed
-  /// several times, then assigns final names: `"4x Frame 3 - ..."`,
-  /// `"19x BG Triangles - Ivory White (16 pcs)"`.
+  /// several times, then names every plate after its print count:
+  /// `"4x 3× Vert Seam, TL (19% bed)"`, `"1x BG Triangles - Ivory White (22 pcs)"`.
   static List<_FinalPlate> _mergeAndNamePlates(List<_FinalPlate> plates) {
     final firstBySig = <String, _FinalPlate>{};
     final countBySig = <String, int>{};
@@ -1174,16 +1174,15 @@ class MakerWorldAutomator {
       firstBySig.putIfAbsent(sig, () => p);
       countBySig[sig] = (countBySig[sig] ?? 0) + 1;
     }
-    var frameNo = 0;
     final seen = <String, int>{};
     final out = <_FinalPlate>[];
     for (final e in firstBySig.entries) {
       final p = e.value;
       final copies = countBySig[e.key]!;
       final body = p.isFramePlate
-          ? 'Frame ${++frameNo} - ${p.name}'
+          ? p.name
           : '${p.name} (${p.insertInstances.length} pcs)';
-      var name = copies > 1 ? '${copies}x $body' : body;
+      var name = '${copies}x $body';
       final dup = (seen[name] ?? 0) + 1;
       seen[name] = dup;
       if (dup > 1) name = '$name #$dup';

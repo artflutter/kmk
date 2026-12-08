@@ -126,7 +126,7 @@ class BuildPlatePlan {
   final List<PlacedPlateItem> items;
 
   /// How many times this exact plate must be printed. Identical plates are
-  /// merged into one `.3mf` plate named `"Nx ..."`; [ThreeMfExportResult.plates]
+  /// merged into one `.3mf` plate; every plate name starts with `"Nx "`; [ThreeMfExportResult.plates]
   /// still lists one entry per printed copy (same [plateId]) so per-part
   /// consumers see every physical part.
   final int copies;

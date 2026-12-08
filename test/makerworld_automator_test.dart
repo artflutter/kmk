@@ -777,14 +777,11 @@ void main() {
       }
       expect(res.files.map((f) => f.plateCount).fold(0, (a, b) => a + b), filePlates.length);
 
-      // Repeated plates are merged and announced in the plate name.
+      // Repeated plates are merged; every name starts with its print count.
       expect(filePlates.any((p) => p.copies > 1), isTrue);
       for (final p in filePlates) {
-        if (p.copies > 1) {
-          expect(p.name, startsWith('${p.copies}x '));
-        } else {
-          expect(p.name, isNot(matches(RegExp(r'^\d+x '))));
-        }
+        expect(p.name, startsWith('${p.copies}x '));
+        expect(p.name, isNot(matches(RegExp(r'^\d+x Frame \d+ - '))));
       }
       expect(filePlates.map((p) => p.name).toSet().length, filePlates.length);
 

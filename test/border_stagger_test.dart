@@ -18,7 +18,7 @@ import 'makerworld_automator_test.dart' show verifyBambuStudio3mf;
 
 import 'package:kmk/data/makerworld_templates.dart';
 
-List<(double, double)> edgeIntervals(
+List<BlowoutPiece> edgePieces(
   AssemblyBlowoutPlan plan,
   BlowoutSide side,
   bool border,
@@ -46,10 +46,73 @@ List<(double, double)> edgeIntervals(
                             ? BlowoutPartRole.vertBorder
                             : BlowoutPartRole.vertFrame)) &&
               p.side == side))
-        horizontal
-            ? (p.assembledBoundsMm.left, p.assembledBoundsMm.right)
-            : (p.assembledBoundsMm.top, p.assembledBoundsMm.bottom),
-  ]..sort((a, b) => a.$1.compareTo(b.$1));
+        p,
+  ]..sort(
+    (a, b) => (horizontal ? a.assembledBoundsMm.left : a.assembledBoundsMm.top)
+        .compareTo(
+          horizontal ? b.assembledBoundsMm.left : b.assembledBoundsMm.top,
+        ),
+  );
+}
+
+List<(double, double)> edgeIntervals(
+  AssemblyBlowoutPlan plan,
+  BlowoutSide side,
+  bool border,
+) => [
+  for (final p in edgePieces(plan, side, border))
+    if (side == BlowoutSide.top || side == BlowoutSide.bottom)
+      (p.assembledBoundsMm.left, p.assembledBoundsMm.right)
+    else
+      (p.assembledBoundsMm.top, p.assembledBoundsMm.bottom),
+];
+
+// Independent CAD check: collect the outer flared-tip vertices and group their
+// longitudinal coordinates. The production planner clips triangles at the root;
+// this check instead measures the widest part of each fin directly.
+List<(double, double)> finTips(
+  AssemblyBlowoutPlan plan,
+  BlowoutPiece p,
+  BlowoutSide side,
+) {
+  final mesh = plan.meshes[p.meshKey]!;
+  final used = {
+    for (final t in partTriangles(mesh, p)) ...[t.v1, t.v2, t.v3],
+  };
+  final horizontal = side == BlowoutSide.top || side == BlowoutSide.bottom;
+  final normal = <double>[];
+  for (final i in used) {
+    final q = AssemblyBlowoutBuilder.meshPointInPanel(
+      mesh,
+      p,
+      mesh.vertices[i],
+    );
+    final outside = switch (side) {
+      BlowoutSide.top => -q.dy - 3,
+      BlowoutSide.bottom => q.dy - plan.panelHeightMm - 3,
+      BlowoutSide.left => -q.dx - 1.5,
+      _ => q.dx - plan.panelWidthMm - 1.5,
+    };
+    if (outside > 1) normal.add(horizontal ? q.dx : q.dy);
+  }
+  normal.sort();
+  final fins = <(double, double)>[];
+  for (final q in normal) {
+    if (fins.isEmpty || q - fins.last.$2 > 6) {
+      fins.add((q, q));
+    } else {
+      fins[fins.length - 1] = (fins.last.$1, q);
+    }
+  }
+  expect(fins, isNotEmpty, reason: '${p.title} locking fins');
+  for (final fin in fins) {
+    expect(
+      fin.$2 - fin.$1,
+      closeTo(4.848, .02),
+      reason: '${p.title} complete CAD fin tip',
+    );
+  }
+  return fins;
 }
 
 List<double> joints(List<(double, double)> intervals) => [
@@ -139,6 +202,34 @@ void checkStagger(
     final period = (side == BlowoutSide.top || side == BlowoutSide.bottom)
         ? plan.grid.colWidthMm / 2
         : plan.grid.config.pitchMm / 2;
+    final framePieces = edgePieces(plan, side, false);
+    for (var index = 0; index < framePieces.length; index++) {
+      final fins = finTips(plan, framePieces[index], side);
+      for (final fin in fins) {
+        for (final cut in joints(b)) {
+          expect(
+            cut <= fin.$1 - 1.49 || cut >= fin.$2 + 1.49,
+            isTrue,
+            reason: '$label $side border cut $cut splits fin $fin',
+          );
+        }
+      }
+      for (final border in b) {
+        if (math.min(border.$2, f[index].$2) -
+                math.max(border.$1, f[index].$1) <=
+            .01) {
+          continue;
+        }
+        expect(
+          fins.any(
+            (fin) => fin.$1 >= border.$1 + 1.49 && fin.$2 <= border.$2 - 1.49,
+          ),
+          isTrue,
+          reason:
+              '$label $side border $border does not lock to ${framePieces[index].title}',
+        );
+      }
+    }
     for (final joint in joints(f)) {
       final spanning = b.where((r) => r.$1 < joint && r.$2 > joint).toList();
       expect(

@@ -15,6 +15,101 @@ typedef BorderClipper = Mesh3D Function(
 
 typedef _BorderPlan = ({int count, double cost, List<double> joints});
 
+class _FrameLocks {
+  final double start, end;
+  final List<(double, double)> fins;
+  const _FrameLocks(this.start, this.end, this.fins);
+}
+
+// Project just the CAD material outside the flat frame edge. This captures the
+// full width of every dovetail, including the flared tip, on either profile.
+_FrameLocks _frameLocks(
+  AssemblyBlowoutPlan assembly,
+  BlowoutPiece piece,
+  BlowoutSide side,
+) {
+  final horizontal = side == BlowoutSide.top || side == BlowoutSide.bottom;
+  final edge = switch (side) {
+    BlowoutSide.bottom => assembly.panelHeightMm,
+    BlowoutSide.right => assembly.panelWidthMm,
+    _ => 0.0,
+  };
+  final sign = side == BlowoutSide.top || side == BlowoutSide.left ? -1 : 1;
+  final mesh = assembly.meshes[piece.meshKey]!;
+  final slice = mesh.componentSlices
+      .where((s) => s.componentIndex == piece.componentIndex)
+      .firstOrNull;
+  final faces = slice == null
+      ? mesh.triangles
+      : mesh.triangles.sublist(slice.triStart, slice.triStart + slice.triCount);
+  final vertices = [
+    for (final v in mesh.vertices)
+      (() {
+        final p = AssemblyBlowoutBuilder.meshPointInPanel(mesh, piece, v);
+        return Vec3(
+          horizontal ? p.dx : p.dy,
+          sign * ((horizontal ? p.dy : p.dx) - edge),
+          v.z,
+        );
+      })(),
+  ];
+  // Find the flat outer wall from its actual CAD area, rather than assuming a
+  // pitch, thickness or template-specific offset for the fin roots.
+  final wallAreas = <int, double>{};
+  for (final face in faces) {
+    final a = vertices[face.v1], b = vertices[face.v2], c = vertices[face.v3];
+    if (a.y <= .05 || (a.y - b.y).abs() > .001 || (a.y - c.y).abs() > .001) {
+      continue;
+    }
+    final area =
+        ((b.x - a.x) * (c.z - a.z) - (c.x - a.x) * (b.z - a.z)).abs() / 2;
+    final plane = (a.y * 1000).round();
+    wallAreas[plane] = (wallAreas[plane] ?? 0) + area;
+  }
+  if (wallAreas.isEmpty) {
+    throw StateError('No outer wall found on ${piece.title}.');
+  }
+  final rootPlane =
+      wallAreas.entries.reduce((a, b) => a.value >= b.value ? a : b).key / 1000;
+  final points = [for (final v in vertices) Offset(v.x, v.y - rootPlane - .01)];
+  final intervals = <(double, double)>[];
+  for (final face in faces) {
+    final triangle = [points[face.v1], points[face.v2], points[face.v3]];
+    final along = <double>[];
+    for (var i = 0; i < 3; i++) {
+      final a = triangle[i], b = triangle[(i + 1) % 3];
+      if (a.dy >= 0) along.add(a.dx);
+      if ((a.dy < 0) != (b.dy < 0)) {
+        along.add(a.dx + (b.dx - a.dx) * (-a.dy / (b.dy - a.dy)));
+      }
+    }
+    if (along.isNotEmpty) {
+      intervals.add((along.reduce(math.min), along.reduce(math.max)));
+    }
+  }
+  intervals.sort((a, b) => a.$1.compareTo(b.$1));
+  final fins = <(double, double)>[];
+  for (final interval in intervals) {
+    if (fins.isNotEmpty && interval.$1 <= fins.last.$2 + .01) {
+      fins[fins.length - 1] = (
+        fins.last.$1,
+        math.max(fins.last.$2, interval.$2),
+      );
+    } else {
+      fins.add(interval);
+    }
+  }
+  if (fins.isEmpty) {
+    throw StateError('No locking fins found on ${piece.title}.');
+  }
+  final bounds = piece.assembledBoundsMm;
+  return _FrameLocks(
+    horizontal ? bounds.left : bounds.top,
+    horizontal ? bounds.right : bounds.bottom,
+    fins,
+  );
+}
+
 class StaggeredBorderPiece {
   final BlowoutPiece owner;
   final List<Mesh3D> volumes;
@@ -201,7 +296,7 @@ List<StaggeredBorderPiece> buildStaggeredBorders({
         ? cfg.effectiveBorderWidthMm + cfg.gridThicknessMm / 2
         : cfg.effectiveBorderHeightMm + cfg.gridThicknessMm;
     final shifted = _staggerJoints(
-      original,
+      [for (final p in frame) _frameLocks(assembly, p, side)],
       joints,
       period,
       start(trim.first),
@@ -351,7 +446,7 @@ List<StaggeredBorderPiece> buildStaggeredBorders({
 }
 
 List<double> _staggerJoints(
-  List<double> original,
+  List<_FrameLocks> locks,
   List<double> frame,
   double period,
   double start,
@@ -359,19 +454,48 @@ List<double> _staggerJoints(
   double minimumCorner,
   double maximumLength,
 ) {
-  // The socket profile repeats at this pitch. Search all compatible cut planes,
-  // rather than moving each stock seam and retaining its original piece count.
+  // Keep the entire socket plus a wall on each side of a cut. A border must
+  // capture a complete fin from EVERY frame it overlaps, so spanning a frame
+  // join is a real locking connection rather than just a geometric overlap.
+  const socketMargin = 1.5;
+  bool locksFrames(double a, double b) => locks.every(
+    (frame) =>
+        math.min(b, frame.end) - math.max(a, frame.start) <= .01 ||
+        frame.fins.any(
+          (fin) => fin.$1 >= a + socketMargin && fin.$2 <= b - socketMargin,
+        ),
+  );
+  bool safeCut(double joint) =>
+      joint >= start + minimumCorner - .1 &&
+      joint <= end - minimumCorner + .1 &&
+      !frame.any((p) => (joint - p).abs() < period * .9) &&
+      !locks.any(
+        (f) => f.fins.any(
+          (fin) =>
+              joint > fin.$1 - socketMargin && joint < fin.$2 + socketMargin,
+        ),
+      );
+
+  // Search straight sections between actual fins. A 1 mm grid plus exact safe
+  // boundaries/midpoints allows small shifts around a fin without returning to
+  // one cut per original CAD piece.
   final candidates = <double>[];
-  final steps = ((end - start) / period).ceil();
-  for (final seam in original) {
-    for (var step = -steps; step <= steps; step++) {
-      final joint = seam + step * period;
-      if (joint < start + minimumCorner - .1 ||
-          joint > end - minimumCorner + .1 ||
-          frame.any((p) => (joint - p).abs() < period * .9)) {
-        continue;
-      }
-      candidates.add(joint);
+  for (
+    var joint = start + minimumCorner;
+    joint <= end - minimumCorner;
+    joint += 1
+  ) {
+    if (safeCut(joint)) candidates.add(joint);
+  }
+  final fins = [for (final f in locks) ...f.fins]
+    ..sort((a, b) => a.$1.compareTo(b.$1));
+  for (var i = 0; i < fins.length; i++) {
+    for (final joint in [
+      fins[i].$1 - socketMargin,
+      fins[i].$2 + socketMargin,
+      if (i > 0) (fins[i - 1].$2 + fins[i].$1) / 2,
+    ]) {
+      if (safeCut(joint)) candidates.add(joint);
     }
   }
   candidates.sort();
@@ -389,14 +513,19 @@ List<double> _staggerJoints(
   final paths = <_BorderPlan?>[];
   for (var i = 0; i < cuts.length; i++) {
     final firstLength = cuts[i] - start;
-    _BorderPlan? best = firstLength <= maximumLength + .1
+    _BorderPlan? best =
+        firstLength <= maximumLength + .1 && locksFrames(start, cuts[i])
         ? (count: 1, cost: firstLength * firstLength, joints: [cuts[i]])
         : null;
     for (var j = i - 1; j >= 0; j--) {
       final length = cuts[i] - cuts[j];
       if (length > maximumLength + .1) break;
       final previous = paths[j];
-      if (previous == null || length < period - .1) continue;
+      if (previous == null ||
+          length < period - .1 ||
+          !locksFrames(cuts[j], cuts[i])) {
+        continue;
+      }
       final next = (
         count: previous.count + 1,
         cost: previous.cost + length * length,
@@ -409,7 +538,11 @@ List<double> _staggerJoints(
   _BorderPlan? result;
   for (var i = 0; i < cuts.length; i++) {
     final length = end - cuts[i], previous = paths[i];
-    if (previous == null || length > maximumLength + .1) continue;
+    if (previous == null ||
+        length > maximumLength + .1 ||
+        !locksFrames(cuts[i], end)) {
+      continue;
+    }
     final next = (
       count: previous.count + 1,
       cost: previous.cost + length * length,
@@ -419,7 +552,7 @@ List<double> _staggerJoints(
   }
   if (result == null) {
     throw StateError(
-      'No printable staggered border segmentation fits this edge.',
+      'No border layout fits this bed while retaining complete locking fins.',
     );
   }
   return result.joints;
